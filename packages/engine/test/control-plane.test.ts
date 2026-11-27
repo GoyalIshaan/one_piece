@@ -20,6 +20,7 @@ import { startDashboard } from "@one-piece/dashboard";
 import { DriverQuotaRouter } from "@one-piece/drivers";
 import { SqliteStore } from "@one-piece/store";
 import {
+	estimateFirstPrinciplesBound,
 	evaluateResearcherCheckpoint,
 	parseBoundJson,
 	refineRooflineBound,
@@ -428,6 +429,148 @@ describe("2-Tier Roofline Limit Ladder & External Research/Eval Control Plane", 
 		} finally {
 			await dashboard.close();
 			store.close();
+			rmSync(runDir, { recursive: true, force: true });
+		}
+	});
+
+	it("RSI-17: Bound Analyst handles qualitative null ceilings without hallucination, clamps inverted tiers, runs on non-schema drivers, and uses a generous safety timeout", async () => {
+		// 1. Qualitative / theorem-proving Roofline with both ceilings null
+		const qual = parseBoundJson(
+			"```json\n" +
+				JSON.stringify({
+					metric_name: "proof_milestones",
+					higher_is_better: true,
+					hard_ceiling: null,
+					is_proven_hard: false,
+					paradigm_ceiling: null,
+					active_bottleneck: "Missing inductive invariant bridging lemma 2 to main theorem",
+					derivation_summary: "Open-ended formal proof; focus on separating induction base and step lemmas.",
+					key_assumptions: ["Induction over AST depth"],
+					breakable_assumptions: [
+						{
+							id: "A1",
+							assumption: "Direct structural induction without generalized hypothesis",
+							unlock_hint: "Strengthen inductive invariant with environment-context quantification",
+							tier: "paradigm",
+						},
+					],
+					paradigm_shift_fraction: 0.9,
+					stopping_fraction: 0.96,
+					confidence: 0.72,
+				}) +
+				"\n```",
+			1,
+		);
+		expect(qual).toBeDefined();
+		expect(qual!.hardCeiling).toBeNull();
+		expect(qual!.paradigmCeiling).toBeNull();
+		expect(qual!.estimatedCeiling).toBeNull();
+		expect(qual!.breakableAssumptions).toHaveLength(1);
+
+		// 2. Inverted finite bounds (paradigm > hard for higherIsBetter) clamp cleanly
+		const inverted = parseBoundJson(
+			JSON.stringify({
+				metric_name: "speedup",
+				higher_is_better: true,
+				hard_ceiling: 20,
+				is_proven_hard: false,
+				paradigm_ceiling: 35,
+				active_bottleneck: "Gather bandwidth",
+				derivation_summary: "Inverted test",
+				key_assumptions: [],
+				breakable_assumptions: [],
+			}),
+			1,
+		);
+		expect(inverted!.hardCeiling).toBe(20);
+		expect(inverted!.paradigmCeiling).toBe(20);
+
+		// 3. Live estimateFirstPrinciplesBound works on a non-schema driver (e.g. agy-acp) and uses >= 45s safety timeout
+		let observedTimeoutMs: number | undefined;
+		let observedModel: string | undefined;
+		const agyLikeDriver: WorkerDriver = {
+			id: "gemini",
+			kind: "agy-acp",
+			capabilities: { supportsSteer: false, supportsResume: true, supportsOutputSchema: false, supportsMcpHttp: true },
+			async healthCheck() {
+				return { ok: true, driverId: "gemini", kind: "agy-acp" };
+			},
+			async spawn(spec) {
+				observedModel = spec.model;
+				return {
+					driverId: "gemini",
+					async runTurn(_prompt, opts) {
+						observedTimeoutMs = opts?.timeoutMs;
+						return {
+							status: "completed",
+							finalText: JSON.stringify({
+								metric_name: "theorem_proof",
+								higher_is_better: true,
+								hard_ceiling: null,
+								is_proven_hard: false,
+								paradigm_ceiling: null,
+								active_bottleneck: "Unproved auxiliary lemma",
+								derivation_summary: "Qualitative proof milestone orientation.",
+								key_assumptions: ["Algebraic reformulation"],
+								breakable_assumptions: [
+									{
+										id: "A1",
+										assumption: "Naive case split",
+										unlock_hint: "Switch to generating-function / invariant proof",
+										tier: "paradigm",
+									},
+								],
+								paradigm_shift_fraction: 0.9,
+								stopping_fraction: 0.96,
+								confidence: 0.7,
+							}),
+							usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150, durationMs: 25 },
+						};
+					},
+					async close() {},
+				};
+			},
+		};
+		const repo = initTempGitRepo();
+		const runDir = mkdtempSync(join(tmpdir(), "onepiece-rsi17-bound-"));
+		const store = new MemoryStore();
+		try {
+			const router = new DriverQuotaRouter({
+				drivers: [
+					{
+						driver: agyLikeDriver,
+						config: { id: "gemini", kind: "agy-acp", orchestratorModel: "gemini-4-neon-medium", maxConcurrent: 2 },
+					},
+				],
+				roles: { default: ["gemini"] },
+			});
+			const os = await SwarmOS.create({
+				runId: "run-rsi17-bound",
+				runDir,
+				workspace: repo,
+				topology: "evolution",
+				controlMode: "eval",
+				budget: { wallSeconds: 240 },
+				goal: { title: "Qualitative Proof", text: "Prove invariant theorem" },
+				store,
+				router,
+			});
+			try {
+				const bound = await estimateFirstPrinciplesBound(os, {
+					goal: "Prove invariant theorem",
+					signal: new AbortController().signal,
+				});
+				expect(bound).toBeDefined();
+				expect(bound!.hardCeiling).toBeNull();
+				expect(bound!.paradigmCeiling).toBeNull();
+				expect(bound!.activeBottleneck).toContain("auxiliary lemma");
+				expect(observedModel).toBe("gemini-4-neon-medium");
+				expect(observedTimeoutMs).toBeGreaterThanOrEqual(45_000);
+			} finally {
+				await os.dispose();
+			}
+		} finally {
+			rmSync(repo, { recursive: true, force: true });
 			rmSync(runDir, { recursive: true, force: true });
 		}
 	});

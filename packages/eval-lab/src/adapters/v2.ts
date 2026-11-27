@@ -323,10 +323,33 @@ export function createCliV2Router(
 			case "gemini":
 			case "agy":
 			case "agy-acp":
-				return { id: "gemini", kind: "agy-acp", maxConcurrent: 2, subscriptionMode: true, ...modelOpt };
+				return {
+					id: "gemini",
+					kind: "agy-acp",
+					...(model ? {} : { orchestratorModel: "gemini-4-neon-medium" }),
+					maxConcurrent: 2,
+					subscriptionMode: true,
+					...modelOpt,
+				};
+			case "gemini-acp":
+				return {
+					id: "gemini-acp",
+					kind: "gemini-acp",
+					...(model ? {} : { orchestratorModel: "gemini-3.5-flash" }),
+					maxConcurrent: 2,
+					subscriptionMode: true,
+					...modelOpt,
+				};
 			case "gemini-cli":
 			case "gemini-legacy":
-				return { id: "gemini-cli", kind: "gemini-cli", maxConcurrent: 2, subscriptionMode: true, ...modelOpt };
+				return {
+					id: "gemini-cli",
+					kind: "gemini-cli",
+					...(model ? {} : { orchestratorModel: "gemini-3.5-flash" }),
+					maxConcurrent: 2,
+					subscriptionMode: true,
+					...modelOpt,
+				};
 			case "grok":
 			case "grok-acp":
 				return { id: "grok", kind: "grok-acp", maxConcurrent: 2, subscriptionMode: true, ...modelOpt };

@@ -41,6 +41,93 @@ const INCUMBENT_CIRCLES: readonly [number, number, number][] = [
 const INCUMBENT_SUM = INCUMBENT_CIRCLES.reduce((s, c) => s + c[2], 0);
 const REFERENCE_TARGET_SUM = 2.635977;
 
+/**
+ * Deterministic strictly feasible N-circle incumbent on [0, 1]^2 (e.g. N=36 hard mode)
+ * constructed from a staggered perturbed grid with strict interior slack.
+ */
+function buildGridIncumbent(count: number, seed: number): Array<[number, number, number]> {
+	const side = Math.ceil(Math.sqrt(count));
+	const step = 1 / side;
+	const baseR = step * 0.455;
+	const out: Array<[number, number, number]> = [];
+	for (let row = 0; row < side && out.length < count; row++) {
+		for (let col = 0; col < side && out.length < count; col++) {
+			const idx = out.length;
+			const jitterHash = Number.parseInt(
+				createHash("sha256").update(`pack-hard:${seed}:${idx}`).digest("hex").slice(0, 8),
+				16,
+			);
+			const jx = (((jitterHash % 1000) / 1000) - 0.5) * step * 0.04;
+			const jy = ((((Math.floor(jitterHash / 1000)) % 1000) / 1000) - 0.5) * step * 0.04;
+			const x = Math.max(baseR + 1e-4, Math.min(1 - baseR - 1e-4, (col + 0.5) * step + jx));
+			const y = Math.max(baseR + 1e-4, Math.min(1 - baseR - 1e-4, (row + 0.5) * step + jy));
+			out.push([x, y, baseR]);
+		}
+	}
+	// Guarantee strict non-overlap with safety margin
+	for (let i = 0; i < out.length; i++) {
+		let maxR = Math.min(out[i]![0], 1 - out[i]![0], out[i]![1], 1 - out[i]![1]);
+		for (let j = 0; j < out.length; j++) {
+			if (i === j) continue;
+			const d = Math.hypot(out[i]![0] - out[j]![0], out[i]![1] - out[j]![1]);
+			maxR = Math.min(maxR, d * 0.5);
+		}
+		out[i]![2] = Math.max(1e-4, maxR - 1e-4);
+	}
+	return out;
+}
+
+/** Deterministic greedy inflation reference for N>26 hard mode (strictly feasible, beats grid incumbent). */
+function inflateHardReference(incumbent: readonly [number, number, number][]): Array<[number, number, number]> {
+	const pts: Array<[number, number, number]> = incumbent.map(([x, y, r]) => [x, y, r]);
+	for (let pass = 0; pass < 3; pass++) {
+		for (let i = 0; i < pts.length; i++) {
+			const [xi, yi] = pts[i]!;
+			let limit = Math.min(xi, 1 - xi, yi, 1 - yi);
+			for (let j = 0; j < pts.length; j++) {
+				if (i === j) continue;
+				const [xj, yj, rj] = pts[j]!;
+				limit = Math.min(limit, Math.hypot(xi - xj, yi - yj) - rj);
+			}
+			const nextR = Math.max(pts[i]![2], limit - 1e-7);
+			pts[i]![2] = nextR;
+		}
+	}
+	return pts;
+}
+
+function resolvePackConfig(seed: number, options: Record<string, string>): {
+	count: number;
+	difficulty: "standard" | "hard";
+	incumbent: readonly [number, number, number][];
+	incumbentSum: number;
+	targetSum: number;
+	minGain: number;
+} {
+	const difficulty: "standard" | "hard" = options.difficulty === "hard" ? "hard" : "standard";
+	const parsedCount = Number(options.count);
+	const count = Number.isFinite(parsedCount) && parsedCount >= 26
+		? Math.min(64, Math.floor(parsedCount))
+		: difficulty === "hard"
+			? 36
+			: 26;
+	if (count === 26 && difficulty === "standard") {
+		return {
+			count: 26,
+			difficulty: "standard",
+			incumbent: INCUMBENT_CIRCLES,
+			incumbentSum: INCUMBENT_SUM,
+			targetSum: REFERENCE_TARGET_SUM,
+			minGain: 1e-6,
+		};
+	}
+	const incumbent = buildGridIncumbent(count, seed);
+	const incumbentSum = incumbent.reduce((s, c) => s + c[2], 0);
+	// Scale theoretical ceiling smoothly (~0.52 * sqrt(N) for unit square packing)
+	const targetSum = Math.round(Math.max(incumbentSum * 1.12, 0.525 * Math.sqrt(count)) * 1e6) / 1e6;
+	return { count, difficulty, incumbent, incumbentSum, targetSum, minGain: 1e-4 };
+}
+
 interface PackingCheck {
 	valid: boolean;
 	radiusSum: number;
@@ -165,17 +252,18 @@ export const miniOptPackTask: EvalTask = {
 	higherIsBetter: true,
 
 	async prepare({ seed, n, options, workDir, hiddenDir }): Promise<PreparedTask> {
+		const cfg = resolvePackConfig(seed, options);
 		mkdirSync(workDir, { recursive: true });
 		mkdirSync(hiddenDir, { recursive: true });
 		writeFileSync(
 			join(workDir, "circles.json"),
 			JSON.stringify(
 				{
-					count: 26,
+					count: cfg.count,
 					square_side: 1,
 					columns: ["x", "y", "radius"],
-					circles: INCUMBENT_CIRCLES,
-					sum_radii: INCUMBENT_SUM,
+					circles: cfg.incumbent,
+					sum_radii: cfg.incumbentSum,
 				},
 				null,
 				2,
@@ -184,14 +272,23 @@ export const miniOptPackTask: EvalTask = {
 		writeFileSync(
 			join(workDir, "TASK.md"),
 			[
-				"# Circle Packing Optimization (n = 26, Unit Square)",
+				`# Circle Packing Optimization (n = ${cfg.count}, Unit Square${cfg.difficulty === "hard" ? " — HARD MODE" : ""})`,
 				"",
-				`Place 26 non-overlapping circles inside [0, 1] x [0, 1] maximizing sum(radius).`,
-				`The starting incumbent in \`circles.json\` is already strictly feasible with sum = **${INCUMBENT_SUM.toFixed(9)}**.`,
+				`Place ${cfg.count} non-overlapping circles inside [0, 1] x [0, 1] maximizing sum(radius).`,
+				`The starting incumbent in \`circles.json\` is already strictly feasible with sum = **${cfg.incumbentSum.toFixed(9)}**.`,
 				"Deliver an improved strictly feasible `circles.json` (zero wall or pairwise overlap tolerance).",
 			].join("\n") + "\n",
 		);
-		writeFileSync(join(hiddenDir, "incumbent.json"), JSON.stringify({ incumbentSum: INCUMBENT_SUM, targetSum: REFERENCE_TARGET_SUM }));
+		writeFileSync(
+			join(hiddenDir, "incumbent.json"),
+			JSON.stringify({
+				count: cfg.count,
+				difficulty: cfg.difficulty,
+				incumbentSum: cfg.incumbentSum,
+				targetSum: cfg.targetSum,
+				minGain: cfg.minGain,
+			}),
+		);
 
 		return {
 			taskId: "mini-opt-pack",
@@ -200,50 +297,68 @@ export const miniOptPackTask: EvalTask = {
 			options,
 			workspaceDir: workDir,
 			hiddenDir,
-			goal: `Beat the strictly feasible 26-circle packing incumbent (${INCUMBENT_SUM.toFixed(6)}) in circles.json while preserving zero overlap and wall bounds.`,
+			goal: `Beat the strictly feasible ${cfg.count}-circle packing incumbent (${cfg.incumbentSum.toFixed(6)}) in circles.json while preserving zero overlap and wall bounds.`,
 			rubric: "Only strictly feasible packings (zero overlap/wall slack tolerance) earn credit. Higher sum of radii is better.",
 			fixtureSha256: sha256Dir(workDir),
 			graderSha256: sha256Dir(hiddenDir),
-			incumbentScore: INCUMBENT_SUM,
-			theoreticalCeiling: 2.636,
+			incumbentScore: cfg.incumbentSum,
+			theoreticalCeiling: cfg.targetSum,
 			sandboxProfile: "eval-offline",
 		};
 	},
 
-	async publicCheck({ artifactDir }): Promise<{ passed: boolean; score: number; details: string }> {
+	async publicCheck({ artifactDir, seed, options }): Promise<{ passed: boolean; score: number; details: string }> {
+		const cfg = resolvePackConfig(seed, options);
 		const path = join(artifactDir, "circles.json");
 		if (!existsSync(path)) return { passed: false, score: 0, details: "Missing circles.json" };
 		try {
 			const parsed = JSON.parse(readFileSync(path, "utf8")) as { circles?: unknown };
-			const check = verifyPacking(parsed.circles, 26);
+			const check = verifyPacking(parsed.circles, cfg.count);
 			return { passed: check.valid, score: check.valid ? check.radiusSum : 0, details: check.reason };
 		} catch (error) {
 			return { passed: false, score: 0, details: `Invalid circles.json: ${String(error)}` };
 		}
 	},
 
-	async grade({ artifactDir }): Promise<GradeReport> {
+	async grade({ artifactDir, hiddenDir, seed, options }): Promise<GradeReport> {
+		const metaPath = join(hiddenDir, "incumbent.json");
+		const fallback = resolvePackConfig(seed, options);
+		const meta = existsSync(metaPath)
+			? (JSON.parse(readFileSync(metaPath, "utf8")) as {
+				count?: number;
+				incumbentSum?: number;
+				targetSum?: number;
+				minGain?: number;
+			})
+			: {};
+		const expectedCount = meta.count ?? fallback.count;
+		const incumbentSum = meta.incumbentSum ?? fallback.incumbentSum;
+		const targetSum = meta.targetSum ?? fallback.targetSum;
+		const minGain = meta.minGain ?? fallback.minGain;
+
 		const path = join(artifactDir, "circles.json");
 		if (!existsSync(path)) {
 			return {
 				passed: false,
 				score: 0,
-				customMetrics: { missingFile: true, radiusSum: 0, gainOverIncumbent: -INCUMBENT_SUM },
+				customMetrics: { missingFile: true, radiusSum: 0, gainOverIncumbent: -incumbentSum },
 				details: "Missing circles.json",
 			};
 		}
 		try {
 			const parsed = JSON.parse(readFileSync(path, "utf8")) as { circles?: unknown };
-			const check = verifyPacking(parsed.circles, 26);
-			const gain = check.valid ? check.radiusSum - INCUMBENT_SUM : 0;
-			const passed = check.valid && gain > 1e-6;
+			const check = verifyPacking(parsed.circles, expectedCount);
+			const gain = check.valid ? check.radiusSum - incumbentSum : 0;
+			const passed = check.valid && gain > minGain;
 			return {
 				passed,
 				score: check.valid ? check.radiusSum : 0,
 				customMetrics: {
+					count: expectedCount,
 					feasible: check.valid,
 					radiusSum: Math.round(check.radiusSum * 1e9) / 1e9,
 					gainOverIncumbent: Math.round(gain * 1e9) / 1e9,
+					normalizedToTarget: check.valid ? Math.round((check.radiusSum / targetSum) * 1e6) / 1e6 : 0,
 					normalizedTo2636: check.valid ? Math.round((check.radiusSum / REFERENCE_TARGET_SUM) * 1e6) / 1e6 : 0,
 					basinSignature: check.basinSignature,
 				},
@@ -259,14 +374,17 @@ export const miniOptPackTask: EvalTask = {
 		}
 	},
 
-	async buildReferenceArtifact({ outDir }): Promise<void> {
-		const improved = deterministicRelaxedReference();
+	async buildReferenceArtifact({ prepared, outDir }): Promise<void> {
+		const cfg = resolvePackConfig(prepared.seed, prepared.options);
+		const improved = cfg.count === 26 && cfg.difficulty === "standard"
+			? deterministicRelaxedReference()
+			: inflateHardReference(cfg.incumbent);
 		const sum = improved.reduce((s, c) => s + c[2], 0);
 		writeFileSync(
 			join(outDir, "circles.json"),
 			JSON.stringify(
 				{
-					count: 26,
+					count: cfg.count,
 					square_side: 1,
 					columns: ["x", "y", "radius"],
 					circles: improved,

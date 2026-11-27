@@ -1320,15 +1320,15 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 			try {
 				const rooflineBrief = archive.roofline
 					? [
-						"## Phase-0 2-Tier Roofline Limit Ladder (use this to guide initial family hypotheses!)",
-						`- Metric: ${archive.roofline.metricName} (${archive.roofline.higherIsBetter ? "higher is better" : "lower is better"})`,
-						`- Tier-1 Hard Speed-of-Light Ceiling: ${archive.roofline.hardCeiling ?? "unbounded"}${archive.roofline.isProvenHard ? " [PROVEN]" : ""}`,
-						`- Tier-2 Current-Paradigm Ceiling: ${archive.roofline.paradigmCeiling ?? "open"}`,
+						"## Phase-0 Research Orientation & Roofline Brief (use this to guide initial family hypotheses!)",
+						`- Metric / Objective: ${archive.roofline.metricName} (${archive.roofline.higherIsBetter ? "higher is better" : "lower is better"})`,
+						`- Tier-1 Hard Ceiling: ${archive.roofline.hardCeiling ?? "open / qualitative"}${archive.roofline.isProvenHard ? " [PROVEN]" : ""}`,
+						`- Tier-2 Current-Paradigm Ceiling: ${archive.roofline.paradigmCeiling ?? "open / qualitative"}`,
 						`- Active Bottleneck: ${archive.roofline.activeBottleneck}`,
-						`- Derivation: ${archive.roofline.derivationSummary}`,
+						`- Orientation: ${archive.roofline.derivationSummary}`,
 						...(archive.roofline.breakableAssumptions.length
 							? [
-								"- Breakable Assumptions:",
+								"- Breakable Assumptions / Levers:",
 								...archive.roofline.breakableAssumptions.map((a) => `  * [${a.id} · ${a.tier}] ${a.assumption} -> Unlock: ${a.unlockHint}`),
 							]
 							: []),
@@ -1348,11 +1348,20 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 				directorSummary = res.finalText.slice(0, 800);
 			} finally {
 				if (firstActionTimer) clearTimeout(firstActionTimer);
-				// Drain any remaining launched jobs gracefully if work hasn't been hard-aborted
+				// Cancel post-optimum lingering background workers once the Director exits cleanly with
+				// an accepted elite (eliminates post-optimum stopping waste). Only drain un-awaited workers
+				// when no accepted verified finding exists yet and the run was not aborted/stopped.
 				const lingering = [...activeJobs.values()];
-				if (lingering.length && !signal.aborted && !stopRequestedByCheckpoint) {
+				const hasAcceptedElite = Boolean(archive.bestElite()?.accepted || os.trust.bestVerifiedFinding(os.runId));
+				if (lingering.length && !signal.aborted && !stopRequestedByCheckpoint && !hasAcceptedElite) {
 					await Promise.allSettled(lingering.map((j) => j.promise));
-				} else {
+				} else if (lingering.length) {
+					if (hasAcceptedElite && !signal.aborted && !stopRequestedByCheckpoint) {
+						os.bus.emit(os.runId, "phase.changed", {
+							to: "evolution-straggler-cancel",
+							reason: `Cancelled ${lingering.length} lingering background worker(s) after Director concluded with an accepted elite`,
+						});
+					}
 					for (const j of lingering) j.cancel();
 					await Promise.allSettled(lingering.map((j) => j.promise));
 				}

@@ -204,16 +204,18 @@ export class AgyAcpDriver implements WorkerDriver {
 			}
 			acpSessionId = String(created?.sessionId ?? acpSessionId ?? "");
 			const defaultModel = created?.models?.currentModelId ?? created?.models?.availableModels?.[0]?.modelId;
-			if (!resolvedModel && typeof defaultModel === "string" && defaultModel) {
+			const requestedModel = spec.model ?? this.config.model;
+			if (requestedModel && acpSessionId) {
+				try {
+					await sendRpc("session/set_model", { sessionId: acpSessionId, modelId: requestedModel });
+					resolvedModel = requestedModel;
+				} catch {
+					if (typeof defaultModel === "string" && defaultModel) resolvedModel = defaultModel;
+				}
+			} else if (!resolvedModel && typeof defaultModel === "string" && defaultModel) {
 				resolvedModel = defaultModel;
 			}
 			if (acpSessionId) spec.onActivity?.({ type: "session", sessionId: acpSessionId, model: resolvedModel });
-
-			const model = spec.model ?? this.config.model;
-			if (model && acpSessionId) {
-				await sendRpc("session/set_model", { sessionId: acpSessionId, modelId: model }).catch(() => {});
-				resolvedModel = model;
-			}
 		} catch (error) {
 			rl.close();
 			killProcessTreeNow(child);

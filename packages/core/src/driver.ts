@@ -191,6 +191,8 @@ export interface DriverConfig {
 	binary?: string;
 	/** Default model ID for this driver (optional; uses CLI default if omitted). */
 	model?: string;
+	/** Optional lighter/faster model ID used automatically for serial critical-path orchestrator roles (`planner`, `integrator`, `root`) when no explicit model override is passed. */
+	orchestratorModel?: string;
 	/** Max concurrent workers allowed on this subscription/provider (default 2 for subs in fixed mode; initial floor in physics mode). */
 	maxConcurrent?: number;
 	/** Optional hard upper ceiling on concurrent workers even under physics AIMD scaling. */

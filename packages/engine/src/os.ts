@@ -1629,6 +1629,13 @@ export class SwarmOS implements SwarmOsApi {
 		const effectiveDeniedReadPaths = [...new Set([...this.runDeniedReadPaths, ...(req.deniedReadPaths ?? [])])];
 		const isCriticalPathOrchestrator =
 			req.role === "planner" || req.role === "integrator" || req.role === "root";
+		const useFastOrchestrator = req.preferFastOrchestrator ?? isCriticalPathOrchestrator;
+		const resolveModelForDriver = (driverId: string, allowExplicitReqModel: boolean): string | undefined => {
+			if (allowExplicitReqModel && req.model) return req.model;
+			const cfg = this.router.getDriverConfig?.(driverId);
+			if (useFastOrchestrator && cfg?.orchestratorModel) return cfg.orchestratorModel;
+			return undefined;
+		};
 		let selection = await this.router.acquireForRole(req.role, {
 			preferredDriverId: req.preferredDriverId,
 			avoidDrivers: req.avoidDrivers,
@@ -1637,7 +1644,7 @@ export class SwarmOS implements SwarmOsApi {
 			requireOutputSchema: req.requireOutputSchema,
 			strictCapabilities: req.strictCapabilities,
 			preferInProcess: req.preferInProcess ?? (req.role === "planner" || req.role === "reviewer"),
-			preferFastOrchestrator: req.preferFastOrchestrator ?? isCriticalPathOrchestrator,
+			preferFastOrchestrator: useFastOrchestrator,
 			signal: this.workAbort.signal,
 		});
 
@@ -1839,6 +1846,7 @@ export class SwarmOS implements SwarmOsApi {
 		};
 
 		let session: WorkerSession;
+		const initialSpawnModel = resolveModelForDriver(selection.driver.id, true);
 		try {
 			session = await selection.driver.spawn({
 				runId: this.runId,
@@ -1846,7 +1854,7 @@ export class SwarmOS implements SwarmOsApi {
 				role: req.role,
 				workspace,
 				systemPrompt: composedSystemPrompt,
-				model: req.model,
+				model: initialSpawnModel,
 				maxTurns: req.maxTurns,
 				readOnly: req.readOnly,
 				deniedReadPaths: effectiveDeniedReadPaths,
@@ -2026,7 +2034,7 @@ export class SwarmOS implements SwarmOsApi {
 					role: req.role,
 					workspace,
 					systemPrompt: composedSystemPrompt,
-					model: switchedDriver ? undefined : req.model,
+					model: resolveModelForDriver(selection.driver.id, !switchedDriver),
 					maxTurns: req.maxTurns,
 					readOnly: req.readOnly,
 					deniedReadPaths: effectiveDeniedReadPaths,
@@ -2184,13 +2192,14 @@ export class SwarmOS implements SwarmOsApi {
 								},
 								agentId,
 							);
+							const hangSpawnModel = resolveModelForDriver(selection.driver.id, !switched);
 							session = await selection.driver.spawn({
 								runId: this.runId,
 								agentId,
 								role: req.role,
 								workspace,
 								systemPrompt: composedSystemPrompt,
-								model: switched ? undefined : req.model,
+								model: hangSpawnModel,
 								maxTurns: req.maxTurns,
 								readOnly: req.readOnly,
 								deniedReadPaths: effectiveDeniedReadPaths,
@@ -2434,6 +2443,7 @@ export class SwarmOS implements SwarmOsApi {
 										role: req.role,
 										workspace,
 										systemPrompt: composedSystemPrompt,
+										model: resolveModelForDriver(selection.driver.id, false),
 										maxTurns: req.maxTurns,
 										readOnly: req.readOnly,
 										deniedReadPaths: effectiveDeniedReadPaths,

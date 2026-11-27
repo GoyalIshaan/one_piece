@@ -135,8 +135,18 @@ export function parseBoundJson(raw: string, revision = 1): RooflineBound | undef
 			const legacyCeiling = asFiniteNumberOrNull(obj.estimated_ceiling);
 			const hardCeiling = obj.hard_ceiling !== undefined ? asFiniteNumberOrNull(obj.hard_ceiling) : legacyCeiling;
 			const paradigmCeiling = obj.paradigm_ceiling !== undefined ? asFiniteNumberOrNull(obj.paradigm_ceiling) : legacyCeiling;
-			const estimatedCeiling = paradigmCeiling ?? hardCeiling;
 			const higherIsBetter = obj.higher_is_better !== false;
+			// Guard against accidental Tier-2/Tier-1 inversions when both finite bounds are provided.
+			let normalizedHard = hardCeiling;
+			let normalizedParadigm = paradigmCeiling;
+			if (normalizedHard !== null && normalizedParadigm !== null) {
+				if (higherIsBetter && normalizedParadigm > normalizedHard) {
+					normalizedParadigm = normalizedHard;
+				} else if (!higherIsBetter && normalizedParadigm < normalizedHard) {
+					normalizedParadigm = normalizedHard;
+				}
+			}
+			const estimatedCeiling = normalizedParadigm ?? normalizedHard;
 			const isProvenHard = obj.is_proven_hard === true;
 
 			const rawShift = typeof obj.paradigm_shift_fraction === "number" && Number.isFinite(obj.paradigm_shift_fraction)
@@ -183,9 +193,9 @@ export function parseBoundJson(raw: string, revision = 1): RooflineBound | undef
 			return {
 				metricName: obj.metric_name.trim() || "score",
 				higherIsBetter,
-				hardCeiling,
+				hardCeiling: normalizedHard,
 				isProvenHard,
-				paradigmCeiling,
+				paradigmCeiling: normalizedParadigm,
 				estimatedCeiling,
 				activeBottleneck,
 				derivationSummary: obj.derivation_summary.trim().slice(0, 900),
@@ -278,7 +288,6 @@ export async function estimateFirstPrinciplesBound(
 		workspace: os.worktrees.trunkPath,
 		readOnly: true,
 		canSpawn: false,
-		requireOutputSchema: true,
 		maxTurns: 2,
 		cacheKeyPrefix: `${os.runId}:bound-analyst`,
 		toolScope: {
@@ -292,26 +301,29 @@ export async function estimateFirstPrinciplesBound(
 			sidekick: false,
 		},
 		systemPrompt: [
-			"You are a first-principles research scientist deriving a 2-tier Roofline Limit Ladder BEFORE search begins.",
+			"You are a concise first-principles research scientist orienting the swarm BEFORE search begins.",
+			"Orient quickly (at most 1-2 targeted file reads), identify the real bottleneck and breakable assumptions, give actionable strategic direction, and move on.",
 			"Explicitly separate:",
-			"1. `hard_ceiling` (Tier 1): absolute physical, mathematical, or spec speed-of-light roof (set `is_proven_hard: true` ONLY for exact mathematical/spec pass bars like score=1.0 or an exact proven floor). For any quantitative optimization metric (speedup, cycles, score, latency, radius sum, throughput), ALWAYS compute a finite quantitative upper/lower bound from hardware/slot/ALU/math limits — only return `null` if the task has no numeric metric at all.",
-			"2. `paradigm_ceiling` (Tier 2): tightest realistic bottleneck-constrained roof under the baseline/current algorithmic paradigm accounting for real constraints (memory gathers/bandwidth, dependency chains, register/slot pressure, I/O, synchronization). ALWAYS provide a finite number whenever a numeric metric exists so paradigm-shift steering can trigger cleanly.",
-			"3. `active_bottleneck`: the concrete bottleneck capping Tier 2.",
-			"4. `breakable_assumptions`: concrete structural assumptions separating Tier 2 from Tier 1, each with an `unlock_hint` explaining what paradigm shift breaks it.",
-			"Be fast (at most 1-2 file reads). Return ONLY strict JSON matching the schema.",
+			"1. `hard_ceiling` (Tier 1): absolute physical, mathematical, or exact spec limit in the EXACT units of the verifier/rubric (set `is_proven_hard: true` ONLY for an exact mathematical/spec pass bar like score=1.0 or a proven floor). Return `null` whenever no honest, well-grounded numeric ceiling exists (e.g. open-ended optimization without a tight physical roof, theorem proving, qualitative engineering, or milestone-driven research). NEVER fabricate speculative astronomical numbers or guess unverified unit conversions.",
+			"2. `paradigm_ceiling` (Tier 2): tightest realistic bottleneck-constrained roof under the baseline/current algorithmic paradigm in the EXACT same units — or `null` if the problem is qualitative, open-ended, or lacks a grounded baseline number.",
+			"3. `active_bottleneck`: the concrete bottleneck, missing invariant, or structural obstacle capping progress right now.",
+			"4. `breakable_assumptions`: concrete structural assumptions or strategic levers (even when ceilings are `null`), each with an `unlock_hint` giving clear direction for orthogonal search families.",
+			"5. `derivation_summary`: crisp 2-4 sentence orientation explaining your reasoning (or key research milestones if qualitative) so workers can act immediately.",
+			"Return ONLY strict JSON matching the schema (no prose outside JSON).",
 		].join("\n"),
 	});
 
 	try {
 		const remWall = os.remainingWallMs?.();
+		// Generous safety cap so orientation never gets killed mid-thought; prompt enforces brevity.
 		const defaultTimeout = remWall !== undefined
-			? Math.max(15_000, Math.min(35_000, Math.floor(remWall * 0.16)))
-			: 35_000;
+			? Math.max(45_000, Math.min(120_000, Math.floor(remWall * 0.40)))
+			: 120_000;
 		const res = await analyst.runTurn(
 			[
 				`Goal: ${opts.goal}`,
 				opts.rubric ? `Rubric: ${opts.rubric}` : "",
-				"Inspect the workspace briefly (at most 1 command/read), then derive a concrete numeric 2-tier Roofline Limit Ladder (`hard_ceiling`, `paradigm_ceiling`, `active_bottleneck`, `breakable_assumptions`, `paradigm_shift_fraction` ~0.90, `stopping_fraction` ~0.96).",
+				"Orient quickly (at most 1-2 quick reads), identify the main bottleneck, breakable assumptions, and strategic direction, and emit the 2-tier Roofline JSON (`hard_ceiling` and `paradigm_ceiling` in exact verifier units ONLY if honestly grounded, otherwise `null`).",
 			].filter(Boolean).join("\n\n"),
 			{
 				signal: opts.signal,
@@ -378,7 +390,6 @@ export async function refineRooflineBound(
 			workspace: os.worktrees.trunkPath,
 			readOnly: true,
 			canSpawn: false,
-			requireOutputSchema: true,
 			maxTurns: 1,
 			cacheKeyPrefix: `${os.runId}:bound-analyst`,
 			toolScope: {
@@ -392,18 +403,22 @@ export async function refineRooflineBound(
 				sidekick: false,
 			},
 			systemPrompt:
-				"You are refining an empirical 2-tier Roofline Limit Ladder after the swarm broke the prior Tier-2 paradigm ceiling. Return ONLY strict JSON matching the schema.",
+				"You are refining an empirical 2-tier Roofline Limit Ladder after the swarm broke the prior Tier-2 paradigm ceiling. Keep `hard_ceiling`/`paradigm_ceiling` honest (use `null` if no tight numeric bound exists in the exact verifier units). Return ONLY strict JSON matching the schema.",
 		});
 		try {
+			const remWall = os.remainingWallMs?.();
+			const refineTimeout = remWall !== undefined
+				? Math.max(45_000, Math.min(90_000, Math.floor(remWall * 0.30)))
+				: 90_000;
 			const res = await analyst.runTurn(
 				[
 					`Goal: ${opts.goal}`,
 					`Prior Roofline rev ${opts.bound.revision}: Hard=${opts.bound.hardCeiling ?? "unbounded"}, Paradigm=${opts.bound.paradigmCeiling ?? "open"}, Bottleneck=${opts.bound.activeBottleneck}`,
 					`New Verified Best Score: ${opts.bestScore.toFixed(4)} (${opts.bound.metricName}) — broke prior ceiling!`,
 					opts.recentEvidence ? `Recent empirical evidence:\n${opts.recentEvidence.slice(0, 1500)}` : "",
-					"Derive the updated Tier-2 `paradigm_ceiling`, new `active_bottleneck`, and remaining `breakable_assumptions`.",
+					"Derive the updated Tier-2 `paradigm_ceiling` (or `null` if open), new `active_bottleneck`, and remaining `breakable_assumptions`.",
 				].filter(Boolean).join("\n\n"),
-				{ signal: opts.signal, outputSchema: BOUND_SCHEMA, timeoutMs: 30_000 },
+				{ signal: opts.signal, outputSchema: BOUND_SCHEMA, timeoutMs: refineTimeout },
 			);
 			const reparsed = parseBoundJson(res.finalText, current.revision + 1);
 			if (reparsed) {

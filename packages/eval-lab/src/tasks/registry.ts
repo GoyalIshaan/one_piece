@@ -1,12 +1,16 @@
 import type { EvalTask } from "../contracts.ts";
 import { adversarialSpecForgeTask } from "./adversarial-spec-forge/index.ts";
 import { causalIncidentMeshTask } from "./causal-incident-mesh/index.ts";
+import { coupledReactorDiscoveryTask } from "./coupled-reactor-discovery/index.ts";
 import { horizonRepoMigrationTask } from "./horizon-repo-migration/index.ts";
+import { jepsenRaftConsensusTask } from "./jepsen-raft-consensus/index.ts";
 import { miniCoopInterpTask } from "./mini-coop-interp/index.ts";
 import { miniOptPackTask } from "./mini-opt-pack/index.ts";
 import { mleBenchLiteTask } from "./mle-bench-lite/index.ts";
+import { proofInvariantForgeTask } from "./proof-invariant-forge/index.ts";
 import { siloJoinMicroTask } from "./silo-join-micro/index.ts";
 import { sweBenchVerifiedTask } from "./swe-bench-verified/index.ts";
+import { terminalBenchTask } from "./terminal-bench/index.ts";
 import { triageNeedleMeshTask } from "./triage-needle-mesh/index.ts";
 import { vliwKernelOptTask } from "./vliw-kernel-opt/index.ts";
 
@@ -20,12 +24,16 @@ export const EVAL_TASKS: readonly EvalTask[] = [
 	adversarialSpecForgeTask,
 	vliwKernelOptTask,
 	horizonRepoMigrationTask,
+	coupledReactorDiscoveryTask,
+	jepsenRaftConsensusTask,
+	proofInvariantForgeTask,
 ];
 
 /** Strict Docker-only industry-standard external benchmarks (require running Docker daemon + upstream dataset/images). */
 export const EXTERNAL_EVAL_TASKS: readonly EvalTask[] = [
 	sweBenchVerifiedTask,
 	mleBenchLiteTask,
+	terminalBenchTask,
 ];
 
 export const ALL_EVAL_TASKS: readonly EvalTask[] = [...EVAL_TASKS, ...EXTERNAL_EVAL_TASKS];

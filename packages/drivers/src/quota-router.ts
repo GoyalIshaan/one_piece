@@ -201,24 +201,9 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 			if (inProc.length) basePool = inProc;
 		}
 
-		// Serial critical-path orchestrator preference: prefer interactive low-latency drivers supporting
-		// structured steering/schemas (e.g. Directors, Planners, Integrators, Refineries) without hardcoding providers.
-		if (opts.preferFastOrchestrator && !opts.preferredDriverId && basePool.length > 1) {
-			const interactive = basePool.filter((id) => {
-				const caps = this.driverMap.get(id)?.driver.capabilities;
-				return Boolean(caps?.supportsSteer && caps?.supportsOutputSchema);
-			});
-			if (interactive.length) {
-				basePool = interactive;
-			} else {
-				const partial = basePool.filter((id) => {
-					const caps = this.driverMap.get(id)?.driver.capabilities;
-					return Boolean(caps?.supportsSteer || caps?.supportsOutputSchema);
-				});
-				if (partial.length) basePool = partial;
-			}
-		}
-
+		// Note: `preferFastOrchestrator` intentionally does NOT hard-exclude drivers by `supportsSteer`/
+		// `supportsOutputSchema` here; strict schema routing is handled by `requireOutputSchema`, while
+		// critical-path speed selection is driven dynamically by live observed EMA turn latency in `pickFreeDriver`.
 		return basePool;
 	}
 
@@ -237,9 +222,13 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 			const withLatency = withFreeSlots
 				.map((id) => ({ id, ms: this.emaLatencyMs.get(id) }))
 				.filter((x): x is { id: string; ms: number } => x.ms !== undefined && Number.isFinite(x.ms));
+			const unsampled = withFreeSlots.filter((id) => !this.emaLatencyMs.has(id));
 			if (withLatency.length >= 2) {
 				const minMs = Math.min(...withLatency.map((x) => x.ms));
-				const fast = withLatency.filter((x) => x.ms <= minMs * 1.5).map((x) => x.id);
+				const fastSampled = withLatency.filter((x) => x.ms <= minMs * 1.5).map((x) => x.id);
+				// Keep unsampled healthy drivers eligible so live latency telemetry can measure every driver
+				// instead of permanently starving drivers that have not yet run a turn.
+				const fast = [...fastSampled, ...unsampled];
 				if (fast.length) candidatePool = fast;
 			}
 		}

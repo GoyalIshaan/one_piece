@@ -248,10 +248,11 @@ describe("Pillar 4: Generation Ledger, Trajectory Engine, CUSUM, Pareto HV & Vis
 });
 
 describe("Pillar 3: Strict Docker SWE-bench Verified & MLE-bench Lite Ports", () => {
-	it("registers swe-bench-verified and mle-bench-lite in ALL_EVAL_TASKS with curated slices", () => {
+	it("registers swe-bench-verified, mle-bench-lite, and terminal-bench in ALL_EVAL_TASKS with curated slices", () => {
 		expect(getEvalTask("swe-bench-verified").id).toBe("swe-bench-verified");
 		expect(getEvalTask("mle-bench-lite").id).toBe("mle-bench-lite");
-		expect(ALL_EVAL_TASKS.length).toBe(10);
+		expect(getEvalTask("terminal-bench").id).toBe("terminal-bench");
+		expect(ALL_EVAL_TASKS.length).toBeGreaterThanOrEqual(14);
 		expect(SWE_BENCH_HARD_MULTIFILE_SLICE.length).toBe(12);
 		expect(MLE_BENCH_LITE_SLICE.length).toBe(8);
 		expect(officialSweBenchImage("django__django-11179", "x86_64")).toBe(

@@ -338,7 +338,16 @@ export class GeminiCliDriver implements WorkerDriver {
 				: [];
 			const created = await sendRpc("session/new", { cwd: spec.workspace, mcpServers });
 			acpSessionId = String(created?.sessionId ?? acpSessionId ?? "");
-			if (typeof created?.model === "string") resolvedModel = created.model;
+			if (model && acpSessionId) {
+				try {
+					await sendRpc("session/set_model", { sessionId: acpSessionId, modelId: model });
+					resolvedModel = model;
+				} catch {
+					if (typeof created?.model === "string") resolvedModel = created.model;
+				}
+			} else if (typeof created?.model === "string") {
+				resolvedModel = created.model;
+			}
 			if (acpSessionId) spec.onActivity?.({ type: "session", sessionId: acpSessionId, model: resolvedModel });
 		} catch (error) {
 			rl.close();
@@ -378,13 +387,26 @@ export class GeminiCliDriver implements WorkerDriver {
 					},
 				});
 				try {
-					await sendRpc("session/prompt", { sessionId: acpSessionId, prompt: [{ type: "text", text }] });
+					const res = await sendRpc("session/prompt", { sessionId: acpSessionId, prompt: [{ type: "text", text }] });
+					const rawUsage = res?.usage;
+					const durationMs = Date.now() - startedAt;
+					const usage: WorkerTurnResult["usage"] = rawUsage
+						? {
+							inputTokens: Number(rawUsage.inputTokens ?? rawUsage.input_tokens ?? 0) || undefined,
+							cachedTokens: Number(rawUsage.cachedReadTokens ?? rawUsage.cache_read_input_tokens ?? 0) || undefined,
+							cacheWriteTokens: Number(rawUsage.cachedWriteTokens ?? rawUsage.cache_creation_input_tokens ?? 0) || undefined,
+							outputTokens: Number(rawUsage.outputTokens ?? rawUsage.output_tokens ?? 0) || undefined,
+							reasoningTokens: Number(rawUsage.thoughtTokens ?? rawUsage.reasoningTokens ?? 0) || undefined,
+							totalTokens: Number(rawUsage.totalTokens ?? rawUsage.total_tokens ?? 0) || undefined,
+							durationMs,
+						}
+						: { durationMs };
 					return {
 						status: opts.signal?.aborted || cancel.wasCancelled() ? "interrupted" : "completed",
 						finalText: chunks.join("").trim(),
 						sessionId: acpSessionId,
 						model: resolvedModel,
-						usage: { durationMs: Date.now() - startedAt },
+						usage,
 					};
 				} catch (error) {
 					const raw = `${error instanceof Error ? error.message : String(error)}\n${stderr}`.trim();

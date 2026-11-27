@@ -990,4 +990,182 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 			rmSync(runDirEvo, { recursive: true, force: true });
 		}
 	});
+
+	it("RSI-17: routes orchestrators dynamically by live EMA latency without pinning to one CLI, applies orchestratorModel only on orchestrators, and cancels lingering Evolution stragglers once an accepted elite exists", async () => {
+		// 1. Dynamic EMA latency routing: agy-acp (without supportsSteer/supportsOutputSchema) wins when faster!
+		const spawnedModels: Array<{ driverId: string; role: string; model?: string }> = [];
+		const makeTrackedDriver = (
+			id: string,
+			kind: "codex-app-server" | "agy-acp",
+			caps: { steer: boolean; schema: boolean },
+		): WorkerDriver => ({
+			id,
+			kind,
+			capabilities: { supportsSteer: caps.steer, supportsResume: true, supportsOutputSchema: caps.schema, supportsMcpHttp: true },
+			async healthCheck() { return { driverId: id, kind, ok: true }; },
+			async spawn(spec) {
+				spawnedModels.push({ driverId: id, role: spec.role, model: spec.model });
+				return {
+					driverId: id,
+					sessionId: `sess-${id}`,
+					async runTurn() {
+						return { status: "completed", finalText: "ok", usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15, durationMs: 5 } };
+					},
+					async close() {},
+				};
+			},
+		});
+		const codexDrv = makeTrackedDriver("codex", "codex-app-server", { steer: true, schema: true });
+		const agyDrv = makeTrackedDriver("gemini", "agy-acp", { steer: false, schema: false });
+		const dynRouter = new DriverQuotaRouter({
+			drivers: [
+				{ driver: codexDrv, config: { id: "codex", kind: "codex-app-server", maxConcurrent: 1 } },
+				{ driver: agyDrv, config: { id: "gemini", kind: "agy-acp", orchestratorModel: "gemini-4-neon-medium", maxConcurrent: 1 } },
+			],
+			roles: { default: ["codex", "gemini"], planner: ["codex", "gemini"], worker: ["codex", "gemini"] },
+		});
+		// Suppose gemini (using orchestratorModel) is observed faster than codex -> gemini dynamically wins!
+		dynRouter.reportTurnLatency("codex", 95_000);
+		dynRouter.reportTurnLatency("gemini", 28_000);
+		for (let i = 0; i < 4; i++) {
+			const sel = await dynRouter.acquireForRole("planner", { preferFastOrchestrator: true });
+			expect(sel.driver.id).toBe("gemini");
+			sel.release();
+		}
+		// If gemini is busy, codex immediately takes the slot instead of stalling
+		const held = await dynRouter.acquireForRole("planner", { preferFastOrchestrator: true });
+		expect(held.driver.id).toBe("gemini");
+		const overflow = await dynRouter.acquireForRole("planner", { preferFastOrchestrator: true });
+		expect(overflow.driver.id).toBe("codex");
+		held.release();
+		overflow.release();
+
+		// 2. SwarmOS applies config.orchestratorModel to planner/integrator but NOT leaf workers
+		const repoModel = initTempGitRepo({ "x.txt": "1\n" });
+		const runDirModel = mkdtempSync(join(tmpdir(), "onepiece-rsi17-orch-model-"));
+		try {
+			const storeM = new MemoryStore();
+			const osM = await SwarmOS.create({
+				runId: "run-rsi17-orch-model",
+				runDir: runDirModel,
+				workspace: repoModel,
+				topology: "single",
+				goal: { title: "Model tier test", text: "Verify orchestratorModel vs worker model" },
+				store: storeM,
+				router: dynRouter,
+			});
+			try {
+				const plannerH = await osM.spawnWorker({ role: "planner", handle: "p-fast", preferredDriverId: "gemini", readOnly: true });
+				await plannerH.close();
+				const workerH = await osM.spawnWorker({ role: "worker", handle: "w-deep", preferredDriverId: "gemini" });
+				await workerH.close();
+				expect(spawnedModels.find((m) => m.role === "planner" && m.driverId === "gemini")?.model).toBe("gemini-4-neon-medium");
+				expect(spawnedModels.find((m) => m.role === "worker" && m.driverId === "gemini")?.model).toBeUndefined();
+			} finally {
+				await osM.dispose();
+			}
+		} finally {
+			rmSync(repoModel, { recursive: true, force: true });
+			rmSync(runDirModel, { recursive: true, force: true });
+		}
+
+		// 3. Evolution cancels lingering slow background stragglers as soon as Director concludes with an accepted elite!
+		const repoStraggler = initTempGitRepo({ "score.txt": "1\n" });
+		const runDirStraggler = mkdtempSync(join(tmpdir(), "onepiece-rsi17-straggler-"));
+		try {
+			let stragglerAborted = false;
+			const stragglerDriver: WorkerDriver = {
+				id: "scripted-straggler",
+				kind: "pi-in-process",
+				capabilities: { supportsSteer: true, supportsResume: true, supportsOutputSchema: true, supportsMcpHttp: false },
+				async healthCheck() { return { driverId: "scripted-straggler", kind: "pi-in-process", ok: true }; },
+				async spawn(spec) {
+					const byName = new Map((spec.tools ?? []).map((t) => [t.name, t]));
+					return {
+						driverId: "scripted-straggler",
+						async runTurn(prompt, opts) {
+							const ctx = {
+								runId: spec.runId,
+								agentId: spec.agentId,
+								role: spec.role,
+								workspace: spec.workspace,
+								signal: opts?.signal ?? new AbortController().signal,
+							};
+							if (spec.role === "planner" && byName.has("evo_launch_family")) {
+								// Launch one fast winning family and one slow straggler family
+								await byName.get("evo_launch_family")!.execute(
+									{ name: "FastWinner", hypothesis: "Fast", niche_tag: "fast", seed_prompt: "FAST_WIN" },
+									ctx,
+								);
+								await byName.get("evo_launch_family")!.execute(
+									{ name: "SlowStraggler", hypothesis: "Slow", niche_tag: "slow", seed_prompt: "SLOW_STRAGGLER" },
+									ctx,
+								);
+								// Await ANY -> FastWinner returns score 20, Director finishes without waiting for SlowStraggler!
+								await byName.get("evo_await")!.execute({ mode: "any" }, ctx);
+								return { status: "completed", finalText: "Accepted fast elite; concluding.", usage: { inputTokens: 30, outputTokens: 10, totalTokens: 40 } };
+							}
+							if (prompt.includes("FAST_WIN")) {
+								writeFileSync(join(spec.workspace, "score.txt"), "20\n");
+								await byName.get("report_finding")!.execute(
+									{ claim: "Fast elite 20", summary: "Score 20", level: "exact_check" },
+									ctx,
+								);
+								return { status: "completed", finalText: "Fast winner done", usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30 } };
+							}
+							// Slow straggler: blocks until cancelled by Evolution finally block!
+							return new Promise((resolve) => {
+								const done = () => {
+									stragglerAborted = true;
+									resolve({ status: "interrupted", finalText: "", usage: { inputTokens: 10, outputTokens: 0, totalTokens: 10 } });
+								};
+								if (opts?.signal?.aborted) return done();
+								opts?.signal?.addEventListener("abort", done, { once: true });
+							});
+						},
+						async close() {},
+					};
+				},
+			};
+			const storeStr = new MemoryStore();
+			const routerStr = new DriverQuotaRouter({
+				drivers: [{ driver: stragglerDriver, config: { id: "scripted-straggler", kind: "pi-in-process", maxConcurrent: 4 } }],
+				roles: { default: ["scripted-straggler"] },
+			});
+			const osStr = await SwarmOS.create({
+				runId: "run-rsi17-straggler",
+				runDir: runDirStraggler,
+				workspace: repoStraggler,
+				topology: "evolution",
+				goal: { title: "Straggler Cancel", text: "Maximize score.txt" },
+				verifier: {
+					name: "score-num",
+					version: "1.0.0",
+					scopes: ["deliverable"],
+					defaultScope: "deliverable",
+					async check({ workspace }) {
+						const v = Number(readFileSync(join(workspace, "score.txt"), "utf8").trim()) || 0;
+						return { status: v >= 10 ? "passed" : "failed", score: v, message: `score=${v}` };
+					},
+				},
+				store: storeStr,
+				router: routerStr,
+			});
+			try {
+				const t0 = Date.now();
+				const out = await osStr.execute(evolutionTopology({ controlMode: "eval", estimateBounds: false }));
+				expect(Date.now() - t0).toBeLessThan(4_000);
+				expect(stragglerAborted).toBe(true);
+				expect(out.nominatedFindingId).toBeTruthy();
+				expect(storeStr.get("findings", out.nominatedFindingId!)?.score).toBe(20);
+				const phases = storeStr.events("run-rsi17-straggler", { types: ["phase.changed"] });
+				expect(phases.some((e) => e.data.to === "evolution-straggler-cancel")).toBe(true);
+			} finally {
+				await osStr.dispose();
+			}
+		} finally {
+			rmSync(repoStraggler, { recursive: true, force: true });
+			rmSync(runDirStraggler, { recursive: true, force: true });
+		}
+	});
 });
