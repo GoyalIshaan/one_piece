@@ -705,5 +705,75 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 			rmSync(repo2, { recursive: true, force: true });
 			rmSync(runDir2, { recursive: true, force: true });
 		}
+
+		// Step 1b: Monotonic greedy rollback when 3 clean branches exist and branch 3 semantically regresses 1+2!
+		const repo3 = initTempGitRepo({ "a.txt": "0\n", "b.txt": "0\n", "poison.txt": "ok\n" });
+		const runDir3 = mkdtempSync(join(tmpdir(), "onepiece-v4-salvage3-"));
+		try {
+			const driver = makeScriptedDriver(async () => "done");
+			const store = new MemoryStore();
+			const router = new DriverQuotaRouter({
+				drivers: [{ driver, config: { id: "scripted-v4", kind: "pi-in-process", maxConcurrent: 2 } }],
+				roles: { default: ["scripted-v4"] },
+			});
+			const os = await SwarmOS.create({
+				runId: "run-salvage-greedy",
+				runDir: runDir3,
+				workspace: repo3,
+				topology: "custom-salvage-greedy",
+				goal: { title: "Greedy salvage rollback", text: "Solve a and b without poisoning" },
+				verifier: {
+					name: "ab-no-poison",
+					version: "1.0.0",
+					scopes: ["deliverable"],
+					defaultScope: "deliverable",
+					async check({ workspace }) {
+						const poisoned = readFileSync(join(workspace, "poison.txt"), "utf8").trim() !== "ok";
+						if (poisoned) return { status: "failed", score: 0, message: "poisoned" };
+						const a = readFileSync(join(workspace, "a.txt"), "utf8").trim() === "1";
+						const b = readFileSync(join(workspace, "b.txt"), "utf8").trim() === "1";
+						return { status: a && b ? "passed" : "failed", score: (a ? 0.5 : 0) + (b ? 0.5 : 0), message: `a=${a},b=${b}` };
+					},
+				},
+				store,
+				router,
+			});
+
+			const topo3: TopologyPlugin = {
+				name: "custom-salvage-greedy",
+				description: "2 good disjoint branches + 1 clean-merging semantically regressing branch",
+				async run(api) {
+					const w1 = await api.spawnWorker({ role: "worker", handle: "w1" });
+					writeFileSync(join(w1.workspace, "a.txt"), "1\n");
+					api.worktrees.commitWip(w1.workspace, "solve a");
+					await w1.close();
+
+					const w2 = await api.spawnWorker({ role: "worker", handle: "w2" });
+					writeFileSync(join(w2.workspace, "b.txt"), "1\n");
+					api.worktrees.commitWip(w2.workspace, "solve b");
+					await w2.close();
+
+					const w3 = await api.spawnWorker({ role: "worker", handle: "w3-poison" });
+					writeFileSync(join(w3.workspace, "poison.txt"), "broken\n");
+					api.worktrees.commitWip(w3.workspace, "introduce regression");
+					await w3.close();
+
+					return { status: "stopped", summary: "Cutoff before merge" };
+				},
+			};
+
+			try {
+				const out = await os.execute(topo3);
+				expect(out.nominatedFindingId).toBeTruthy();
+				const finding = store.get("findings", out.nominatedFindingId!)!;
+				expect(finding.status).toBe("accepted");
+				expect(finding.score).toBe(1.0);
+			} finally {
+				await os.dispose();
+			}
+		} finally {
+			rmSync(repo3, { recursive: true, force: true });
+			rmSync(runDir3, { recursive: true, force: true });
+		}
 	});
 });

@@ -204,7 +204,7 @@ async function runSilentBestOfN(
 		// cross-seat communication; mechanically assemble those disjoint seat files just like swarm trunk
 		// assembly so `silent_bon` is a fair, non-strawman no-communication baseline (all 4 seats present).
 		const higher = task.higherIsBetter ?? true;
-		let chosen: { dir: string; sha256: string; score: number; passed: boolean } | undefined;
+		let chosen: { dir: string; sha256: string; score: number; passed: boolean; partialFallback?: boolean } | undefined;
 
 		const resolvedSeats: readonly SeatSpec[] = spec.seats?.length
 			? spec.seats
@@ -282,12 +282,13 @@ async function runSilentBestOfN(
 					atWallMs: Math.max(0, Date.now() - began),
 					acceptedByVerifier: pub.passed,
 				});
-				if (pub.passed) {
+				if (pub.passed || pub.score > 0) {
 					chosen = {
 						dir: assembledDir,
 						sha256: assembledSha,
 						score: pub.score,
 						passed: pub.passed,
+						...(!pub.passed ? { partialFallback: true } : {}),
 					};
 				}
 			}
@@ -295,7 +296,7 @@ async function runSilentBestOfN(
 
 		// For unsharded tasks (or fallback when no sharded seat files were produced), pick the best
 		// individual seat artifact using `task.publicCheck()` only.
-		if (!chosen) {
+		if (!chosen || !chosen.passed) {
 			for (const sub of subReceipts) {
 				if (!sub.nominatedArtifactDir || !existsSync(sub.nominatedArtifactDir)) continue;
 				const pub = task.publicCheck
@@ -320,6 +321,7 @@ async function runSilentBestOfN(
 						sha256: sub.nominatedSha256,
 						score: pub.score,
 						passed: pub.passed,
+						...(!pub.passed && sub.partialFallback ? { partialFallback: true } : {}),
 					};
 				}
 			}
@@ -333,6 +335,7 @@ async function runSilentBestOfN(
 				nominatedAtTokens: cumulativeTokens,
 				nominatedAtWallMs: Date.now() - began,
 				autoNominated: true as const,
+				...(chosen.partialFallback ? { partialFallback: true as const } : {}),
 			}
 			: { autoNominated: false as const };
 		return {

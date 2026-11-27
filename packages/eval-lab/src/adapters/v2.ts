@@ -253,6 +253,7 @@ export function createV2Adapter(options: V2AdapterOptions): HarnessAdapter {
 				const nomEvents = store.events(spec.runId, { types: ["run.nominated"] });
 				const lastNom = nomEvents.at(-1);
 				const wasAutoNominated = Boolean(lastNom?.data.auto);
+				const wasPartialFallback = Boolean(lastNom?.data.partialFallback);
 				const nominatedFindingId = outcome.nominatedFindingId;
 				const nominatedRevision = outcome.nominatedRevision ?? 1;
 
@@ -277,6 +278,7 @@ export function createV2Adapter(options: V2AdapterOptions): HarnessAdapter {
 						nominatedAtTokens: nomSnap?.atTokens ?? cumulativeTokens,
 						nominatedAtWallMs: nomSnap?.atWallMs ?? Date.now() - began,
 						autoNominated: wasAutoNominated,
+						...(wasPartialFallback ? { partialFallback: true as const } : {}),
 					}
 					: { autoNominated: false as const };
 

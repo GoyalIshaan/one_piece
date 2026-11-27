@@ -228,6 +228,7 @@ export type ReceiptNomination =
 		readonly nominatedAtTokens?: number;
 		readonly nominatedAtWallMs?: number;
 		readonly autoNominated: boolean;
+		readonly partialFallback?: boolean;
 	}
 	| {
 		readonly nominatedArtifactDir?: never;
@@ -235,6 +236,7 @@ export type ReceiptNomination =
 		readonly nominatedAtTokens?: never;
 		readonly nominatedAtWallMs?: never;
 		readonly autoNominated: false;
+		readonly partialFallback?: never;
 	};
 
 export type HarnessRunReceipt = {
@@ -514,6 +516,7 @@ export type Scorecard = {
 	bestOfflinePass: boolean;
 	bestOfflineScore: number;
 	autoNominated: boolean;
+	partialFallback?: boolean;
 	nominatedSha256?: string;
 	losses: LossDecomposition;
 	tokens: TokenBreakdown;

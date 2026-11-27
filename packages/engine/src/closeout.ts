@@ -103,42 +103,86 @@ export class CloseoutController {
 		const baselinePartial = this.trust.bestPartialScoredFinding?.(this.runId)?.score ?? 0;
 		const salvageDir = wt.createDetachedWorktree(wt.baseSha, `closeout-salvage-${Date.now()}`);
 		try {
+			const verifySig = this.closeoutSignal && !this.closeoutSignal.aborted
+				? this.closeoutSignal
+				: new AbortController().signal;
+			const runCheck = async () =>
+				this.trust.verifier!.check({
+					workspace: salvageDir,
+					artifactSha256: wt.treeSha?.(salvageDir) ?? wt.diffSha(salvageDir),
+					scope: this.trust.verifier!.defaultScope,
+					signal: verifySig,
+				});
+
 			const mergedBranches: string[] = [];
-			let lastGoodSha = wt.baseSha;
-			let runningScore = baselinePartial;
 			for (const cand of candidates.slice(0, 8)) {
 				if (this.closeoutSignal?.aborted) break;
 				const merged = wt.mergeBranchIntoWorktree(salvageDir, cand.branch, `closeout-salvage: ${cand.branch}`);
 				if (!merged.ok) continue;
 				mergedBranches.push(cand.branch);
-				lastGoodSha = merged.commitSha;
 			}
 			if (mergedBranches.length < 2 || this.closeoutSignal?.aborted) return;
 
-			// Verify the clean-merged salvage tree once (0 LLM tokens!)
-			const verifySig = this.closeoutSignal && !this.closeoutSignal.aborted
-				? this.closeoutSignal
-				: new AbortController().signal;
-			const checkRes = await this.trust.verifier.check({
-				workspace: salvageDir,
-				artifactSha256: wt.treeSha?.(salvageDir) ?? wt.diffSha(salvageDir),
-				scope: this.trust.verifier.defaultScope,
-				signal: verifySig,
-			});
-			const salvageScore = typeof checkRes.score === "number" && Number.isFinite(checkRes.score) ? checkRes.score : 0;
-			const worthSaving = checkRes.status === "passed" || salvageScore > runningScore + 1e-9;
-			if (!worthSaving) {
-				wt.resetWorktree(salvageDir, lastGoodSha);
+			// Fast path: verify the clean-merged salvage tree once (0 LLM tokens!)
+			let finalCheck = await runCheck();
+			let finalScore = typeof finalCheck.score === "number" && Number.isFinite(finalCheck.score) ? finalCheck.score : 0;
+			let finalBranches = mergedBranches;
+
+			// Monotonic greedy fallback: if full merge did not pass and failed to beat baseline (or if 3+ branches
+			// were combined and one branch caused a semantic regression), rebuild greedily skipping any branch that
+			// fails to improve or regresses score.
+			if (finalCheck.status !== "passed" && mergedBranches.length >= 2 && !this.closeoutSignal?.aborted) {
+				wt.resetWorktree(salvageDir, wt.baseSha);
+				let bestSha = wt.baseSha;
+				let bestScore = baselinePartial;
+				let bestPassed = false;
+				const kept: string[] = [];
+				for (const cand of candidates.slice(0, 8)) {
+					if (this.closeoutSignal?.aborted) break;
+					const merged = wt.mergeBranchIntoWorktree(salvageDir, cand.branch, `closeout-salvage-greedy: ${cand.branch}`);
+					if (!merged.ok) continue;
+					const stepCheck = await runCheck();
+					const stepScore = typeof stepCheck.score === "number" && Number.isFinite(stepCheck.score) ? stepCheck.score : 0;
+					const improves =
+						(stepCheck.status === "passed" && !bestPassed) ||
+						(stepCheck.status === "passed" && stepScore >= bestScore - 1e-9) ||
+						(!bestPassed && stepScore >= bestScore - 1e-9 && (kept.length === 0 || stepScore > bestScore + 1e-9));
+					if (improves) {
+						bestSha = merged.commitSha;
+						bestScore = Math.max(bestScore, stepScore);
+						bestPassed = bestPassed || stepCheck.status === "passed";
+						kept.push(cand.branch);
+						if (bestPassed) break;
+					} else {
+						wt.resetWorktree(salvageDir, bestSha);
+					}
+				}
+				if (kept.length >= 2 && (bestPassed || bestScore > finalScore + 1e-9)) {
+					wt.resetWorktree(salvageDir, bestSha);
+					finalCheck = await runCheck();
+					finalScore = typeof finalCheck.score === "number" && Number.isFinite(finalCheck.score) ? finalCheck.score : bestScore;
+					finalBranches = kept;
+				} else if (finalScore > baselinePartial + 1e-9) {
+					// Restore fast-path full merge if it beat greedy fallback
+					wt.resetWorktree(salvageDir, wt.baseSha);
+					for (const br of mergedBranches) {
+						wt.mergeBranchIntoWorktree(salvageDir, br, `closeout-salvage-restore: ${br}`);
+					}
+				}
+			}
+
+			const worthSaving = finalCheck.status === "passed" || finalScore > baselinePartial + 1e-9;
+			if (!worthSaving || finalBranches.length < 2) {
 				return;
 			}
 			await this.trust.submitFinding(
 				{
 					agentId: "closeout-salvage",
 					workspace: salvageDir,
-					claim: `Mechanical closeout salvage (${mergedBranches.length} clean-merged branches)`,
-					summary: `Zero-LLM conflict-free merge of [${mergedBranches.join(", ")}] during closeout grace window.`,
+					claim: `Mechanical closeout salvage (${finalBranches.length} clean-merged branches)`,
+					summary: `Zero-LLM conflict-free merge of [${finalBranches.join(", ")}] during closeout grace window.`,
 					level: "empirical",
-					score: checkRes.score,
+					score: finalCheck.score,
 				},
 				verifySig,
 			);

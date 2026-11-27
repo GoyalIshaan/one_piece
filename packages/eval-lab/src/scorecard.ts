@@ -1028,6 +1028,7 @@ export async function extractScorecard(options: ExtractScorecardOptions): Promis
 		bestOfflinePass,
 		bestOfflineScore,
 		autoNominated: receipt.autoNominated,
+		...(receipt.partialFallback ? { partialFallback: true } : {}),
 		nominatedSha256: receipt.nominatedSha256,
 		...toScorecardFaultState(faults),
 		losses,

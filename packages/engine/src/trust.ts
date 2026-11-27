@@ -441,6 +441,7 @@ export class TrustLayer implements TrustService {
 				if (f.submissions.length === 0) return false;
 				const latestSub = f.submissions.at(-1)!;
 				if (!latestSub.artifactSha256 || !latestSub.snapshotDir) return false;
+				if (!latestSub.checks.some((c) => c.kind === "suite" && c.status !== "error")) return false;
 				const score = f.score ?? latestSub.score;
 				return typeof score === "number" && Number.isFinite(score) && score > 0;
 			});

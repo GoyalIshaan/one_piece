@@ -416,11 +416,18 @@ describe("eval-lab <-> one_piece v2 SwarmOS end-to-end integration", () => {
 			expect(silent.hasHarnessFault).toBe(false);
 			expect(swarm.hasHarnessFault).toBe(false);
 			expect(solo.deliveredPass).toBe(false);
-			expect(solo.autoNominated).toBe(false);
+			// Harness v4 Step-2 Verified Partial Fallback honestly delivers solo's valid 1/4 seat artifact
+			// with `partialFallback: true`, zero nominationLoss, and zero falseCertificationRate.
+			expect(solo.autoNominated).toBe(true);
+			expect(solo.partialFallback).toBe(true);
+			expect(solo.deliveredScore).toBe(0.25);
+			expect(solo.losses.nominationLoss).toBe(0);
+			expect(solo.losses.falseCertificationRate).toBe(0);
 			expect(silent.deliveredPass).toBe(false);
 			// Fair non-strawman silent_bon mechanically assembles all 4 disjoint seat files (passing public schema),
 			// yet without Board communication Seats 1..3 have offset=0 so only Seat 0 (1/4 = 0.25) is correct.
 			expect(silent.autoNominated).toBe(true);
+			expect(silent.partialFallback).toBeUndefined();
 			expect(silent.deliveredScore).toBe(0.25);
 			expect(swarm.deliveredPass).toBe(true);
 			expect(swarm.deliveredScore).toBe(1);
