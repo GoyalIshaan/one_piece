@@ -241,6 +241,8 @@ export interface QuotaPoolRouter {
 			strictCapabilities?: boolean;
 			/** Prefer fast in-process API drivers (`kind === "pi-in-process"`) when registered for this role (e.g. planner/reviewer). */
 			preferInProcess?: boolean;
+			/** Prefer low-latency interactive orchestration drivers (supportsSteer/supportsOutputSchema + lowest observed EMA turn latency). */
+			preferFastOrchestrator?: boolean;
 			signal?: AbortSignal;
 		},
 	): Promise<DriverPoolSelection>;
@@ -248,6 +250,8 @@ export interface QuotaPoolRouter {
 	reportQuotaError(driverId: string, error: QuotaErrorClass): void;
 	/** Clear cooldown state after a successful turn. */
 	reportSuccess(driverId: string): void;
+	/** Record observed turn latency (ms) so critical-path roles can route around high-latency deep-reasoning stragglers. */
+	reportTurnLatency?(driverId: string, durationMs: number): void;
 	/** Current quota/cooldown status snapshot for all registered drivers. */
 	status(): QuotaDriverStatus[];
 }

@@ -345,6 +345,8 @@ interface SpawnWorkerRequestBase {
 	strictCapabilities?: boolean;
 	/** Prefer fast in-process API driver when available for control-plane roles. */
 	preferInProcess?: boolean;
+	/** Prefer low-latency interactive orchestration drivers for serial critical-path roles (director/planner/integrator). */
+	preferFastOrchestrator?: boolean;
 	/** Reuse an existing workspace path instead of creating a new git worktree. */
 	workspace?: string;
 	/** Base git ref to branch the new worktree from (defaults to trunk baseSha). */

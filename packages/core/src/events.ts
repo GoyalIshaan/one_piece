@@ -97,7 +97,17 @@ export interface LifecycleEvents {
 	"quota.cooldown": { driverId: string; until: number; reason: string };
 	"quota.drained": { driverId: string; reason: string };
 	"governor.scaled": { driverId: string; prevWindow: number; nextWindow: number; reason: string; freeMemMb: number; cpuLoadRatio: number };
-	"decision.evaluated": { purpose: string; provider: string; model: string; questionCount: number; inputTokens: number; latencyMs: number };
+	"decision.evaluated": {
+		purpose: string;
+		provider: string;
+		model: string;
+		questionCount: number;
+		inputTokens: number;
+		latencyMs: number;
+		choice?: string;
+		confidence?: number;
+		probabilities?: Record<string, number>;
+	};
 	"board.promoted": {
 		postId: string;
 		novelty?: number;

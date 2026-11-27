@@ -128,6 +128,72 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 				higherIsBetter: currentBound?.higherIsBetter ?? true,
 			});
 
+			// Live agent -> family/operator registry so ANY verified finding (from leaf workers,
+			// Child Family Directors, OR Root Director) streams into `EvolutionArchiveService` immediately!
+			const agentMeta = new Map<
+				string,
+				{ readonly familyId: string; readonly operator: EvolutionOperator; readonly parentFindingIds?: readonly string[] }
+			>();
+			let directorLaunchedAnyFamily = false;
+			let directorDirectFamilyId: string | undefined;
+			const ensureDirectorDirectFamily = (directorAgentId: string): string => {
+				if (directorDirectFamilyId && archive.getFamily(directorDirectFamilyId)) return directorDirectFamilyId;
+				const fam = archive.launchFamily({
+					directorAgentId,
+					name: "director-direct",
+					hypothesis: "Direct verified synthesis authored by Evolution Director",
+					nicheTag: "director-direct",
+					depth: 0,
+				});
+				directorDirectFamilyId = fam.id;
+				return fam.id;
+			};
+
+			const unsubLiveArchive = os.bus.on((ev) => {
+				if (ev.runId !== os.runId || ev.type !== "finding.verdict") return;
+				const findingId = typeof ev.data.findingId === "string" ? ev.data.findingId : undefined;
+				if (!findingId) return;
+				const finding = os.store.get("findings", findingId);
+				if (!finding) return;
+				const author = os.store.get("agents", finding.authorAgentId);
+				if (!author?.branch) return;
+				const meta = agentMeta.get(author.id);
+				const familyId =
+					meta?.familyId ??
+					(author.subtreeId && archive.getFamily(author.subtreeId)
+						? author.subtreeId
+						: directorLaunchedAnyFamily
+							? ensureDirectorDirectFamily(author.id)
+							: undefined);
+				if (!familyId) return;
+				// Commit any dirty WIP on the author's branch so evo_inspect_diff / evo_spawn_crossover immediately see the verified code!
+				if (author.workspace) {
+					try {
+						os.worktrees.commitWip(author.workspace, `evo-verified(${finding.id})`);
+					} catch {
+						// Best-effort commit; worktree may already be clean or closed.
+					}
+				}
+				const headSha = author.workspace ? os.worktrees.headSha(author.workspace) ?? os.worktrees.baseSha : os.worktrees.baseSha;
+				const sub = finding.submissions.at(-1);
+				const treeSha =
+					sub?.treeSha ??
+					sub?.artifactSha256 ??
+					(author.workspace ? os.worktrees.treeSha?.(author.workspace) ?? os.worktrees.diffSha(author.workspace) : headSha);
+				const diffStat = author.workspace ? os.worktrees.diffStat(author.workspace, os.worktrees.baseSha) : "";
+				archive.recordCandidate({
+					finding,
+					familyId,
+					branch: author.branch,
+					commitSha: headSha,
+					treeSha,
+					operator: meta?.operator ?? (author.role === "planner" ? "subdirector" : "mutate"),
+					parentFindingIds: meta?.parentFindingIds ?? finding.buildsOn,
+					diffStat,
+					summary: finding.summary || finding.claim,
+				});
+			});
+
 			const syncControlPlane = async (): Promise<"running" | "coalescing" | "aborted"> => {
 				const gate = (await os.waitIfPaused?.(signal)) ?? (signal.aborted ? "aborted" : "running");
 				const polled = os.pollControl?.();
@@ -251,6 +317,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 				baseRef: string;
 				prompt: string;
 				parentFindingIds?: readonly string[];
+				avoidDrivers?: readonly string[];
 				crossoverMeta?: { crossoverId: string; parentA: string; parentB: string; branchA: string; branchB: string; parentMaxScore: number; refPath?: string };
 			}): ActiveEvolutionJob => {
 				const jobId = newId("evo");
@@ -260,17 +327,22 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 				let runningHandle: WorkerHandle | undefined;
 				let cancelled = false;
 
-				const promise = (async () => {
+				const runAttempt = async (attemptIdx: number, avoidDrivers?: readonly string[]) => {
 					let worker: WorkerHandle | undefined;
+					let stragglerAbort: AbortController | undefined;
+					let nudgeTimer: ReturnType<typeof setTimeout> | undefined;
+					let stragglerTimer: ReturnType<typeof setTimeout> | undefined;
+					let stragglerTriggered = false;
 					try {
 						const combined = AbortSignal.any([signal, jobAbort.signal]);
 						worker = await os.spawnWorker({
 							role: "worker",
-							handle: params.handle,
+							handle: attemptIdx > 0 ? `${params.handle}-h${attemptIdx}` : params.handle,
 							parentAgentId: params.directorAgentId,
 							subtreeId: params.familyId,
 							depth: (family?.depth ?? 0) + 1,
 							baseRef: params.baseRef,
+							avoidDrivers,
 							canSpawn: false,
 							passiveSnapshotOnExit: false,
 							cacheKeyPrefix: `${os.runId}:evolution-mutator`,
@@ -291,30 +363,90 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 							},
 							systemPrompt: [
 								"You are an asynchronous evolutionary mutator in an isolated git worktree (cannot spawn sub-agents).",
-								"Implement ONE focused, testable improvement (or code-level merge if assigned crossover), verify it rigorously, call `report_finding` with a numeric `score` when measurable, and post concise insights/dead-ends via `board_post`.",
+								"Build a COMPLETE, self-contained, end-to-end verifiable candidate (or code-level crossover merge), test it rigorously, call `report_finding` with a numeric `score` when measurable, and post concise insights/dead-ends via `board_post`.",
+								"Avoid prolonged silent analysis: write and verify a concrete working baseline quickly, then iterate.",
 							].join("\n"),
 						});
 						runningHandle = worker;
+						agentMeta.set(worker.agent.id, {
+							familyId: params.familyId,
+							operator: params.operator,
+							parentFindingIds: params.parentFindingIds,
+						});
 						archive.attachAgent(params.familyId, worker.agent.id);
 						if (cancelled || jobAbort.signal.aborted) {
 							return {
-								id: jobId,
-								familyId: params.familyId,
-								handle: worker.agent.handle,
-								role: "worker" as const,
-								operator: params.operator,
-								status: "interrupted",
-								branch: worker.branch,
-								summary: "Cancelled before turn start.",
+								handoffDriver: undefined as string | undefined,
+								result: {
+									id: jobId,
+									familyId: params.familyId,
+									handle: worker.agent.handle,
+									role: "worker" as const,
+									operator: params.operator,
+									status: "interrupted",
+									branch: worker.branch,
+									summary: "Cancelled before turn start.",
+								},
 							};
 						}
 
 						const baseHeadSha = os.worktrees.headSha(worker.workspace) ?? params.baseRef;
-						const res = await worker.runTurn(params.prompt, { signal: combined });
+						// Zero-Diff Straggler Watchdog: if a worker on a multi-driver pool makes zero edits
+						// and zero findings for an extended window, nudge once then hand off cleanly to an alternate driver!
+						const remWall = os.remainingWallMs?.();
+						const canHandoff =
+							attemptIdx === 0 &&
+							os.router.drivers().length > 1 &&
+							remWall !== undefined &&
+							remWall > 55_000;
+						const stragglerMs = canHandoff ? Math.min(80_000, Math.floor(remWall * 0.40)) : 0;
+						let turnSignal = combined;
+						if (canHandoff && stragglerMs >= 22_000) {
+							stragglerAbort = new AbortController();
+							turnSignal = AbortSignal.any([combined, stragglerAbort.signal]);
+							const wRef = worker;
+							const hasZeroProgress = (): boolean => {
+								const curHead = os.worktrees.headSha(wRef.workspace) ?? baseHeadSha;
+								const dirty = os.worktrees.diffStat(wRef.workspace, baseHeadSha).trim();
+								const hasFnd = os.store.list("findings", { runId: os.runId }).some((f) => f.authorAgentId === wRef.agent.id);
+								return curHead === baseHeadSha && !dirty && !hasFnd;
+							};
+							nudgeTimer = setTimeout(() => {
+								if (combined.aborted || !hasZeroProgress()) return;
+								void wRef.steer?.("Time check: stop analyzing and write + verify a concrete working implementation edit in your workspace NOW.").catch(() => {});
+							}, Math.floor(stragglerMs * 0.6));
+							nudgeTimer.unref?.();
+
+							stragglerTimer = setTimeout(() => {
+								if (combined.aborted || os.isInCloseoutReserve() || !hasZeroProgress()) return;
+								stragglerTriggered = true;
+								os.bus.emit(
+									os.runId,
+									"agent.stalled",
+									{
+										agentId: wRef.agent.id,
+										reason: `Evolution worker ${wRef.agent.handle} made 0 edits after ${Math.round(stragglerMs / 1000)}s on ${wRef.agent.driverId}; handing off to alternate driver`,
+									},
+									wRef.agent.id,
+								);
+								stragglerAbort?.abort(new Error(`Zero-diff straggler handoff after ${stragglerMs}ms`));
+							}, stragglerMs);
+							stragglerTimer.unref?.();
+						}
+
+						const res = await worker.runTurn(params.prompt, { signal: turnSignal });
+						if (nudgeTimer) clearTimeout(nudgeTimer);
+						if (stragglerTimer) clearTimeout(stragglerTimer);
+
 						const wipSha = res.workspaceSnapshot?.wipSha ?? os.worktrees.commitWip(worker.workspace, `evo(${params.familyId}:${params.operator})`);
 						const headAfter = res.workspaceSnapshot?.headSha ?? os.worktrees.headSha(worker.workspace) ?? baseHeadSha;
 						// Compare strictly against this worker's own parent branch head (`baseHeadSha`), NOT global repo baseSha!
 						const hasEdits = Boolean(wipSha) || (Boolean(headAfter) && headAfter !== baseHeadSha);
+
+						if (stragglerTriggered && !hasEdits && !cancelled && !signal.aborted && !os.isInCloseoutReserve()) {
+							return { handoffDriver: worker.agent.driverId, result: undefined };
+						}
+
 						const treeSha = res.workspaceSnapshot?.treeSha ?? os.worktrees.treeSha?.(worker.workspace) ?? os.worktrees.diffSha(worker.workspace);
 						const diffStat = os.worktrees.diffStat(worker.workspace, baseHeadSha);
 
@@ -382,17 +514,48 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 						}
 
 						return {
+							handoffDriver: undefined as string | undefined,
+							result: {
+								id: jobId,
+								familyId: params.familyId,
+								handle: worker.agent.handle,
+								role: "worker" as const,
+								operator: params.operator,
+								status: res.status,
+								branch: worker.branch,
+								findingId: finding?.id,
+								score,
+								accepted,
+								summary: (finding?.summary || res.finalText || "Worker finished.").slice(0, 360),
+							},
+						};
+					} finally {
+						if (nudgeTimer) clearTimeout(nudgeTimer);
+						if (stragglerTimer) clearTimeout(stragglerTimer);
+						if (worker) {
+							archive.detachAgent(params.familyId, worker.agent.id);
+							await worker.close().catch(() => {});
+						}
+					}
+				};
+
+				const promise = (async () => {
+					try {
+						const first = await runAttempt(0, params.avoidDrivers);
+						if (first.result) return first.result;
+						if (first.handoffDriver && !cancelled && !signal.aborted && !os.isInCloseoutReserve()) {
+							const retryAvoid = [...new Set([...(params.avoidDrivers ?? []), first.handoffDriver])];
+							const second = await runAttempt(1, retryAvoid);
+							if (second.result) return second.result;
+						}
+						return {
 							id: jobId,
 							familyId: params.familyId,
-							handle: worker.agent.handle,
+							handle: params.handle,
 							role: "worker" as const,
 							operator: params.operator,
-							status: res.status,
-							branch: worker.branch,
-							findingId: finding?.id,
-							score,
-							accepted,
-							summary: (finding?.summary || res.finalText || "Worker finished.").slice(0, 360),
+							status: "interrupted",
+							summary: "Worker aborted or handed off at cutoff.",
 						};
 					} catch (err) {
 						return {
@@ -405,10 +568,6 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 							summary: err instanceof Error ? err.message : String(err),
 						};
 					} finally {
-						if (worker) {
-							archive.detachAgent(params.familyId, worker.agent.id);
-							await worker.close().catch(() => {});
-						}
 						if (params.crossoverMeta?.refPath) {
 							os.worktrees.remove(params.crossoverMeta.refPath);
 						}
@@ -560,6 +719,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 								nicheTag,
 								depth: depth + 1,
 							});
+							directorLaunchedAnyFamily = true;
 							os.bus.emit(
 								os.runId,
 								"evolution.family_launched",
@@ -1018,6 +1178,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 						runningHandle = subDir;
 						directorHandles.set(subIdHint, subDir);
 						directorHandles.set(subDir.agent.id, subDir);
+						agentMeta.set(subDir.agent.id, { familyId: params.familyId, operator: "subdirector" });
 						archive.attachAgent(params.familyId, subDir.agent.id);
 
 						if (cancelled || jobAbort.signal.aborted) {
@@ -1119,7 +1280,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 					"You are the Root Evolution Director running a true Asynchronous, Recursive Genetic Algorithm over a shared verified git archive.",
 					"You have dedicated GA tools (`evo_launch_family`, `evo_spawn_mutation`, `evo_spawn_crossover`, `evo_inspect_diff`, `evo_stop_family`, `evo_transfer_insight`, `evo_archive_status`, `evo_await`) plus Board v3 (`board_post`, `board_edit`, `board_search`, `board_visit`, `board_wait`) and composable `spawn_topology`.",
 					"Protocol:",
-					"1. Seed distinct orthogonal genetic families immediately via `evo_launch_family` (never duplicate generic prompts!). Use the Phase-0 Roofline Limit Ladder below to pick structurally distinct algorithmic hypotheses aimed at the real bottleneck.",
+					"1. Seed 3-4 distinct orthogonal genetic families IMMEDIATELY via `evo_launch_family` (do NOT over-analyze before launching workers!). CRITICAL: Every genetic family must target a COMPLETE, SELF-CONTAINED, END-TO-END verifiable solution exploring a distinct algorithmic/architectural strategy — NEVER split a coupled codebase into partial submodule stubs that fail full verification on their own! Use the Phase-0 Roofline Limit Ladder below to pick structurally distinct hypotheses aimed at the real bottleneck.",
 					"2. Schedule asynchronously with `evo_await(mode='any')` so you react the instant ANY worker lands a win or fails (zero wave barriers!).",
 					"3. Inspect actual winning code diffs with `evo_inspect_diff`. Whenever two families achieve complementary gains, launch a code-level `evo_spawn_crossover(parent_a, parent_b, synthesis_hypothesis)` so the merge subtree sees both real implementations.",
 					"4. Prune stagnating families with `evo_stop_family`, transfer lessons via `evo_transfer_insight`, and spawn recursive Child Family Directors (`mode='subdirector'`) whenever a promising basin warrants dedicated deep search.",
@@ -1131,6 +1292,31 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 			directorHandles.set(rootDirector.agent.id, rootDirector);
 
 			let directorSummary = "";
+			const directorAbort = new AbortController();
+			const dirRemWall = os.remainingWallMs?.();
+			const firstActionMs =
+				dirRemWall !== undefined && dirRemWall > 45_000
+					? Math.min(55_000, Math.floor(dirRemWall * 0.25))
+					: 0;
+			const firstActionTimer =
+				firstActionMs >= 15_000
+					? setTimeout(() => {
+						if (signal.aborted || archive.listFamilies().length > 0) return;
+						if (os.store.list("findings", { runId: os.runId }).length > 0) return;
+						os.bus.emit(
+							os.runId,
+							"agent.stalled",
+							{
+								agentId: rootDirector.agent.id,
+								reason: `Root Evolution Director launched 0 families after ${Math.round(firstActionMs / 1000)}s; falling back to autonomous parallel pool`,
+							},
+							rootDirector.agent.id,
+						);
+						directorAbort.abort(new Error("Director first-action timeout (0 families launched)"));
+					}, firstActionMs)
+					: undefined;
+			firstActionTimer?.unref?.();
+
 			try {
 				const rooflineBrief = archive.roofline
 					? [
@@ -1154,12 +1340,14 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 					rubric ? `Rubric: ${rubric}` : "",
 					rooflineBrief,
 					activeSteeringNotes.length ? `Human Steering Notes:\n${activeSteeringNotes.map((s) => `- ${s}`).join("\n")}` : "",
-					"Inspect the problem briefly if needed (or delegate_explore), then launch structurally orthogonal genetic families via `evo_launch_family`, await completions reactively with `evo_await(mode='any')`, inspect real diffs, run code-level crossovers, and manage families until optimal or coalesced.",
+					"Inspect the problem briefly if needed (at most 1 quick read), then IMMEDIATELY launch 3-4 structurally orthogonal complete-solution genetic families via `evo_launch_family`, await completions reactively with `evo_await(mode='any')`, inspect real diffs, run code-level crossovers, and manage families until optimal or coalesced.",
 				].filter(Boolean).join("\n\n");
 
-				const res = await rootDirector.runTurn(rootPrompt, { signal });
+				const dirSignal = firstActionTimer ? AbortSignal.any([signal, directorAbort.signal]) : signal;
+				const res = await rootDirector.runTurn(rootPrompt, { signal: dirSignal });
 				directorSummary = res.finalText.slice(0, 800);
 			} finally {
+				if (firstActionTimer) clearTimeout(firstActionTimer);
 				// Drain any remaining launched jobs gracefully if work hasn't been hard-aborted
 				const lingering = [...activeJobs.values()];
 				if (lingering.length && !signal.aborted && !stopRequestedByCheckpoint) {
@@ -1177,7 +1365,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 			// 3. Resilience Fallback: if the Director returned without launching ANY family
 			// (e.g., scripted test driver without MCP tool calling), execute an async OS-driven evolutionary loop
 			// with zero artificial time-slicing, full Roofline clamping, Paradigm-Shift steering, and waitIfPaused!
-			if (archive.listFamilies().length === 0 && !signal.aborted && !os.isInCloseoutReserve()) {
+			if (!directorLaunchedAnyFamily && archive.listFamilies().length === 0 && !signal.aborted && !os.isInCloseoutReserve()) {
 				const fallbackFam = archive.launchFamily({
 					directorAgentId: rootDirector.agent.id,
 					name: "autonomous-fallback",
@@ -1260,8 +1448,31 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 				}
 			}
 
-			// 4. Nominate single best verified elite (if any)
+			// 4. Nominate single best verified elite across BOTH archive AND TrustLayer (zero nomination loss!)
+			unsubLiveArchive();
+			const higherIsBetter = archive.roofline?.higherIsBetter !== false;
 			const best = archive.bestElite();
+			const trustBest = os.trust.bestVerifiedFinding(os.runId);
+			const trustBestScore = trustBest?.finding.score ?? trustBest?.finding.confidence;
+			const pickTrustOverArchive = Boolean(
+				trustBest &&
+				(!best ||
+					!best.accepted ||
+					(typeof trustBestScore === "number" &&
+						Number.isFinite(trustBestScore) &&
+						(higherIsBetter ? trustBestScore > best.score + 1e-9 : trustBestScore < best.score - 1e-9))),
+			);
+
+			if (pickTrustOverArchive && trustBest) {
+				os.nominate(trustBest.finding.id, trustBest.revision, false);
+				return {
+					status: signal.aborted ? "stopped" : "done",
+					summary: `Evolution v4 completed: ${archive.listFamilies().length} families, ${archive.listElites().length} archive elites, nominated best verified ${trustBest.finding.id}${typeof trustBestScore === "number" ? ` (score=${trustBestScore.toFixed(4)})` : ""}${checkpointStopReason ? ` [${checkpointStopReason}]` : ""}. ${directorSummary}`.trim(),
+					nominatedFindingId: trustBest.finding.id,
+					nominatedRevision: trustBest.revision,
+				};
+			}
+
 			if (best && best.accepted) {
 				os.nominate(best.findingId, best.revision);
 				return {
@@ -1269,17 +1480,6 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 					summary: `Evolution v4 completed: ${archive.listFamilies().length} families, ${archive.listElites().length} archive elites, best=${best.findingId} (score=${best.score.toFixed(4)})${checkpointStopReason ? ` [${checkpointStopReason}]` : ""}. ${directorSummary}`.trim(),
 					nominatedFindingId: best.findingId,
 					nominatedRevision: best.revision,
-				};
-			}
-
-			const trustBest = os.trust.bestVerifiedFinding(os.runId);
-			if (trustBest) {
-				os.nominate(trustBest.finding.id, trustBest.revision, true);
-				return {
-					status: signal.aborted ? "stopped" : "done",
-					summary: `Evolution v4 completed: ${archive.listFamilies().length} families, nominated ${trustBest.finding.id}. ${directorSummary}`.trim(),
-					nominatedFindingId: trustBest.finding.id,
-					nominatedRevision: trustBest.revision,
 				};
 			}
 

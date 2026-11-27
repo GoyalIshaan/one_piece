@@ -310,6 +310,16 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 								accepted,
 								summary: res.finalText.slice(0, 400),
 							});
+						} else if (!hasSeatConfigs && res.status === "interrupted" && !signal.aborted) {
+							os.bus.emit(
+								os.runId,
+								"agent.stalled",
+								{
+									agentId: worker.agent.id,
+									reason: `Wide lane ${worker.agent.handle} timed out with zero committed edits (${worker.agent.driverId})`,
+								},
+								worker.agent.id,
+							);
 						}
 					}),
 				);

@@ -776,4 +776,218 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 			rmSync(runDir3, { recursive: true, force: true });
 		}
 	});
+
+	it("RSI-16: routes critical-path roles to fast interactive drivers, fails over silent CLI hangs, and live-syncs Director findings into Evolution archive for crossover & 0 nomLoss", async () => {
+		// 1. Latency-aware & capability-aware critical-path routing in DriverQuotaRouter
+		const makeCapDriver = (id: string, kind: "codex-app-server" | "agy-acp", caps: { steer: boolean; schema: boolean }): WorkerDriver => ({
+			id,
+			kind,
+			capabilities: { supportsSteer: caps.steer, supportsResume: true, supportsOutputSchema: caps.schema, supportsMcpHttp: true },
+			async healthCheck() { return { driverId: id, kind, ok: true }; },
+			async spawn(spec) {
+				return {
+					driverId: id,
+					sessionId: `sess-${id}`,
+					async runTurn() {
+						return { status: "completed", finalText: "ok", usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15, durationMs: 5 } };
+					},
+					async close() {},
+				};
+			},
+		});
+		const fastDrv = makeCapDriver("fast-cli", "codex-app-server", { steer: true, schema: true });
+		const slowDrv = makeCapDriver("slow-cli", "agy-acp", { steer: false, schema: false });
+		const router1 = new DriverQuotaRouter({
+			drivers: [
+				{ driver: slowDrv, config: { id: "slow-cli", kind: "agy-acp", maxConcurrent: 2 } },
+				{ driver: fastDrv, config: { id: "fast-cli", kind: "codex-app-server", maxConcurrent: 2 } },
+			],
+			roles: { default: ["slow-cli", "fast-cli"], planner: ["slow-cli", "fast-cli"], worker: ["slow-cli", "fast-cli"] },
+		});
+		router1.reportTurnLatency("slow-cli", 190_000);
+		router1.reportTurnLatency("fast-cli", 45_000);
+		for (let i = 0; i < 4; i++) {
+			const sel = await router1.acquireForRole("planner", { preferFastOrchestrator: true });
+			expect(sel.driver.id).toBe("fast-cli");
+			sel.release();
+		}
+		// Parallel workers still diversify across both drivers
+		const w1 = await router1.acquireForRole("worker", {});
+		const w2 = await router1.acquireForRole("worker", {});
+		expect(new Set([w1.driver.id, w2.driver.id]).size).toBe(2);
+		w1.release();
+		w2.release();
+
+		// 2. Silent Zero-Activity CLI Hang Watchdog -> fails over to healthy driver!
+		const repoHang = initTempGitRepo({ "x.txt": "0\n" });
+		const runDirHang = mkdtempSync(join(tmpdir(), "onepiece-rsi16-hang-"));
+		try {
+			let hangAborted = false;
+			const hungDriver: WorkerDriver = {
+				id: "hung-cli",
+				kind: "codex-app-server",
+				capabilities: { supportsSteer: true, supportsResume: true, supportsOutputSchema: true, supportsMcpHttp: true },
+				async healthCheck() { return { driverId: "hung-cli", kind: "codex-app-server", ok: true }; },
+				async spawn() {
+					return {
+						driverId: "hung-cli",
+						sessionId: "sess-hung",
+						async runTurn(_prompt, opts) {
+							return new Promise((resolve) => {
+								opts?.signal?.addEventListener("abort", () => {
+									hangAborted = true;
+									resolve({ status: "interrupted", finalText: "", usage: { durationMs: 120 } });
+								}, { once: true });
+							});
+						},
+						async close() {},
+					};
+				},
+			};
+			let healthyCalls = 0;
+			const healthyDriver: WorkerDriver = {
+				id: "healthy-cli",
+				kind: "agy-acp",
+				capabilities: { supportsSteer: false, supportsResume: true, supportsOutputSchema: false, supportsMcpHttp: true },
+				async healthCheck() { return { driverId: "healthy-cli", kind: "agy-acp", ok: true }; },
+				async spawn(spec) {
+					return {
+						driverId: "healthy-cli",
+						sessionId: "sess-ok",
+						async runTurn() {
+							healthyCalls += 1;
+							spec.onActivity?.({ type: "text", delta: "recovered!" });
+							return { status: "completed", finalText: "recovered!", usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30, durationMs: 10 } };
+						},
+						async close() {},
+					};
+				},
+			};
+			const storeHang = new MemoryStore();
+			const routerHang = new DriverQuotaRouter({
+				drivers: [
+					{ driver: hungDriver, config: { id: "hung-cli", kind: "codex-app-server", maxConcurrent: 1 } },
+					{ driver: healthyDriver, config: { id: "healthy-cli", kind: "agy-acp", maxConcurrent: 1 } },
+				],
+				roles: { default: ["hung-cli", "healthy-cli"] },
+			});
+			const osHang = await SwarmOS.create({
+				runId: "run-rsi16-hang",
+				runDir: runDirHang,
+				workspace: repoHang,
+				topology: "single",
+				goal: { title: "Silent hang failover", text: "Recover from silent hang" },
+				silentHangTimeoutMs: 120,
+				store: storeHang,
+				router: routerHang,
+			});
+			try {
+				const h = await osHang.spawnWorker({ role: "worker", handle: "w-hang", preferredDriverId: "hung-cli" });
+				const res = await h.runTurn("Do work");
+				expect(hangAborted).toBe(true);
+				expect(healthyCalls).toBe(1);
+				expect(res.status).toBe("completed");
+				expect(res.finalText).toBe("recovered!");
+				const handoffs = storeHang.events("run-rsi16-hang", { types: ["agent.handoff"] });
+				expect(handoffs.some((e) => e.data.reasonKind === "silent_hang_failover")).toBe(true);
+				await h.close();
+			} finally {
+				await osHang.dispose();
+			}
+		} finally {
+			rmSync(repoHang, { recursive: true, force: true });
+			rmSync(runDirHang, { recursive: true, force: true });
+		}
+
+		// 3. Evolution v4 Live Archive Sync for Director-authored findings (fixes crossover + 0 nomLoss!)
+		const repoEvo = initTempGitRepo({ "score.txt": "1\n" });
+		const runDirEvo = mkdtempSync(join(tmpdir(), "onepiece-rsi16-evo-"));
+		try {
+			let crossoverSucceeded = false;
+			let crossoverMsg = "";
+			const evoDriver = makeScriptedDriver(async (spec) => {
+				const byName = new Map((spec.tools ?? []).map((t) => [t.name, t]));
+				const ctx = { runId: spec.runId, agentId: spec.agentId, role: spec.role, workspace: spec.workspace, signal: new AbortController().signal };
+				if (spec.role === "planner" && byName.has("evo_launch_family")) {
+					// Launch one leaf worker family (produces score=12)
+					const fam = await byName.get("evo_launch_family")!.execute(
+						{ name: "LeafFam", hypothesis: "Leaf optimization", niche_tag: "leaf", seed_prompt: "Write 12" },
+						ctx,
+					);
+					const awaited = await byName.get("evo_await")!.execute({ mode: "all" }, ctx);
+					const leafFindingId = ((awaited.data as any)?.results?.[0]?.findingId as string | undefined) ?? "";
+
+					// Director itself authors a higher-scoring finding (score=17) via report_finding!
+					writeFileSync(join(spec.workspace, "score.txt"), "17\n");
+					const dirReport = await byName.get("report_finding")!.execute(
+						{ claim: "Director 17x solution", summary: "Score 17", level: "exact_check" },
+						ctx,
+					);
+					const dirFindingId = (dirReport.data as any)?.findingId as string;
+					expect(dirFindingId).toBeTruthy();
+					expect(leafFindingId).toBeTruthy();
+
+					// Immediately call evo_spawn_crossover referencing Director's own finding! (Failed in Gen-15!)
+					const xover = await byName.get("evo_spawn_crossover")!.execute(
+						{
+							parent_a_finding_id: leafFindingId,
+							parent_b_finding_id: dirFindingId,
+							synthesis_hypothesis: "Combine leaf + director",
+							target_family_id: (fam.data as any)?.familyId,
+						},
+						ctx,
+					);
+					crossoverSucceeded = !xover.isError;
+					crossoverMsg = xover.text;
+					await byName.get("evo_await")!.execute({ mode: "all" }, ctx);
+					return "Director completed with live-synced crossover";
+				}
+				// Leaf worker or crossover worker
+				const cur = Number(readFileSync(join(spec.workspace, "score.txt"), "utf8").trim()) || 1;
+				const next = cur < 12 ? 12 : 16; // Deliberately lower than Director's 17 to verify closeout max!
+				writeFileSync(join(spec.workspace, "score.txt"), `${next}\n`);
+				await byName.get("report_finding")!.execute(
+					{ claim: `Worker score ${next}`, summary: `Wrote ${next}`, level: "exact_check" },
+					ctx,
+				);
+				return `Wrote ${next}`;
+			}, "scripted-rsi16");
+			const storeEvo = new MemoryStore();
+			const routerEvo = new DriverQuotaRouter({
+				drivers: [{ driver: evoDriver, config: { id: "scripted-rsi16", kind: "pi-in-process", maxConcurrent: 4 } }],
+				roles: { default: ["scripted-rsi16"] },
+			});
+			const osEvo = await SwarmOS.create({
+				runId: "run-rsi16-evo",
+				runDir: runDirEvo,
+				workspace: repoEvo,
+				topology: "evolution",
+				goal: { title: "Live Archive Sync", text: "Maximize score.txt" },
+				verifier: {
+					name: "score-num",
+					version: "1.0.0",
+					scopes: ["deliverable"],
+					defaultScope: "deliverable",
+					async check({ workspace }) {
+						const v = Number(readFileSync(join(workspace, "score.txt"), "utf8").trim()) || 0;
+						return { status: v >= 10 ? "passed" : "failed", score: v, message: `score=${v}` };
+					},
+				},
+				store: storeEvo,
+				router: routerEvo,
+			});
+			try {
+				const out = await osEvo.execute(evolutionTopology({ controlMode: "eval", estimateBounds: false }));
+				expect({ crossoverSucceeded, crossoverMsg }).toEqual({ crossoverSucceeded: true, crossoverMsg: expect.any(String) });
+				expect(out.nominatedFindingId).toBeTruthy();
+				const nominated = storeEvo.get("findings", out.nominatedFindingId!)!;
+				expect(nominated.score).toBe(17); // Must nominate Director's 17, NOT leaf's 12 or crossover's 16!
+			} finally {
+				await osEvo.dispose();
+			}
+		} finally {
+			rmSync(repoEvo, { recursive: true, force: true });
+			rmSync(runDirEvo, { recursive: true, force: true });
+		}
+	});
 });

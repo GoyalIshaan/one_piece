@@ -122,4 +122,31 @@ describe("eval-lab offline sandbox & integrity", () => {
 		expect(codes.has("DUPLICATE_JOB_CHARGE")).toBe(true);
 		expect(codes.has("ORPHAN_ACTIVE_AGENT")).toBe(true);
 	});
+
+	it("flags silent zero-activity interrupted CLI hangs as RUNNER_CRASH", () => {
+		const faults = detectHarnessFaults(
+			[
+				{ seq: 1, ts: 100, runId: "r-hang", type: "run.started", data: {} },
+				{ seq: 2, ts: 110, runId: "r-hang", type: "agent.status", agentId: "w0", data: { status: "running" } },
+				{
+					seq: 3,
+					ts: 150_100,
+					runId: "r-hang",
+					type: "agent.turn",
+					agentId: "w0",
+					data: { status: "interrupted", durationMs: 149_990, finalTextBytes: 0 },
+				},
+				{ seq: 4, ts: 150_110, runId: "r-hang", type: "agent.status", agentId: "w0", data: { status: "stopped" } },
+				{ seq: 5, ts: 150_120, runId: "r-hang", type: "run.finished", data: { status: "stopped" } },
+			],
+			{
+				runId: "r-hang",
+				status: "stopped",
+				autoNominated: false,
+				candidateSnapshots: [],
+				harnessFaults: [],
+			},
+		);
+		expect(faults.some((f) => f.code === "RUNNER_CRASH")).toBe(true);
+	});
 });

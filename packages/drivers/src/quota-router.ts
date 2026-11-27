@@ -43,6 +43,7 @@ interface AcquireOpts {
 	requireOutputSchema?: boolean;
 	strictCapabilities?: boolean;
 	preferInProcess?: boolean;
+	preferFastOrchestrator?: boolean;
 	signal?: AbortSignal;
 }
 
@@ -69,6 +70,7 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 		string,
 		{ driver: WorkerDriver; config: DriverConfig; maxConcurrent: number; running: number }
 	>();
+	private readonly emaLatencyMs = new Map<string, number>();
 	private readonly states = new Map<string, ProviderQuotaRecord>();
 	private readonly waiters: PoolWaiter[] = [];
 	private readonly roles: Record<string, string[]>;
@@ -199,11 +201,29 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 			if (inProc.length) basePool = inProc;
 		}
 
+		// Serial critical-path orchestrator preference: prefer interactive low-latency drivers supporting
+		// structured steering/schemas (e.g. Directors, Planners, Integrators, Refineries) without hardcoding providers.
+		if (opts.preferFastOrchestrator && !opts.preferredDriverId && basePool.length > 1) {
+			const interactive = basePool.filter((id) => {
+				const caps = this.driverMap.get(id)?.driver.capabilities;
+				return Boolean(caps?.supportsSteer && caps?.supportsOutputSchema);
+			});
+			if (interactive.length) {
+				basePool = interactive;
+			} else {
+				const partial = basePool.filter((id) => {
+					const caps = this.driverMap.get(id)?.driver.capabilities;
+					return Boolean(caps?.supportsSteer || caps?.supportsOutputSchema);
+				});
+				if (partial.length) basePool = partial;
+			}
+		}
+
 		return basePool;
 	}
 
 	/** Pick the least-loaded eligible driver that currently has free capacity, or undefined if all eligible drivers are busy. */
-	private pickFreeDriver(eligibleIds: readonly string[]): string | undefined {
+	private pickFreeDriver(eligibleIds: readonly string[], preferLowLatency = false): string | undefined {
 		const withFreeSlots = eligibleIds.filter((id) => {
 			const d = this.driverMap.get(id);
 			if (!d) return false;
@@ -212,14 +232,26 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 		});
 		if (!withFreeSlots.length) return undefined;
 
+		let candidatePool = withFreeSlots;
+		if (preferLowLatency && withFreeSlots.length > 1) {
+			const withLatency = withFreeSlots
+				.map((id) => ({ id, ms: this.emaLatencyMs.get(id) }))
+				.filter((x): x is { id: string; ms: number } => x.ms !== undefined && Number.isFinite(x.ms));
+			if (withLatency.length >= 2) {
+				const minMs = Math.min(...withLatency.map((x) => x.ms));
+				const fast = withLatency.filter((x) => x.ms <= minMs * 1.5).map((x) => x.id);
+				if (fast.length) candidatePool = fast;
+			}
+		}
+
 		const utilOf = (id: string): number => {
 			const d = this.driverMap.get(id)!;
 			const w = Math.max(0.01, d.config.weight ?? 1);
 			const limit = Math.max(1, this.governor.effectiveLimit(id, d.running));
 			return d.running / limit / w;
 		};
-		const minUtil = Math.min(...withFreeSlots.map(utilOf));
-		const tiedPool = withFreeSlots.filter((id) => utilOf(id) <= minUtil + 1e-9);
+		const minUtil = Math.min(...candidatePool.map(utilOf));
+		const tiedPool = candidatePool.filter((id) => utilOf(id) <= minUtil + 1e-9);
 		const weights = tiedPool.map((id) => Math.max(0.01, this.driverMap.get(id)!.config.weight ?? 1));
 		const total = weights.reduce((a, b) => a + b, 0);
 		this.rotation = (this.rotation + 0.618_033_988_75) % 1;
@@ -271,7 +303,7 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 				waiter.reject(error instanceof Error ? error : new Error(String(error)));
 				continue;
 			}
-			const chosenId = this.pickFreeDriver(eligible);
+			const chosenId = this.pickFreeDriver(eligible, Boolean(waiter.opts.preferFastOrchestrator));
 			if (!chosenId) {
 				idx += 1;
 				continue;
@@ -288,7 +320,7 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 			throw new Error("Driver acquisition aborted");
 		}
 		const eligible = this.computeEligibleIds(role, opts);
-		const immediate = this.pickFreeDriver(eligible);
+		const immediate = this.pickFreeDriver(eligible, Boolean(opts.preferFastOrchestrator));
 		if (immediate) {
 			return this.grantSlot(immediate, 0);
 		}
@@ -342,6 +374,13 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 			}
 		}
 		this.dispatchWaiters();
+	}
+
+	reportTurnLatency(driverId: string, durationMs: number): void {
+		if (!this.driverMap.has(driverId) || !Number.isFinite(durationMs) || durationMs <= 0) return;
+		const prev = this.emaLatencyMs.get(driverId);
+		const next = prev === undefined ? durationMs : prev * 0.6 + durationMs * 0.4;
+		this.emaLatencyMs.set(driverId, next);
 	}
 
 	reportSuccess(driverId: string): void {

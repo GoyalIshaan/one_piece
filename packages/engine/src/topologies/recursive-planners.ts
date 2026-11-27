@@ -78,7 +78,7 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 					`Goal: ${goal}`,
 					rubric ? `Rubric: ${rubric}` : "",
 					pulse,
-					"Decide the best search/execution structure for this problem: solve directly if compact, or spawn parallel child Planners/Workers for independent search subtrees or modules, coordinate via Board v2, and await them before concluding.",
+					"Decide the best search/execution structure for this problem: solve directly if compact, or spawn parallel child Planners/Workers for independent search subtrees or modules, coordinate via Board v3 (`board_post`/`board_search`/`board_wait`), and await them before concluding.",
 				].filter(Boolean).join("\n\n");
 				const res = await root.runTurn(prompt, { signal });
 				rootRawText = res.finalText;
@@ -165,7 +165,10 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 			for (const ag of allAgents) {
 				if (!ag.branch || seenBranches.has(ag.branch)) continue;
 				const headSha = ag.workspace ? os.worktrees.headSha(ag.workspace) : undefined;
-				if (!headSha || headSha === os.worktrees.baseSha) continue;
+				const hasDiff = headSha
+					? headSha !== os.worktrees.baseSha
+					: Boolean(os.worktrees.diffRefs?.(os.worktrees.baseSha, ag.branch, { maxChars: 64 }).trim());
+				if (!hasDiff) continue;
 				seenBranches.add(ag.branch);
 				const agFindings = allFindings.filter((f) => f.authorAgentId === ag.id);
 				const bestScore = agFindings.reduce((max, f) => Math.max(max, f.score ?? f.confidence ?? 0), -Infinity);

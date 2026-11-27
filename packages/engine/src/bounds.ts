@@ -294,25 +294,29 @@ export async function estimateFirstPrinciplesBound(
 		systemPrompt: [
 			"You are a first-principles research scientist deriving a 2-tier Roofline Limit Ladder BEFORE search begins.",
 			"Explicitly separate:",
-			"1. `hard_ceiling` (Tier 1): absolute physical, mathematical, or spec speed-of-light roof (set `is_proven_hard: true` ONLY for exact mathematical/spec pass bars like score=1.0 or an exact proven floor).",
-			"2. `paradigm_ceiling` (Tier 2): tightest realistic bottleneck-constrained roof under the baseline/current algorithmic paradigm accounting for real constraints (memory gathers/bandwidth, dependency chains, register/slot pressure, I/O, synchronization).",
+			"1. `hard_ceiling` (Tier 1): absolute physical, mathematical, or spec speed-of-light roof (set `is_proven_hard: true` ONLY for exact mathematical/spec pass bars like score=1.0 or an exact proven floor). For any quantitative optimization metric (speedup, cycles, score, latency, radius sum, throughput), ALWAYS compute a finite quantitative upper/lower bound from hardware/slot/ALU/math limits — only return `null` if the task has no numeric metric at all.",
+			"2. `paradigm_ceiling` (Tier 2): tightest realistic bottleneck-constrained roof under the baseline/current algorithmic paradigm accounting for real constraints (memory gathers/bandwidth, dependency chains, register/slot pressure, I/O, synchronization). ALWAYS provide a finite number whenever a numeric metric exists so paradigm-shift steering can trigger cleanly.",
 			"3. `active_bottleneck`: the concrete bottleneck capping Tier 2.",
 			"4. `breakable_assumptions`: concrete structural assumptions separating Tier 2 from Tier 1, each with an `unlock_hint` explaining what paradigm shift breaks it.",
-			"Return ONLY strict JSON matching the schema. Use null if no meaningful numeric bound exists.",
+			"Be fast (at most 1-2 file reads). Return ONLY strict JSON matching the schema.",
 		].join("\n"),
 	});
 
 	try {
+		const remWall = os.remainingWallMs?.();
+		const defaultTimeout = remWall !== undefined
+			? Math.max(15_000, Math.min(35_000, Math.floor(remWall * 0.16)))
+			: 35_000;
 		const res = await analyst.runTurn(
 			[
 				`Goal: ${opts.goal}`,
 				opts.rubric ? `Rubric: ${opts.rubric}` : "",
-				"Inspect the workspace briefly if needed, then derive the 2-tier Roofline Limit Ladder (`hard_ceiling`, `paradigm_ceiling`, `active_bottleneck`, `breakable_assumptions`, `paradigm_shift_fraction` ~0.90, `stopping_fraction` ~0.96).",
+				"Inspect the workspace briefly (at most 1 command/read), then derive a concrete numeric 2-tier Roofline Limit Ladder (`hard_ceiling`, `paradigm_ceiling`, `active_bottleneck`, `breakable_assumptions`, `paradigm_shift_fraction` ~0.90, `stopping_fraction` ~0.96).",
 			].filter(Boolean).join("\n\n"),
 			{
 				signal: opts.signal,
 				outputSchema: BOUND_SCHEMA,
-				timeoutMs: opts.timeoutMs ?? 45_000,
+				timeoutMs: opts.timeoutMs ?? defaultTimeout,
 			},
 		);
 		const parsed = parseBoundJson(res.finalText, 1);

@@ -451,6 +451,7 @@ export async function resolveAdaptiveExecutionPlan(
 			signal: params.signal,
 		});
 
+		const topoAns = getChoiceAnswer(res.answers, "initial_topology");
 		os.bus.emit(os.runId, "decision.evaluated", {
 			purpose: "adaptive_preflight_router",
 			provider: res.provider,
@@ -458,9 +459,9 @@ export async function resolveAdaptiveExecutionPlan(
 			questionCount: 6,
 			inputTokens: res.inputTokens,
 			latencyMs: res.latencyMs,
+			...(topoAns ? { choice: topoAns.choice, confidence: topoAns.confidence, probabilities: topoAns.probabilities } : {}),
 		});
 
-		const topoAns = getChoiceAnswer(res.answers, "initial_topology");
 		const fgAns = getNoulAnswer(res.answers, "enable_wave1_field_guide");
 		const dreamAns = getNoulAnswer(res.answers, "enable_llm_dreaming");
 		const boardAns = getNoulAnswer(res.answers, "enable_board");
@@ -558,6 +559,7 @@ async function runDelegateTopology(
 		case "substrate-peers":
 			return substratePeersTopology({
 				peers: scaledWidth,
+				rounds: opts.seatConfigs?.length ? 1 : 2,
 				seatConfigs: opts.seatConfigs,
 				enableSemanticRepair: opts.enableSemanticRepair,
 				allowPeerSpawning: !opts.seatConfigs?.length,

@@ -58,6 +58,7 @@ export class EvolutionArchiveService {
 	private readonly lastImprovementByFamily = new Map<string, number>();
 	private readonly evalCountByFamily = new Map<string, number>();
 	private readonly staleEvalsByFamily = new Map<string, number>();
+	private readonly recordedFindingRevs = new Set<string>();
 	private bound?: RooflineBoundSnapshot;
 	private activeParadigmShift?: ActiveParadigmShiftState;
 	private evaluationTicks = 0;
@@ -269,10 +270,17 @@ export class EvolutionArchiveService {
 		readonly hardBroken: boolean;
 	} {
 		const now = Date.now();
+		const sub = input.finding.submissions.at(-1);
+		const dedupKey = `${input.finding.id}:${sub?.revision ?? 1}`;
+		if (this.recordedFindingRevs.has(dedupKey)) {
+			const existing = this.elites.find((e) => e.findingId === input.finding.id && e.revision === (sub?.revision ?? 1));
+			return { elite: existing, improvedGlobal: false, improvedFamily: false, paradigmBroken: false, hardBroken: false };
+		}
+		this.recordedFindingRevs.add(dedupKey);
+
 		this.evaluationTicks += 1;
 		this.evalCountByFamily.set(input.familyId, (this.evalCountByFamily.get(input.familyId) ?? 0) + 1);
 
-		const sub = input.finding.submissions.at(-1);
 		const score = typeof input.finding.score === "number" && Number.isFinite(input.finding.score)
 			? input.finding.score
 			: input.finding.status === "accepted"

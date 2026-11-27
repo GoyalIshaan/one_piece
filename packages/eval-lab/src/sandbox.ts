@@ -461,12 +461,28 @@ export function detectHarnessFaults(
 		const allTurnsErrored =
 			turnEvents.length > 0 &&
 			turnEvents.every((e) => e.data.status === "failed" || e.data.status === "rate_limited");
+		const hasAnyToolCall = events.some(
+			(e) => e.type === "driver.tool_call" || e.type === "mcp.tool_call" || e.type === "tool.call",
+		);
+		const allTurnsSilentHang =
+			turnEvents.length > 0 &&
+			callTokens === 0 &&
+			!hasAnyToolCall &&
+			turnEvents.every(
+				(e) => e.data.status === "interrupted" && Number(e.data.finalTextBytes ?? 0) === 0,
+			);
 		if (receipt.status === "failed" || (allTurnsErrored && callTokens === 0)) {
 			const firstErr = turnEvents.find((e) => e.data.error);
 			faults.push({
 				code: "RUNNER_CRASH",
 				message: `Run failed with ${turnEvents.length} turn(s) and ${callTokens} billed tokens${firstErr ? `: ${String(firstErr.data.error).slice(0, 240)}` : "."}`,
 				seq: firstErr?.seq,
+			});
+		} else if (allTurnsSilentHang) {
+			faults.push({
+				code: "RUNNER_CRASH",
+				message: `Run ended with ${turnEvents.length} interrupted turn(s), 0 billed tokens, 0 tool calls, and 0 output bytes (silent driver hang).`,
+				seq: turnEvents[0]?.seq,
 			});
 		} else if (receipt.status === "stopped" && turnEvents.length === 0 && modelCallEvents.length === 0 && callTokens === 0) {
 			faults.push({

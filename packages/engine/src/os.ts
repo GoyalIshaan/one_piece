@@ -99,6 +99,8 @@ export interface SwarmOsConfig {
 	decisionClient?: DecisionModelClient;
 	/** Execution control mode: `"research"` (pausable, human checkpoints) or `"eval"` (strictly unpausable, variance-free). */
 	controlMode?: ExecutionControlMode;
+	/** Timeout (ms) before a CLI driver turn with ZERO streaming activity (0 tool calls, 0 text, 0 tokens) is treated as silently hung and failed over (default 65_000; set 0 to disable). */
+	silentHangTimeoutMs?: number;
 	rawConfig?: Record<string, unknown>;
 	store: Store;
 	router: QuotaPoolRouter;
@@ -158,6 +160,7 @@ export class SwarmOS implements SwarmOsApi {
 	private readonly reservePct: number;
 	private readonly wallSeconds?: number;
 	private readonly closeoutGraceMs: number;
+	private readonly silentHangTimeoutMs: number;
 	private readonly runDeniedReadPaths: readonly string[];
 	private readonly startedAt: number;
 	private readonly networkOffWorkers: boolean;
@@ -233,6 +236,7 @@ export class SwarmOS implements SwarmOsApi {
 		this.reservePct = cfg.reservePct ?? 0.12;
 		this.wallSeconds = cfg.wallSeconds;
 		this.closeoutGraceMs = cfg.closeoutGraceMs ?? 30_000;
+		this.silentHangTimeoutMs = cfg.silentHangTimeoutMs ?? 65_000;
 		this.runDeniedReadPaths = cfg.deniedReadPaths ? [...cfg.deniedReadPaths] : [];
 		this.startedAt = Date.now();
 		this.networkOffWorkers = cfg.networkOffWorkers ?? false;
@@ -1623,6 +1627,8 @@ export class SwarmOS implements SwarmOsApi {
 		}
 		const agentId = newId("agt");
 		const effectiveDeniedReadPaths = [...new Set([...this.runDeniedReadPaths, ...(req.deniedReadPaths ?? [])])];
+		const isCriticalPathOrchestrator =
+			req.role === "planner" || req.role === "integrator" || req.role === "root";
 		let selection = await this.router.acquireForRole(req.role, {
 			preferredDriverId: req.preferredDriverId,
 			avoidDrivers: req.avoidDrivers,
@@ -1631,6 +1637,7 @@ export class SwarmOS implements SwarmOsApi {
 			requireOutputSchema: req.requireOutputSchema,
 			strictCapabilities: req.strictCapabilities,
 			preferInProcess: req.preferInProcess ?? (req.role === "planner" || req.role === "reviewer"),
+			preferFastOrchestrator: req.preferFastOrchestrator ?? isCriticalPathOrchestrator,
 			signal: this.workAbort.signal,
 		});
 
@@ -1764,6 +1771,7 @@ export class SwarmOS implements SwarmOsApi {
 		const transcriptAbs = join(this.runDir, transcriptRel);
 
 		let lastToolSig = "";
+		let sawTurnActivity = false;
 		let turnToolLog: Array<{
 			ts: number;
 			kind: "call" | "result" | "error";
@@ -1777,6 +1785,9 @@ export class SwarmOS implements SwarmOsApi {
 		}> = [];
 
 		const handleActivity = (ev: WorkerActivityEvent): void => {
+			if (ev.type !== "session") {
+				sawTurnActivity = true;
+			}
 			if (ev.type === "session") {
 				const latest = this.store.get("agents", agentId) ?? agent;
 				agent = {
@@ -2060,6 +2071,7 @@ export class SwarmOS implements SwarmOsApi {
 				handleState = { kind: "running_turn", lastOutcome: prevOutcome };
 				let currentPrompt = prompt;
 				let rpmRetries = 0;
+				let silentHangRetries = 0;
 
 				try {
 					// Tier 2 Clean-Slate Handoff rollover before starting a new turn on a heavily compacted session.
@@ -2086,11 +2098,110 @@ export class SwarmOS implements SwarmOsApi {
 							: AbortSignal.any([this.workAbort.signal, abort.signal]);
 
 						lastToolSig = "";
+						sawTurnActivity = false;
 						turnToolLog = [];
 						const turnWaitedMs = pendingPermitWaitMs;
 						pendingPermitWaitMs = 0;
 
-						const rawRes = await session.runTurn(currentPrompt, { ...opts, signal: combinedSignal });
+						// Silent Zero-Activity Driver Hang Watchdog (catches upstream CLI stalls emitting 0 tokens/tools/text).
+						const hangAbort = new AbortController();
+						let silentHangFired = false;
+						const unsubMcpAct = this.bus.on((ev) => {
+							if (ev.runId === this.runId && ev.nodeId === agentId && (ev.type === "mcp.tool_call" || ev.type === "mcp.tool_result")) {
+								sawTurnActivity = true;
+							}
+						});
+						const remWall = this.remainingWallMs();
+						const useSilentWatchdog =
+							this.silentHangTimeoutMs > 0 &&
+							selection.driver.kind !== "pi-in-process" &&
+							silentHangRetries < 1 &&
+							(!opts.timeoutMs || opts.timeoutMs > this.silentHangTimeoutMs + 5_000) &&
+							(remWall === undefined || remWall > this.silentHangTimeoutMs + 15_000);
+						const silentHangTimer = useSilentWatchdog
+							? setTimeout(() => {
+								if (sawTurnActivity || combinedSignal.aborted) return;
+								silentHangFired = true;
+								hangAbort.abort(new Error(`Silent driver hang: 0 activity from ${selection.driver.id} for ${this.silentHangTimeoutMs}ms`));
+							}, this.silentHangTimeoutMs)
+							: undefined;
+						silentHangTimer?.unref?.();
+
+						const turnSignal = useSilentWatchdog ? AbortSignal.any([combinedSignal, hangAbort.signal]) : combinedSignal;
+						let rawRes: WorkerTurnResult;
+						try {
+							rawRes = await session.runTurn(currentPrompt, { ...opts, signal: turnSignal });
+						} finally {
+							if (silentHangTimer) clearTimeout(silentHangTimer);
+							unsubMcpAct();
+						}
+
+						if (silentHangFired && !combinedSignal.aborted) {
+							silentHangRetries += 1;
+							const hungDriver = selection.driver.id;
+							this.bus.emit(
+								this.runId,
+								"agent.stalled",
+								{
+									agentId,
+									reason: `Silent driver hang on ${hungDriver} (0 tokens/tools/text for ${this.silentHangTimeoutMs}ms); failing over`,
+								},
+								agentId,
+							);
+							await session.close().catch(() => {});
+							let switched = false;
+							try {
+								const alt = await this.router.acquireForRole(req.role, {
+									avoidDrivers: [hungDriver, ...(req.avoidDrivers ?? [])],
+									requireOutputSchema: req.requireOutputSchema,
+									preferFastOrchestrator: req.preferFastOrchestrator ?? isCriticalPathOrchestrator,
+									signal: combinedSignal,
+								});
+								selection.release();
+								mcpReg.unregister();
+								selection = alt;
+								pendingPermitWaitMs += alt.waitedMs ?? 0;
+								attemptedDrivers.add(selection.driver.id);
+								tools = buildTools(selection.driver.kind, selection.driver.id);
+								mcpReg = this.mcp.registerWorker({ runId: this.runId, agentId, role: req.role, workspace, tools });
+								switched = selection.driver.id !== hungDriver;
+							} catch {
+								// Single-driver pool: retry cleanly on fresh session of same driver.
+							}
+							const latestHang = this.store.get("agents", agentId) ?? agent;
+							agent = { ...latestHang, driverId: selection.driver.id, sessionId: undefined, model: undefined, updatedAt: Date.now() };
+							this.bus.save("agents", agent, agentId);
+							this.bus.emit(
+								this.runId,
+								"agent.handoff",
+								{
+									agentId,
+									fromDriver: hungDriver,
+									toDriver: selection.driver.id,
+									workspace,
+									handoffPath: "",
+									reasonKind: switched ? "silent_hang_failover" : "silent_hang_retry",
+								},
+								agentId,
+							);
+							session = await selection.driver.spawn({
+								runId: this.runId,
+								agentId,
+								role: req.role,
+								workspace,
+								systemPrompt: composedSystemPrompt,
+								model: switched ? undefined : req.model,
+								maxTurns: req.maxTurns,
+								readOnly: req.readOnly,
+								deniedReadPaths: effectiveDeniedReadPaths,
+								cacheKeyPrefix,
+								compaction: compactionPolicy,
+								mcp: mcpReg.connection,
+								tools,
+								onActivity: handleActivity,
+							});
+							continue;
+						}
 						// Automatically capture WIP + content-addressed tree snapshot on every write-worker turn exit/interrupt.
 						let workspaceSnapshot = rawRes.workspaceSnapshot;
 						if (!req.readOnly && branch) {
@@ -2202,6 +2313,10 @@ export class SwarmOS implements SwarmOsApi {
 								rpmRetries = 0;
 								continue;
 							}
+						}
+
+						if (res.usage?.durationMs && res.usage.durationMs > 0) {
+							this.router.reportTurnLatency?.(selection.driver.id, res.usage.durationMs);
 						}
 
 						switch (res.status) {
