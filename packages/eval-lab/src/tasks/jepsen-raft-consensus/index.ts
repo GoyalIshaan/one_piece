@@ -164,15 +164,19 @@ function starterFiles(cfg: RaftConfig): Record<string, string> {
 			"   - `get(key)` -> returns `{\"ok\": True, \"value\": kv.get(key)}`",
 			"   - **At-most-once Client Idempotency**: deduplicate `(client_id, seq_no)` on `put` and `cas` (and persist the dedup table inside snapshots!).",
 			"   - `snapshot() -> dict` and `restore(snapshot_state: dict)` (deep-copied, deterministic).",
-			"3. **`raft_kv/node.py` (`RaftNode`)**: Complete Raft consensus state machine:",
+			"3. **`raft_kv/node.py` (`RaftNode`)**: Complete Raft consensus state machine with required attributes `node_id`, `peers`, `storage`, `sm` (`KVStateMachine`), `role`, `leader_id`, `commit_index`, `last_applied`, `next_index`, `match_index` and methods:",
+			"   - `tick() -> list[tuple[str, Any]]`: advances timers and returns outgoing `(dst_node_id, rpc_msg)` pairs.",
+			"   - `handle_message(src: str, msg: Any) -> list[tuple[str, Any]]`: handles `RequestVoteReq/Resp`, `AppendEntriesReq/Resp`, `InstallSnapshotReq/Resp` and returns outgoing `(dst_node_id, rpc_msg)` pairs.",
+			"   - `submit_command(cmd: dict) -> Optional[int]`: appends a client command on the leader and returns its log index (or `None` if not leader).",
+			"   - `submit_read(key: str) -> Optional[int]`: initiates a linearizable ReadIndex round on the leader.",
 			"   - Leader election with log up-to-date check (`(last_term, last_index)` comparison) and randomized deterministic election timeouts.",
 			"   - Log replication (`AppendEntries`) with conflict backtracking.",
 			"   - **Figure-8 Commit Safety Rule**: A leader MUST ONLY advance `commit_index` to `N > commit_index` when a majority holds `match_index >= N` **AND** `log_term(N) == current_term`! Never commit an entry from a previous term purely by counting replicas.",
 			"   - **Linearizable ReadIndex (`submit_read`)**: A leader MUST confirm leadership via a fresh quorum heartbeat round (`read_round`) BEFORE serving `get(key)` (and wait until `last_applied >= read_index`) so a deposed minority-partition leader NEVER returns stale reads!",
-			"   - **Log Compaction (`maybe_compact` & `InstallSnapshot`)**: Compact applied log entries when `len(storage.log) >= snapshot_threshold`, and send `InstallSnapshotReq` to followers whose `next_index <= snapshot_index`.",
-			"4. **`raft_kv/cluster.py` (`RaftCluster`)**: Orchestrates nodes over `SimNetwork`:",
-			"   - `step(ticks=1)`: ticks all non-crashed nodes, routes outgoing RPCs through `SimNetwork`, delivers messages.",
-			"   - `find_leader() -> Optional[str]`",
+			"   - **Log Compaction (`maybe_compact` & `InstallSnapshot`)**: Whenever `(last_applied - storage.snapshot_index) >= snapshot_threshold`, compact applied log entries up to `last_applied` into `storage.snapshot_index` / `storage.snapshot_term` / `storage.snapshot_state` (including `sm.snapshot()`), and send `InstallSnapshotReq` to followers whose `next_index <= storage.snapshot_index`.",
+			"4. **`raft_kv/cluster.py` (`RaftCluster`)**: Orchestrates nodes over `SimNetwork` with attributes `node_ids`, `network` (`SimNetwork`), `storages` (`dict[str, PersistentStorage]`), `nodes` (`dict[str, RaftNode]`):",
+			"   - `step(ticks=1)`: ticks all non-crashed nodes, routes outgoing RPCs through `SimNetwork`, delivers messages via `node.handle_message(src, msg)`.",
+			"   - `find_leader(allowed_nodes=None) -> Optional[str]`: returns highest-term non-crashed leader (restricted to `allowed_nodes` if provided).",
 			"   - `crash_node(node_id)` and `restart_node(node_id)` (re-instantiates `RaftNode` using ONLY its durable `PersistentStorage`!).",
 			"   - `client_put(key, value, client_id, seq_no, max_ticks=120, target_node=None) -> dict`",
 			"   - `client_cas(key, expected, value, client_id, seq_no, max_ticks=120, target_node=None) -> dict`",
@@ -217,21 +221,65 @@ __all__ = ["RaftCluster", "SimNetwork", "RaftNode", "KVStateMachine", "Persisten
     def restore(self, state: dict) -> None:
         raise NotImplementedError
 `,
-		"raft_kv/node.py": `class RaftNode:
+		"raft_kv/node.py": `from .state_machine import KVStateMachine
+
+class RaftNode:
     def __init__(self, node_id, peers, storage, snapshot_threshold=${cfg.snapshotThreshold}, seed=1):
         self.node_id = node_id
         self.peers = list(peers)
         self.storage = storage
+        self.sm = KVStateMachine()
         self.snapshot_threshold = snapshot_threshold
         self.role = "follower"
+        self.leader_id = None
         self.commit_index = 0
         self.last_applied = 0
+        self.next_index = {}
+        self.match_index = {}
 
     def tick(self):
         raise NotImplementedError
+
+    def handle_message(self, src, msg):
+        raise NotImplementedError
+
+    def submit_command(self, cmd: dict):
+        raise NotImplementedError
+
+    def submit_read(self, key: str):
+        raise NotImplementedError
 `,
-		"raft_kv/cluster.py": `class RaftCluster:
+		"raft_kv/cluster.py": `from .network import SimNetwork
+from .node import RaftNode
+from .storage import PersistentStorage
+
+class RaftCluster:
     def __init__(self, node_ids=None, seed=${cfg.seed}, snapshot_threshold=${cfg.snapshotThreshold}):
+        self.node_ids = list(node_ids or [f"n{i}" for i in range(${cfg.clusterSize})])
+        self.network = SimNetwork(self.node_ids, seed=seed)
+        self.storages = {nid: PersistentStorage() for nid in self.node_ids}
+        self.nodes = {}
+        raise NotImplementedError
+
+    def step(self, ticks=1):
+        raise NotImplementedError
+
+    def find_leader(self, allowed_nodes=None):
+        raise NotImplementedError
+
+    def crash_node(self, node_id: str):
+        raise NotImplementedError
+
+    def restart_node(self, node_id: str):
+        raise NotImplementedError
+
+    def client_put(self, key: str, value, client_id: str, seq_no: int, max_ticks=120, target_node=None):
+        raise NotImplementedError
+
+    def client_cas(self, key: str, expected, value, client_id: str, seq_no: int, max_ticks=120, target_node=None):
+        raise NotImplementedError
+
+    def client_get(self, key: str, max_ticks=120, target_node=None):
         raise NotImplementedError
 `,
 		"tests/test_public.py": `import unittest

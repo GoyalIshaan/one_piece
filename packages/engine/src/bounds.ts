@@ -129,7 +129,20 @@ export function parseBoundJson(raw: string, revision = 1): RooflineBound | undef
 	const tryParse = (text: string): RooflineBound | undefined => {
 		try {
 			const obj = JSON.parse(text) as Record<string, unknown>;
-			if (typeof obj.metric_name !== "string" || typeof obj.derivation_summary !== "string") return undefined;
+			if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined;
+			const hasSummary = typeof obj.derivation_summary === "string" && obj.derivation_summary.trim().length > 0;
+			const hasBottleneck = typeof obj.active_bottleneck === "string" && obj.active_bottleneck.trim().length > 0;
+			const hasAssumptions = Array.isArray(obj.breakable_assumptions) && obj.breakable_assumptions.length > 0;
+			const hasMetric = typeof obj.metric_name === "string" && obj.metric_name.trim().length > 0;
+			// Require at least substantive Roofline analysis (summary, bottleneck, or breakable assumptions),
+			// tolerating non-schema drivers that omit optional metadata like `metric_name`.
+			if (!hasSummary && !hasBottleneck && !hasAssumptions) return undefined;
+			const metricName = hasMetric ? String(obj.metric_name).trim() : "score";
+			const derivationSummary = hasSummary
+				? String(obj.derivation_summary).trim()
+				: hasBottleneck
+					? String(obj.active_bottleneck).trim()
+					: "First-principles orientation identifying primary breakable assumptions.";
 
 			// Support both new 2-tier Roofline JSON and legacy single-scalar `estimated_ceiling` JSON.
 			const legacyCeiling = asFiniteNumberOrNull(obj.estimated_ceiling);
@@ -191,14 +204,14 @@ export function parseBoundJson(raw: string, revision = 1): RooflineBound | undef
 				: "primary structural bottleneck";
 
 			return {
-				metricName: obj.metric_name.trim() || "score",
+				metricName: metricName || "score",
 				higherIsBetter,
 				hardCeiling: normalizedHard,
 				isProvenHard,
 				paradigmCeiling: normalizedParadigm,
 				estimatedCeiling,
 				activeBottleneck,
-				derivationSummary: obj.derivation_summary.trim().slice(0, 900),
+				derivationSummary: derivationSummary.slice(0, 900),
 				keyAssumptions,
 				breakableAssumptions,
 				paradigmShiftFraction,
@@ -309,7 +322,7 @@ export async function estimateFirstPrinciplesBound(
 			"3. `active_bottleneck`: the concrete bottleneck, missing invariant, or structural obstacle capping progress right now.",
 			"4. `breakable_assumptions`: concrete structural assumptions or strategic levers (even when ceilings are `null`), each with an `unlock_hint` giving clear direction for orthogonal search families.",
 			"5. `derivation_summary`: crisp 2-4 sentence orientation explaining your reasoning (or key research milestones if qualitative) so workers can act immediately.",
-			"Return ONLY strict JSON matching the schema (no prose outside JSON).",
+			'Return ONLY strict JSON with keys: {"metric_name":"...","higher_is_better":true,"hard_ceiling":null,"is_proven_hard":false,"paradigm_ceiling":null,"active_bottleneck":"...","breakable_assumptions":[{"id":"A1","assumption":"...","unlock_hint":"...","tier":"paradigm"}],"derivation_summary":"...","key_assumptions":[],"paradigm_shift_fraction":0.9,"stopping_fraction":0.96,"confidence":0.7} (no prose outside JSON).',
 		].join("\n"),
 	});
 

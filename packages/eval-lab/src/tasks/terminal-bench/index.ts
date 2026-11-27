@@ -345,10 +345,18 @@ export const terminalBenchTask: EvalTask = {
 				copyCommands.push(`rm -rf ${shellQuote(targetPath)} && mkdir -p ${shellQuote(targetPath)} && cp -a /stage-artifacts/a${idx}/. ${shellQuote(targetPath)}/`);
 			}
 
+			const localTestsDir = join(spec.taskDir, "tests");
+			const hasLocalTests = existsSync(localTestsDir);
 			const script = [
 				"set -euo pipefail",
 				...copyCommands,
-				"exec /bin/bash /tests/test.sh",
+				// Support both separate verifier images (where /tests is pre-baked) and single-image Harbor tasks.
+				'if [ ! -f /tests/test.sh ] && [ -d /stage-tests ]; then rm -rf /tests && mkdir -p /tests && cp -a /stage-tests/. /tests/; fi',
+				"set +e",
+				"/bin/bash /tests/test.sh",
+				"RC=$?",
+				"chmod -R a+rX /logs/verifier 2>/dev/null || true",
+				"exit $RC",
 			].join("\n");
 
 			const res = await runDockerContainer({
@@ -357,6 +365,7 @@ export const terminalBenchTask: EvalTask = {
 				mounts: [
 					{ hostPath: artStage, containerPath: "/stage-artifacts", readOnly: true },
 					{ hostPath: logsDir, containerPath: "/logs/verifier", readOnly: false },
+					...(hasLocalTests ? [{ hostPath: localTestsDir, containerPath: "/stage-tests", readOnly: true }] : []),
 				],
 				networkDisabled: true,
 				memoryLimit: spec.verifierMemory,

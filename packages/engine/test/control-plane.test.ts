@@ -574,4 +574,31 @@ describe("2-Tier Roofline Limit Ladder & External Research/Eval Control Plane", 
 			rmSync(runDir, { recursive: true, force: true });
 		}
 	});
+
+	it("parses non-schema driver Roofline JSON even when metric_name or higher_is_better are omitted (RSI-17d)", () => {
+		const raw = [
+			"```json",
+			JSON.stringify({
+				hard_ceiling: null,
+				paradigm_ceiling: null,
+				active_bottleneck: "Gather load and VALU throughput with 16 vregs",
+				breakable_assumptions: [
+					{
+						assumption: "Every level needs a gather",
+						unlock_hint: "Broadcast shallow levels 0..2 and use vselect",
+					},
+				],
+				derivation_summary: "No tight numeric roof without profiling kernel.py.",
+			}),
+			"```",
+		].join("\n");
+		const parsed = parseBoundJson(raw, 1);
+		expect(parsed).toBeDefined();
+		expect(parsed!.metricName).toBe("score");
+		expect(parsed!.hardCeiling).toBeNull();
+		expect(parsed!.paradigmCeiling).toBeNull();
+		expect(parsed!.breakableAssumptions).toHaveLength(1);
+		expect(parsed!.breakableAssumptions[0]!.id).toBe("A1");
+		expect(parsed!.breakableAssumptions[0]!.unlockHint).toContain("vselect");
+	});
 });
