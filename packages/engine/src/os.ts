@@ -1736,13 +1736,15 @@ export class SwarmOS implements SwarmOsApi {
 		});
 
 		const now = Date.now();
+		const initialSpawnModel = resolveModelForDriver(selection.driver.id, true);
+		const loggedSpawnModel = initialSpawnModel ?? this.router.getDriverConfig?.(selection.driver.id)?.model;
 		let agent: AgentRecord = {
 			id: agentId,
 			runId: this.runId,
 			handle: req.handle?.trim() || shortHandle(agentId),
 			role: req.role,
 			driverId: selection.driver.id,
-			model: req.model,
+			model: loggedSpawnModel,
 			parentAgentId: req.parentAgentId,
 			subtreeId: effectiveSubtreeId,
 			depth: effectiveDepth,
@@ -1763,7 +1765,7 @@ export class SwarmOS implements SwarmOsApi {
 				agentId,
 				role: req.role,
 				driverId: selection.driver.id,
-				model: req.model,
+				model: loggedSpawnModel,
 				taskId: req.taskId,
 				workspace,
 				waitedMs: selection.waitedMs || undefined,
@@ -1846,7 +1848,6 @@ export class SwarmOS implements SwarmOsApi {
 		};
 
 		let session: WorkerSession;
-		const initialSpawnModel = resolveModelForDriver(selection.driver.id, true);
 		try {
 			session = await selection.driver.spawn({
 				runId: this.runId,

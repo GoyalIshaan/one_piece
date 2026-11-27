@@ -33,6 +33,11 @@ describe("drivers & 3-class quota classification", () => {
 		expect(classifyQuotaError("RESOURCE_EXHAUSTED: limit: 0")?.kind).toBe("window_exhausted");
 		expect(classifyQuotaError("HTTP 403 Forbidden: This credential is only authorized for use with Claude Code")?.kind).toBe("hard_auth_or_cap");
 		expect(classifyQuotaError("Weekly quota cap exhausted")?.kind).toBe("hard_auth_or_cap");
+		expect(
+			classifyQuotaError(
+				"You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 31st, 2099 9:13 PM.",
+			)?.kind,
+		).toBe("hard_auth_or_cap");
 		expect(classifyQuotaError("This client is no longer supported for Gemini Code Assist for individuals")?.kind).toBe("hard_auth_or_cap");
 		expect(classifyQuotaError("The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account. (model_not_found)")?.kind).toBe("hard_auth_or_cap");
 		expect(classifyQuotaError("SyntaxError in foo.ts")).toBeUndefined();

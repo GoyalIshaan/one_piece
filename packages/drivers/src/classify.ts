@@ -23,10 +23,14 @@ export function classifyQuotaError(rawText: string): QuotaErrorClass | undefined
 	}
 
 	// Class 2: Rolling 5h window / daily RPD / quota exhausted -> failover immediately
+	// (If reset is explicitly > 6 hours away — e.g. multi-day weekly usage limit — escalate to Class 3 DRAINED!)
 	if (
 		/resource_exhausted|quota exceeded|usage limit|5[- ]?hour|daily limit|limit:\s*0|billing.*limit|out of (credits|quota)|rate limit.*reset/i.test(text)
 	) {
 		const resetAtMs = parseResetTimestamp(text);
+		if (resetAtMs !== undefined && resetAtMs - Date.now() > 6 * 3_600_000) {
+			return { kind: "hard_auth_or_cap", reason: text.slice(0, 240), raw: text };
+		}
 		return { kind: "window_exhausted", resetAtMs, raw: text };
 	}
 
@@ -53,6 +57,13 @@ function parseResetTimestamp(text: string): number | undefined {
 	if (mins) return Date.now() + Number(mins[1]) * 60_000;
 	const hours = /resets?\s+in\s+(\d+)\s*(h|hr|hour)/i.exec(text);
 	if (hours) return Date.now() + Number(hours[1]) * 3_600_000;
+	// Parse explicit calendar reset timestamps like "try again at Nov 29th, 2026 9:13 PM" or "resets at ..."
+	const absMatch = /(?:try again|resets?)\s+at\s+([A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}(?:\s+\d{1,2}:\d{2}(?:\s*[AP]M)?)?)/i.exec(text);
+	if (absMatch) {
+		const cleaned = absMatch[1]!.replace(/(\d)(st|nd|rd|th)\b/gi, "$1");
+		const parsed = Date.parse(cleaned);
+		if (Number.isFinite(parsed)) return parsed;
+	}
 	return undefined;
 }
 

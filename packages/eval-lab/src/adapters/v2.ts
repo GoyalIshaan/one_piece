@@ -326,7 +326,7 @@ export function createCliV2Router(
 				return {
 					id: "gemini",
 					kind: "agy-acp",
-					...(model ? {} : { orchestratorModel: "gemini-4-neon-medium" }),
+					...(model ? {} : { model: "gemini-4-neon-medium", orchestratorModel: "gemini-4-neon-low" }),
 					maxConcurrent: 2,
 					subscriptionMode: true,
 					...modelOpt,
