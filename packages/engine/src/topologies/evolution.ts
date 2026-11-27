@@ -364,7 +364,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 							systemPrompt: [
 								"You are an asynchronous evolutionary mutator in an isolated git worktree (cannot spawn sub-agents).",
 								"Build a COMPLETE, self-contained, end-to-end verifiable candidate (or code-level crossover merge), test it rigorously, call `report_finding` with a numeric `score` when measurable, and post concise insights/dead-ends via `board_post`.",
-								"Avoid prolonged silent analysis: write and verify a concrete working baseline quickly, then iterate.",
+								"Time-box initial analysis strictly: write and run a concrete working baseline edit FIRST, record it with `report_finding`, and THEN iterate further — never spend minutes thinking with zero files edited.",
 							].join("\n"),
 						});
 						runningHandle = worker;
@@ -396,10 +396,9 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 						const remWall = os.remainingWallMs?.();
 						const canHandoff =
 							attemptIdx === 0 &&
-							os.router.drivers().length > 1 &&
 							remWall !== undefined &&
 							remWall > 55_000;
-						const stragglerMs = canHandoff ? Math.min(80_000, Math.floor(remWall * 0.40)) : 0;
+						const stragglerMs = canHandoff ? Math.min(75_000, Math.floor(remWall * 0.38)) : 0;
 						let turnSignal = combined;
 						if (canHandoff && stragglerMs >= 22_000) {
 							stragglerAbort = new AbortController();
@@ -407,9 +406,12 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 							const wRef = worker;
 							const hasZeroProgress = (): boolean => {
 								const curHead = os.worktrees.headSha(wRef.workspace) ?? baseHeadSha;
-								const dirty = os.worktrees.diffStat(wRef.workspace, baseHeadSha).trim();
+								const dirtyRaw = os.worktrees.diffStat(wRef.workspace, baseHeadSha).trim();
+								const hasDirtyDiff = Boolean(
+									dirtyRaw && dirtyRaw !== "(no changes)" && dirtyRaw !== "(diff unavailable)",
+								);
 								const hasFnd = os.store.list("findings", { runId: os.runId }).some((f) => f.authorAgentId === wRef.agent.id);
-								return curHead === baseHeadSha && !dirty && !hasFnd;
+								return curHead === baseHeadSha && !hasDirtyDiff && !hasFnd;
 							};
 							nudgeTimer = setTimeout(() => {
 								if (combined.aborted || !hasZeroProgress()) return;
@@ -434,7 +436,11 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 							stragglerTimer.unref?.();
 						}
 
-						const res = await worker.runTurn(params.prompt, { signal: turnSignal });
+						const attemptPrompt =
+							attemptIdx > 0
+								? `${params.prompt}\n\n[ZERO-DIFF HANDOFF] Prior attempt spent extended time analyzing with zero file edits. Write and test a concrete working baseline modification FIRST, then iterate.`
+								: params.prompt;
+						const res = await worker.runTurn(attemptPrompt, { signal: turnSignal });
 						if (nudgeTimer) clearTimeout(nudgeTimer);
 						if (stragglerTimer) clearTimeout(stragglerTimer);
 

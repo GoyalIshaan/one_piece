@@ -321,12 +321,29 @@ export function createCliV2Router(
 			case "codex-exec":
 				return { id: "codex-exec", kind: "codex-exec", maxConcurrent: 2, subscriptionMode: true, ...modelOpt };
 			case "gemini":
-			case "agy":
-			case "agy-acp":
 				return {
 					id: "gemini",
 					kind: "agy-acp",
-					...(model ? {} : { model: "gemini-4-neon-medium", orchestratorModel: "gemini-4-neon-low" }),
+					...(model ? {} : { model: "gemini-4-neon-low", orchestratorModel: "gemini-4-neon-low" }),
+					maxConcurrent: 2,
+					subscriptionMode: true,
+					...modelOpt,
+				};
+			case "agy":
+			case "agy-acp":
+				return {
+					id: "agy",
+					kind: "agy-acp",
+					...(model ? {} : { model: "gemini-4-neon-low", orchestratorModel: "gemini-4-neon-low" }),
+					maxConcurrent: 2,
+					subscriptionMode: true,
+					...modelOpt,
+				};
+			case "claude":
+				return {
+					id: "claude",
+					kind: "agy-acp",
+					...(model ? {} : { model: "claude-sonnet-5-5-medium", orchestratorModel: "claude-sonnet-5-5-low" }),
 					maxConcurrent: 2,
 					subscriptionMode: true,
 					...modelOpt,

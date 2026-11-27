@@ -996,7 +996,7 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 		const spawnedModels: Array<{ driverId: string; role: string; model?: string }> = [];
 		const makeTrackedDriver = (
 			id: string,
-			kind: "codex-app-server" | "agy-acp",
+			kind: "codex-app-server" | "agy-acp" | "grok-acp",
 			caps: { steer: boolean; schema: boolean },
 		): WorkerDriver => ({
 			id,
@@ -1017,6 +1017,19 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 		});
 		const codexDrv = makeTrackedDriver("codex", "codex-app-server", { steer: true, schema: true });
 		const agyDrv = makeTrackedDriver("gemini", "agy-acp", { steer: false, schema: false });
+		const heavyDrv = makeTrackedDriver("grok", "grok-acp", { steer: false, schema: false });
+		const coldRouter = new DriverQuotaRouter({
+			drivers: [
+				{ driver: heavyDrv, config: { id: "grok", kind: "grok-acp", maxConcurrent: 1 } },
+				{ driver: agyDrv, config: { id: "gemini", kind: "agy-acp", orchestratorModel: "gemini-4-neon-low", maxConcurrent: 1 } },
+			],
+			roles: { default: ["grok", "gemini"], planner: ["grok", "gemini"] },
+		});
+		// Cold start (0 EMA samples): prefers driver with configured orchestratorModel over unconfigured deep-reasoner
+		const coldSel = await coldRouter.acquireForRole("planner", { preferFastOrchestrator: true });
+		expect(coldSel.driver.id).toBe("gemini");
+		coldSel.release();
+
 		const dynRouter = new DriverQuotaRouter({
 			drivers: [
 				{ driver: codexDrv, config: { id: "codex", kind: "codex-app-server", maxConcurrent: 1 } },
