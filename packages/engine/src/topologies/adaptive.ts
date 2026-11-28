@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, relative } from "node:path";
 import {
 	assertNever,
@@ -329,16 +329,26 @@ export function classifyAdaptiveRegime(params: {
 		};
 	}
 
-	const isCompactSingleContext = s.codeFiles <= 12 && s.codeBytes <= 32_768 && s.sourceDirs <= 2;
+	// Greenfield / single-file or compact single-package workspaces cannot be partitioned cleanly into
+	// disjoint parallel file lanes without collapsing to wide=1 or introducing semantic interference;
+	// route them to Evolution (full-context diverse orthogonal families + crossover + blind diff adjudication).
+	const isGreenfieldOrSingleModule = existsSync(workspaceDir) && s.codeFiles <= 2 && s.sourceDirs <= 1;
+	const isCompactCoupledPackage = s.codeFiles <= 24 && s.codeBytes <= 80_000 && s.sourceDirs <= 1 && s.internalImportEdges > 0;
+	const isCompactSingleContext = s.codeFiles <= 16 && s.codeBytes <= 48_000 && s.sourceDirs <= 2;
 	const isStructurallyCoupled = s.codeFiles >= 3 && (s.maxImportFanOut >= 3 || s.importCouplingDensity >= 0.5);
 	const hasGenericCouplingCue = GENERIC_COUPLING_RE.test(text);
 
-	if (!isStaged && isCompactSingleContext && (isStructurallyCoupled || hasGenericCouplingCue)) {
+	if (
+		!isStaged &&
+		(isGreenfieldOrSingleModule ||
+			isCompactCoupledPackage ||
+			(isCompactSingleContext && (isStructurallyCoupled || hasGenericCouplingCue)))
+	) {
 		return {
 			regime: "coupled-single-context",
 			delegate: "evolution",
 			...s,
-			reason: `Compact coupled repo (${s.codeFiles} files, ${s.codeBytes}B, maxFanOut=${s.maxImportFanOut}, density=${s.importCouplingDensity}) -> routing to evolution (full-context diverse search + crossover) to avoid cross-lane semantic interference.`,
+			reason: `Compact/single-package repo (${s.codeFiles} files, ${s.codeBytes}B, dirs=${s.sourceDirs}, maxFanOut=${s.maxImportFanOut}, density=${s.importCouplingDensity}) -> routing to evolution (full-context diverse search + crossover) to avoid wide=1 collapse or cross-lane semantic interference.`,
 		};
 	}
 

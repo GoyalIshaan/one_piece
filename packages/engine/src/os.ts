@@ -2381,6 +2381,8 @@ export class SwarmOS implements SwarmOsApi {
 								try {
 									nextSelection = await this.router.acquireForRole(req.role, {
 										avoidDrivers: [...attemptedDrivers, ...(req.avoidDrivers ?? [])],
+										requireOutputSchema: req.requireOutputSchema,
+										preferFastOrchestrator: req.preferFastOrchestrator ?? isCriticalPathOrchestrator,
 										signal: combinedSignal,
 									});
 								} catch {
@@ -2394,20 +2396,26 @@ export class SwarmOS implements SwarmOsApi {
 									return res;
 								}
 
-								const handoff = synthesizeHandoffFile({
-									runId: this.runId,
-									agentId,
-									fromDriver: failedDriver,
-									reason: res.error || res.quotaError.raw,
-									reasonKind: "quota_failover",
-									originalPrompt: prompt,
-									workspace,
-									worktrees: this.worktrees,
-									store: this.store,
-									failedApproaches: res.failedApproaches,
-									acceptanceCriteria: assignedTask?.acceptanceCriteria,
-									ownedPaths: assignedTask?.ownedPaths,
-								});
+								// On read-only planner/scout/reviewer quota failover, replay the original prompt
+								// verbatim instead of injecting `.swarm/HANDOFF.md` with `git diff` commands that
+								// fail permission checks on read-only sessions (writable workers still get full handoff!).
+								const isZeroWorkFailover = Boolean(req.readOnly);
+								const handoff = isZeroWorkFailover
+									? { handoffPath: "", prompt }
+									: synthesizeHandoffFile({
+										runId: this.runId,
+										agentId,
+										fromDriver: failedDriver,
+										reason: res.error || res.quotaError.raw,
+										reasonKind: "quota_failover",
+										originalPrompt: prompt,
+										workspace,
+										worktrees: this.worktrees,
+										store: this.store,
+										failedApproaches: res.failedApproaches,
+										acceptanceCriteria: assignedTask?.acceptanceCriteria,
+										ownedPaths: assignedTask?.ownedPaths,
+									});
 
 								await session.close().catch(() => {});
 								selection.release();

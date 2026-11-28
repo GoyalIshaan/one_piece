@@ -345,7 +345,33 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 			let resolvedConflicts = 0;
 			let trunkAccepted = false;
 
-			if (peerBranches.length > 0) {
+			if (peerBranches.length === 0 && !hasSeatConfigs && enableSemanticRepair && !signal.aborted && !os.isInCloseoutReserve()) {
+				// All wide-exploration lanes exited with zero committed edits (e.g. a slow driver stalled).
+				// Run a single focused Phase-4 completion pass directly on trunk so remaining budget is not wasted.
+				os.bus.emit(os.runId, "phase.changed", {
+					from: enableDreaming ? "elastic-dream-reset" : "elastic-wide-explore",
+					to: "elastic-narrow-integrate",
+					reason: "0 committed wide-lane branches; running direct Phase-4 trunk completion pass",
+				});
+				const integration = os.integration ?? new IntegrationPipeline(os);
+				const completion = await integration.runCompletionPass({
+					goal,
+					actorName: "elastic-trunk",
+					handle: "elastic-integrator",
+					cachePrefix: `${os.runId}:elastic-repair`,
+					failReason: `All ${wideCount} wide-exploration lane(s) exited with zero committed edits.`,
+					missingLaneSummaries: lanes.map((l, idx) => `- lane-${idx + 1}: ${l.title} — ${l.description}`),
+					baseSha: os.worktrees.baseSha,
+					consolidateBefore: false,
+					signal,
+					closeoutSignal: closeoutSignal ?? os.closeoutSignal,
+				});
+				if (completion.finding?.status === "accepted") {
+					trunkAccepted = true;
+					const rev = completion.finding.submissions.at(-1)?.revision ?? 1;
+					os.nominate(completion.finding.id, rev, false);
+				}
+			} else if (peerBranches.length > 0) {
 				os.bus.emit(os.runId, "phase.changed", {
 					from: enableDreaming ? "elastic-dream-reset" : "elastic-wide-explore",
 					to: "elastic-narrow-integrate",
