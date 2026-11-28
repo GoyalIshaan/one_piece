@@ -271,9 +271,27 @@ export class AgyAcpDriver implements WorkerDriver {
 							durationMs,
 						}
 						: { durationMs };
+					const finalText = chunks.join("").trim();
+					const wasCancelled = Boolean(opts.signal?.aborted || cancel.wasCancelled());
+					// Detect soft-text quota banners emitted by agy-acp as normal assistant replies with 0 tokens
+					// (e.g. "⚠ Third-party quota reached. Please switch to Gemini models... Resets in 3h24m9s.").
+					if (!wasCancelled && !usage.totalTokens && finalText.length > 0 && finalText.length <= 500) {
+						const softQuota = classifyQuotaError(finalText);
+						if (softQuota) {
+							return {
+								status: "rate_limited",
+								finalText,
+								sessionId: acpSessionId,
+								model: resolvedModel,
+								usage,
+								quotaError: softQuota,
+								error: finalText,
+							};
+						}
+					}
 					return {
-						status: opts.signal?.aborted || cancel.wasCancelled() ? "interrupted" : "completed",
-						finalText: chunks.join("").trim(),
+						status: wasCancelled ? "interrupted" : "completed",
+						finalText,
 						sessionId: acpSessionId,
 						model: resolvedModel,
 						usage,

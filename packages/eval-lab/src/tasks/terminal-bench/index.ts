@@ -223,6 +223,20 @@ export const terminalBenchTask: EvalTask = {
 			}
 		}
 
+		// Record public starter artifact hashes so publicCheck works cleanly on non-git finding snapshots
+		// (never walking up to a parent repository `.git`).
+		const baselineHashes: Record<string, string> = {};
+		for (const art of spec.artifacts) {
+			const rel = artifactRelPath(art);
+			const dst = rel === "." ? workDir : join(workDir, rel);
+			baselineHashes[rel] = sha256Dir(dst);
+		}
+		writeFileSync(
+			join(workDir, ".tb-baseline.json"),
+			JSON.stringify({ taskName: spec.taskName, baselineHashes }, null, 2) + "\n",
+			"utf8",
+		);
+
 		// Write INSTRUCTION.md + .gitignore + clean git base commit (before adding .eval-exec)
 		const artifactList = spec.artifacts.map((a) => `\`${a}\` (local worktree path: \`./${artifactRelPath(a)}\`)`).join(", ");
 		const instrMd = [
@@ -294,22 +308,41 @@ export const terminalBenchTask: EvalTask = {
 		};
 	},
 
-	async publicCheck({ artifactDir }): Promise<PublicCheckResult> {
+	async publicCheck({ artifactDir, options, seed }): Promise<PublicCheckResult> {
 		try {
-			const baseSha = execFileSync("git", ["rev-list", "--max-parents=0", "HEAD"], {
-				cwd: artifactDir,
-				encoding: "utf8",
-				timeout: 5_000,
-			}).trim().split("\n")[0]!;
-			const diffStat = execFileSync("git", ["diff", "--stat", baseSha, "--", ".", ":(exclude)INSTRUCTION.md"], {
-				cwd: artifactDir,
-				encoding: "utf8",
-				timeout: 5_000,
-			}).trim();
-			if (!diffStat) {
+			// Primary check: compare artifact directory SHA-256 directly against starter baseline hash
+			// (works on both live git worktrees and non-git submission snapshots in run/submissions/).
+			const metaPath = join(artifactDir, ".tb-baseline.json");
+			if (existsSync(metaPath)) {
+				const meta = JSON.parse(readFileSync(metaPath, "utf8")) as { baselineHashes?: Record<string, string> };
+				const baseline = meta.baselineHashes ?? {};
+				const changed: string[] = [];
+				for (const [rel, baseSha] of Object.entries(baseline)) {
+					const target = rel === "." ? artifactDir : join(artifactDir, rel);
+					if (existsSync(target) && sha256Dir(target) !== baseSha) {
+						changed.push(rel);
+					}
+				}
+				if (changed.length > 0) {
+					return { passed: true, score: 0.25, details: `Modified Terminal-Bench artifact path(s): ${changed.join(", ")}.` };
+				}
 				return { passed: false, score: 0, details: "No edits against Terminal-Bench base snapshot yet." };
 			}
-			return { passed: true, score: 0.25, details: `Modified files detected (${diffStat.split("\n").length} line(s) in diffstat).` };
+			// Fallback when `.tb-baseline.json` is absent: compare against local Harbor starter `environment/`
+			const spec = resolveHarborTaskSpec(options, seed);
+			const changed: string[] = [];
+			for (const art of spec.artifacts) {
+				const rel = artifactRelPath(art);
+				const target = rel === "." ? artifactDir : join(artifactDir, rel);
+				const starter = rel === "." ? join(spec.taskDir, "environment") : join(spec.taskDir, "environment", rel);
+				if (existsSync(target) && existsSync(starter) && sha256Dir(target) !== sha256Dir(starter)) {
+					changed.push(rel);
+				}
+			}
+			if (changed.length > 0) {
+				return { passed: true, score: 0.25, details: `Modified Terminal-Bench artifact path(s): ${changed.join(", ")}.` };
+			}
+			return { passed: false, score: 0, details: "No edits against Terminal-Bench base snapshot yet." };
 		} catch (error) {
 			return { passed: false, score: 0, details: `Status check failed: ${String(error).slice(0, 200)}` };
 		}
@@ -338,7 +371,14 @@ export const terminalBenchTask: EvalTask = {
 						recursive: true,
 						filter: (p) => {
 							const b = basename(p);
-							return b !== ".git" && b !== "__pycache__" && !b.endsWith(".pyc") && b !== ".eval-exec" && b !== "INSTRUCTION.md";
+							return (
+								b !== ".git" &&
+								b !== "__pycache__" &&
+								!b.endsWith(".pyc") &&
+								b !== ".eval-exec" &&
+								b !== ".tb-baseline.json" &&
+								b !== "INSTRUCTION.md"
+							);
 						},
 					});
 				}

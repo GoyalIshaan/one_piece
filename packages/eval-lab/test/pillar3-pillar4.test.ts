@@ -542,12 +542,14 @@ describe("Pillar 3: Strict Docker SWE-bench Verified & MLE-bench Lite Ports", ()
 		].join("\n");
 		const parsed = parseSweBenchTestOutput(mixedOut, "", [
 			"test_pk_cleared (delete.tests.DeletionTests)",
+			"Ensure PK is reset to None after delete()",
 			"test_row_join",
 			"test_col_join",
 			"tests/test_core.py::test_param[a b]",
 			"tests/test_core.py::test_param[c d]",
 		]);
 		expect(parsed.get("test_pk_cleared (delete.tests.DeletionTests)")).toBe("PASSED");
+		expect(parsed.get("Ensure PK is reset to None after delete()")).toBe("PASSED");
 		expect(parsed.get("test_row_join")).toBe("PASSED");
 		expect(parsed.get("test_col_join")).toBe("FAILED");
 		expect(parsed.get("tests/test_core.py::test_param[a b]")).toBe("PASSED");

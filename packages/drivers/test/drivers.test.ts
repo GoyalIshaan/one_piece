@@ -622,4 +622,42 @@ describe("drivers & 3-class quota classification", () => {
 		await killProcessTree(child, 150);
 		expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
 	});
+
+	it("detects agy-acp 0-token soft-text quota banners and converts them to rate_limited for automatic failover (RSI-17f)", async () => {
+		const msg = "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 3h24m9s.";
+		const q = classifyQuotaError(msg);
+		expect(q?.kind).toBe("window_exhausted");
+		if (q?.kind === "window_exhausted") {
+			expect(q.resetAtMs).toBeGreaterThan(Date.now() + 3 * 3_600_000);
+			expect(q.resetAtMs).toBeLessThan(Date.now() + 4 * 3_600_000);
+		}
+		const dir = mkdtempSync(join(tmpdir(), "op-drv-agy-softquota-"));
+		try {
+			const fakeAgy = makeFakeBinary(
+				dir,
+				"fake-agy-quota",
+				`
+				const rl = require("node:readline").createInterface({ input: process.stdin });
+				rl.on("line", (line) => {
+					const m = JSON.parse(line);
+					if (m.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } }));
+					else if (m.method === "session/new") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { sessionId: "agy-q1" } }));
+					else if (m.method === "session/set_model") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: {} }));
+					else if (m.method === "session/prompt") {
+						console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "agy-q1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ${JSON.stringify(msg)} } } } }));
+						console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }));
+					}
+				});
+				`,
+			);
+			const drv = new AgyAcpDriver({ id: "claude", kind: "agy-acp", binary: fakeAgy, model: "claude-sonnet-5-5-medium" });
+			const sess = await drv.spawn({ runId: "r-q", agentId: "a-q", role: "worker", workspace: dir });
+			const res = await sess.runTurn("solve task");
+			expect(res.status).toBe("rate_limited");
+			expect(res.quotaError?.kind).toBe("window_exhausted");
+			await sess.close();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

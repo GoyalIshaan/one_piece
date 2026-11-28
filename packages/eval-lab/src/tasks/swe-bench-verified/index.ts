@@ -256,6 +256,7 @@ export function parseSweBenchTestOutput(
 		// 4. Django / unittest multi-line docstring output:
 		//    Line N:   "test_foo (module.TestClass)"
 		//    Line N+1: "Some test docstring ... ok"
+		//    Official SWE-bench Verified `PASS_TO_PASS` often keys on the docstring text itself!
 		const m3Header = /^(\S+\s+\([^)]+\))$/.exec(line);
 		if (m3Header) {
 			pendingDjangoTest = m3Header[1]!;
@@ -264,9 +265,12 @@ export function parseSweBenchTestOutput(
 		}
 		if (pendingDjangoTest) {
 			pendingDjangoAge += 1;
-			const m3Tail = /\.\.\.\s+(ok|FAIL|ERROR|skipped|expected failure)\b/i.exec(line);
+			const m3Tail = /^(.*?)\s*\.\.\.\s+(ok|FAIL|ERROR|skipped|expected failure)\b/i.exec(line);
 			if (m3Tail) {
-				statusMap.set(pendingDjangoTest, normalizeDjangoStatus(m3Tail[1]!));
+				const st = normalizeDjangoStatus(m3Tail[2]!);
+				statusMap.set(pendingDjangoTest, st);
+				const docPrefix = m3Tail[1]!.trim();
+				if (docPrefix) statusMap.set(docPrefix, st);
 				pendingDjangoTest = undefined;
 				continue;
 			}
