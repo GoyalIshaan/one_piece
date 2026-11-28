@@ -230,6 +230,14 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 				// instead of permanently starving drivers that have not yet run a turn.
 				const fast = [...fastSampled, ...unsampled];
 				if (fast.length) candidatePool = fast;
+			} else if (withLatency.length === 1 && unsampled.length > 0 && withLatency[0]!.ms > 20_000) {
+				// If the sole sampled driver was slow on an orchestrator turn (>20s), probe unsampled
+				// fast-configured candidates before picking the slow driver again.
+				const fastUnsampled = unsampled.filter((id) => {
+					const entry = this.driverMap.get(id);
+					return Boolean(entry?.config.orchestratorModel || entry?.driver.capabilities.supportsSteer);
+				});
+				candidatePool = fastUnsampled.length ? fastUnsampled : unsampled;
 			} else {
 				// Cold-start tie-break before EMA telemetry converges: prefer drivers configured with an
 				// explicit fast `orchestratorModel` or interactive steering over unconfigured deep-reasoners.

@@ -1,7 +1,7 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 export class DockerUnavailableError extends Error {
@@ -54,6 +54,16 @@ type DockerContainerLifecycle =
 	| { readonly phase: "aborted" }
 	| { readonly phase: "settled" };
 
+/**
+ * Create a temporary directory guaranteed to be bind-mountable by Docker on macOS (Colima/Lima/Docker Desktop
+ * share `$HOME` via VirtioFS, whereas macOS `os.tmpdir()` under `/var/folders/...` is NOT mounted into Colima).
+ */
+export function makeDockerMountableTempDir(prefix: string): string {
+	const base = process.platform === "darwin" ? join(homedir(), ".cache", "onepiece-docker-tmp") : tmpdir();
+	mkdirSync(base, { recursive: true });
+	return mkdtempSync(join(base, prefix));
+}
+
 export function checkDockerDaemon(): { available: true; serverVersion: string } | { available: false; reason: string } {
 	const res = spawnSync("docker", ["info", "--format", "{{.ServerVersion}}"], {
 		encoding: "utf8",
@@ -101,10 +111,35 @@ export function ensureDockerImage(image: string, opts: { pullIfMissing?: boolean
 	const args = ["pull"];
 	if (opts.platform) args.push("--platform", opts.platform);
 	args.push(image);
-	const res = spawnSync("docker", args, {
+	let res = spawnSync("docker", args, {
 		encoding: "utf8",
 		timeout: 15 * 60_000,
 	});
+	// macOS Colima/OrbStack fallback: if `~/.docker/config.json` points to a stale `credsStore`
+	// (e.g. `docker-credential-desktop` after uninstalling Docker Desktop), retry public anonymous pull
+	// using the resolved DOCKER_HOST endpoint and an isolated empty DOCKER_CONFIG.
+	const errOut = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
+	if (res.status !== 0 && /error getting credentials|docker-credential-/i.test(errOut)) {
+		const hostRes = spawnSync("docker", ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], {
+			encoding: "utf8",
+			timeout: 5_000,
+		});
+		const endpoint = hostRes.status === 0 ? hostRes.stdout.trim() : process.env.DOCKER_HOST;
+		const cleanCfg = mkdtempSync(join(tmpdir(), "onepiece-docker-cfg-"));
+		try {
+			res = spawnSync("docker", args, {
+				encoding: "utf8",
+				timeout: 15 * 60_000,
+				env: {
+					...process.env,
+					DOCKER_CONFIG: cleanCfg,
+					...(endpoint ? { DOCKER_HOST: endpoint } : {}),
+				},
+			});
+		} finally {
+			rmSync(cleanCfg, { recursive: true, force: true });
+		}
+	}
 	if (res.status !== 0) {
 		throw new Error(`Failed to pull Docker image "${image}": ${(res.stderr || res.stdout).slice(0, 400)}`);
 	}

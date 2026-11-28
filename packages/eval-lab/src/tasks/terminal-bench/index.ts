@@ -1,12 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { EvalTask, GradeReport, PreparedTask, PublicCheckResult } from "../../contracts.ts";
 import {
 	assertDockerDaemon,
 	copyFromDockerImage,
 	ensureDockerImage,
+	makeDockerMountableTempDir,
 	runDockerContainer,
 } from "../../docker-runner.ts";
 import { sha256Dir, sha256Text } from "../../sandbox.ts";
@@ -317,7 +318,7 @@ export const terminalBenchTask: EvalTask = {
 	async grade({ artifactDir, hiddenDir }): Promise<GradeReport> {
 		assertDockerDaemon();
 		const spec = JSON.parse(readFileSync(join(hiddenDir, "harbor-task.json"), "utf8")) as HarborTaskSpec;
-		const stageRoot = mkdtempSync(join(tmpdir(), "eval-lab-tb-grade-"));
+		const stageRoot = makeDockerMountableTempDir("eval-lab-tb-grade-");
 		const logsDir = join(stageRoot, "verifier-logs");
 		const artStage = join(stageRoot, "artifacts");
 		mkdirSync(logsDir, { recursive: true });
@@ -350,12 +351,16 @@ export const terminalBenchTask: EvalTask = {
 			const script = [
 				"set -euo pipefail",
 				...copyCommands,
+				// Keep /logs/verifier on native Linux overlayfs (not macOS VirtioFS) so strict POSIX
+				// `chmod 700 /logs/verifier` isolation enforced by RewardKit workers succeeds cleanly.
+				"rm -rf /logs/verifier && mkdir -p /logs/verifier",
 				// Support both separate verifier images (where /tests is pre-baked) and single-image Harbor tasks.
 				'if [ ! -f /tests/test.sh ] && [ -d /stage-tests ]; then rm -rf /tests && mkdir -p /tests && cp -a /stage-tests/. /tests/; fi',
 				"set +e",
 				"/bin/bash /tests/test.sh",
 				"RC=$?",
-				"chmod -R a+rX /logs/verifier 2>/dev/null || true",
+				"cp -a /logs/verifier/. /out-logs/ 2>/dev/null || true",
+				"chmod -R a+rX /out-logs 2>/dev/null || true",
 				"exit $RC",
 			].join("\n");
 
@@ -364,7 +369,7 @@ export const terminalBenchTask: EvalTask = {
 				command: ["/bin/bash", "-c", script],
 				mounts: [
 					{ hostPath: artStage, containerPath: "/stage-artifacts", readOnly: true },
-					{ hostPath: logsDir, containerPath: "/logs/verifier", readOnly: false },
+					{ hostPath: logsDir, containerPath: "/out-logs", readOnly: false },
 					...(hasLocalTests ? [{ hostPath: localTestsDir, containerPath: "/stage-tests", readOnly: true }] : []),
 				],
 				networkDisabled: true,
