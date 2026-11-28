@@ -128,8 +128,72 @@ export class EvolutionArchiveService {
 		return this.families.get(familyId);
 	}
 
+	private static readonly OPERATOR_RANK: Record<EvolutionOperator, number> = {
+		crossover: 3,
+		mutate: 2,
+		subdirector: 1,
+		seed: 0,
+	};
+
+	private static readonly LEVEL_RANK: Record<string, number> = {
+		exact_check: 3,
+		empirical: 2,
+		conditional: 1,
+		hypothesis: 0,
+	};
+
+	private compareElites(a: EvolutionEliteRecord, b: EvolutionEliteRecord): number {
+		if (a.accepted !== b.accepted) return a.accepted ? -1 : 1;
+		const scoreDiff = this.compareScores(b.score, a.score);
+		if (Math.abs(scoreDiff) > 1e-9) return scoreDiff;
+		// Semantic tie-breaking when public scores are equal (e.g. binary/coarse smoke verifiers):
+		// 1. Explicit Director nomination / blind diff adjudicator preference
+		const prefA = a.directorPreferred ? 1 : 0;
+		const prefB = b.directorPreferred ? 1 : 0;
+		if (prefA !== prefB) return prefB - prefA;
+		// 2. Worker explicitly called report_finding (beats unfinished passive exit auto-snapshots!)
+		const expA = a.explicitlyReported === false ? 0 : 1;
+		const expB = b.explicitlyReported === false ? 0 : 1;
+		if (expA !== expB) return expB - expA;
+		// 3. Synthesized crossover / refined mutation over raw seed
+		const opA = EvolutionArchiveService.OPERATOR_RANK[a.operator] ?? 0;
+		const opB = EvolutionArchiveService.OPERATOR_RANK[b.operator] ?? 0;
+		if (opA !== opB) return opB - opA;
+		// 4. Higher declared verification rigor (`exact_check` > `empirical` > `hypothesis`)
+		const lvlA = a.verificationLevel ? (EvolutionArchiveService.LEVEL_RANK[a.verificationLevel] ?? 0) : 0;
+		const lvlB = b.verificationLevel ? (EvolutionArchiveService.LEVEL_RANK[b.verificationLevel] ?? 0) : 0;
+		if (lvlA !== lvlB) return lvlB - lvlA;
+		return b.createdAt - a.createdAt;
+	}
+
+	preferElite(findingId: string): EvolutionEliteRecord | undefined {
+		const idx = this.elites.findIndex((e) => e.findingId === findingId);
+		if (idx < 0) return undefined;
+		for (let i = 0; i < this.elites.length; i++) {
+			const cur = this.elites[i]!;
+			this.elites[i] = { ...cur, directorPreferred: i === idx };
+		}
+		return this.elites[idx];
+	}
+
+	/** Return distinct-treeSha accepted elites tied at the current top score. */
+	tiedTopElites(): EvolutionEliteRecord[] {
+		const best = this.bestElite();
+		if (!best || !best.accepted) return [];
+		const seenTrees = new Set<string>();
+		const out: EvolutionEliteRecord[] = [];
+		for (const e of [...this.elites].sort((a, b) => this.compareElites(a, b))) {
+			if (!e.accepted) continue;
+			if (Math.abs(e.score - best.score) > 1e-9) continue;
+			if (seenTrees.has(e.treeSha)) continue;
+			seenTrees.add(e.treeSha);
+			out.push(e);
+		}
+		return out;
+	}
+
 	listElites(): EvolutionEliteRecord[] {
-		return [...this.elites].sort((a, b) => this.compareScores(b.score, a.score) || b.createdAt - a.createdAt);
+		return [...this.elites].sort((a, b) => this.compareElites(a, b));
 	}
 
 	getEliteByFinding(findingId: string): EvolutionEliteRecord | undefined {
@@ -139,16 +203,13 @@ export class EvolutionArchiveService {
 	getEliteByBranch(branch: string): EvolutionEliteRecord | undefined {
 		return this.elites
 			.filter((e) => e.branch === branch)
-			.sort((a, b) => this.compareScores(b.score, a.score) || b.createdAt - a.createdAt)[0];
+			.sort((a, b) => this.compareElites(a, b))[0];
 	}
 
 	bestElite(familyId?: string): EvolutionEliteRecord | undefined {
 		const pool = familyId ? this.elites.filter((e) => e.familyId === familyId) : this.elites;
 		if (!pool.length) return undefined;
-		return [...pool].sort((a, b) => {
-			if (a.accepted !== b.accepted) return a.accepted ? -1 : 1;
-			return this.compareScores(b.score, a.score) || b.createdAt - a.createdAt;
-		})[0];
+		return [...pool].sort((a, b) => this.compareElites(a, b))[0];
 	}
 
 	distinctNicheCount(): number {
@@ -262,6 +323,7 @@ export class EvolutionArchiveService {
 		parentFindingIds?: readonly string[];
 		diffStat: string;
 		summary: string;
+		explicitlyReported?: boolean;
 	}): {
 		readonly elite?: EvolutionEliteRecord;
 		readonly improvedGlobal: boolean;
@@ -316,6 +378,8 @@ export class EvolutionArchiveService {
 			diffStat: input.diffStat.slice(0, 600),
 			summary: input.summary.trim().slice(0, 320),
 			createdAt: now,
+			explicitlyReported: input.explicitlyReported ?? true,
+			verificationLevel: input.finding.level,
 		};
 
 		// Deduplicate by treeSha within the same family (keep higher score)

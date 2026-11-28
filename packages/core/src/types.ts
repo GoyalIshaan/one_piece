@@ -233,6 +233,12 @@ export interface EvolutionEliteRecord {
 	readonly diffStat: string;
 	readonly summary: string;
 	readonly createdAt: number;
+	/** True when the worker explicitly called `report_finding`; false for passive exit auto-snapshots. */
+	readonly explicitlyReported?: boolean;
+	/** Verification level declared by the finding (`exact_check` > `empirical` > `conditional` > `hypothesis`). */
+	readonly verificationLevel?: EvidenceLevel;
+	/** True when explicitly crowned by the Evolution Director (`evo_nominate`) or tie-break adjudicator. */
+	readonly directorPreferred?: boolean;
 }
 
 // --- Roofline Bounds & External Research/Eval Control Plane Types ---

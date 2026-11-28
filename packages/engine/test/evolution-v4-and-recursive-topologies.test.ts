@@ -18,6 +18,7 @@ import {
 	recursivePlannersTopology,
 	SwarmOS,
 } from "../src/index.ts";
+import { EvolutionArchiveService } from "../src/evolution-archive.ts";
 
 function initTempGitRepo(files: Record<string, string>): string {
 	const dir = mkdtempSync(join(tmpdir(), "onepiece-v4-evo-"));
@@ -1180,5 +1181,72 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 			rmSync(repoStraggler, { recursive: true, force: true });
 			rmSync(runDirStraggler, { recursive: true, force: true });
 		}
+	});
+
+	it("RSI-18: EvolutionArchiveService breaks tied accepted scores by directorPreferred > explicit report > crossover > verificationLevel (never overwriting explicit wins with passive fallbacks)", () => {
+		const archive = new EvolutionArchiveService();
+		const f1 = archive.launchFamily({ directorAgentId: "dir", name: "fam-a", hypothesis: "h1", nicheTag: "a", depth: 1 });
+		const f2 = archive.launchFamily({ directorAgentId: "dir", name: "fam-b", hypothesis: "h2", nicheTag: "b", depth: 1 });
+		const mkFinding = (id: string, level: "exact_check" | "empirical" | "hypothesis" = "empirical"): any => ({
+			id,
+			runId: "r-tie",
+			authorAgentId: "w",
+			claim: id,
+			summary: id,
+			level,
+			status: "accepted",
+			score: 1.0,
+			confidence: 0.95,
+			submissions: [{ revision: 1, at: Date.now() }],
+			rounds: [],
+			createdAt: Date.now(),
+			updatedAt: Date.now(),
+		});
+		// 1. Explicit worker report arrives FIRST
+		archive.recordCandidate({
+			finding: mkFinding("fnd-explicit-good", "empirical"),
+			familyId: f1.id,
+			branch: "br-1",
+			commitSha: "c1",
+			treeSha: "tree-1",
+			operator: "seed",
+			diffStat: "raft_kv/node.py | 120 +++",
+			summary: "Explicit complete Raft implementation",
+			explicitlyReported: true,
+		});
+		// 2. Passive exit auto-fallback arrives LATER with same public score 1.0
+		archive.recordCandidate({
+			finding: mkFinding("fnd-passive-fallback", "empirical"),
+			familyId: f2.id,
+			branch: "br-2",
+			commitSha: "c2",
+			treeSha: "tree-2",
+			operator: "seed",
+			diffStat: "raft_kv/node.py | 90 +++",
+			summary: "Passive timeout fallback",
+			explicitlyReported: false,
+		});
+		// Must STILL pick the explicit worker report, NOT the newer passive fallback!
+		expect(archive.bestElite()?.findingId).toBe("fnd-explicit-good");
+		expect(archive.tiedTopElites().map((e) => e.findingId)).toEqual(["fnd-explicit-good", "fnd-passive-fallback"]);
+
+		// 3. Explicit crossover child with same score beats raw seed
+		archive.recordCandidate({
+			finding: mkFinding("fnd-crossover", "empirical"),
+			familyId: f1.id,
+			branch: "br-3",
+			commitSha: "c3",
+			treeSha: "tree-3",
+			operator: "crossover",
+			diffStat: "raft_kv/node.py | 140 +++",
+			summary: "Combined crossover",
+			explicitlyReported: true,
+		});
+		expect(archive.bestElite()?.findingId).toBe("fnd-crossover");
+
+		// 4. Explicit Director nomination (`evo_nominate` / adjudicator) crowns its chosen winner
+		archive.preferElite("fnd-explicit-good");
+		expect(archive.bestElite()?.findingId).toBe("fnd-explicit-good");
+		expect(archive.bestElite()?.directorPreferred).toBe(true);
 	});
 });

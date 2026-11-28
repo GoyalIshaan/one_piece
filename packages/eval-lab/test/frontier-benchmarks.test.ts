@@ -1,4 +1,6 @@
-import { dirname, resolve } from "node:path";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { runTaskCalibration } from "../src/calibration.ts";
@@ -81,5 +83,38 @@ docker_image = "harborframework/terminal-bench:env-img"
 		expect(parsed.verifierImage).toBe("harborframework/terminal-bench:verifier-img");
 		expect(parsed.verifierTimeoutSec).toBe(300);
 		expect(parsed.verifierMemory).toBe("4096m");
+	});
+
+	it("parses latest continuous Terminal-Bench multi-line artifacts and Dockerfile-built separate verifiers (RSI-18)", () => {
+		const dir = mkdtempSync(join(tmpdir(), "tb-latest-toml-"));
+		try {
+			mkdirSync(join(dir, "environment"), { recursive: true });
+			mkdirSync(join(dir, "tests"), { recursive: true });
+			writeFileSync(join(dir, "environment", "Dockerfile"), "FROM python:3.12-slim\nWORKDIR /app\n", "utf8");
+			writeFileSync(join(dir, "tests", "Dockerfile"), "FROM python:3.12-slim\nWORKDIR /tests\n", "utf8");
+			writeFileSync(join(dir, "instruction.md"), "Solve the latest TB task.\n", "utf8");
+			const toml = [
+				'schema_version = "1.2"',
+				"artifacts = [",
+				'  "/app/src/",',
+				'  "/app/cracker.py",',
+				'  { source = "/tmp/sidecar.tgz", service = "sidecar" },',
+				"]",
+				"[task]",
+				'name = "terminal-bench/sample-latest"',
+				"[verifier]",
+				'environment_mode = "separate"',
+				"timeout_sec = 600.0",
+			].join("\n");
+			const parsed = parseHarborTaskToml(toml, dir);
+			expect(parsed.artifacts).toEqual(["/app/src/", "/app/cracker.py"]);
+			expect(parsed.environmentMode).toBe("separate");
+			expect(parsed.buildEnvironmentFromDockerfile).toBe(true);
+			expect(parsed.buildVerifierFromDockerfile).toBe(true);
+			expect(parsed.environmentImage).toMatch(/^onepiece-tb:terminal-bench-sample-latest-env-/);
+			expect(parsed.verifierImage).toMatch(/^onepiece-tb:terminal-bench-sample-latest-ver-/);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

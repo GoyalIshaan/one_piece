@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { EvalTask, GradeReport, PreparedTask, PublicCheckResult } from "../../contracts.ts";
 import {
 	assertDockerDaemon,
-	copyFromDockerImage,
+	copyPathFromDockerImage,
+	ensureBuiltDockerImage,
 	ensureDockerImage,
 	makeDockerMountableTempDir,
 	runDockerContainer,
@@ -18,6 +19,9 @@ export interface HarborTaskSpec {
 	readonly artifacts: readonly string[];
 	readonly environmentImage: string;
 	readonly verifierImage: string;
+	readonly environmentMode: "same" | "separate";
+	readonly buildEnvironmentFromDockerfile: boolean;
+	readonly buildVerifierFromDockerfile: boolean;
 	readonly verifierTimeoutSec: number;
 	readonly verifierCpus: string;
 	readonly verifierMemory: string;
@@ -28,20 +32,51 @@ function shellQuote(value: string): string {
 	return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-/** Minimal strict parser for Harbor 2.0 `task.toml` fields needed for container execution. */
+function sanitizeImageSlug(name: string): string {
+	return name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "task";
+}
+
+/**
+ * Strict parser for Harbor 1.0–2.0 / Terminal-Bench (`2.0` and `@latest`) `task.toml` files.
+ * Supports multi-line `artifacts = [...]` arrays, prebuilt `docker_image` tags, and source-built
+ * `environment/Dockerfile` + separate `tests/Dockerfile` layouts.
+ */
 export function parseHarborTaskToml(tomlText: string, taskDir: string): HarborTaskSpec {
 	let section = "";
 	let taskName = basename(taskDir);
-	let artifacts: string[] = ["/app"];
+	let artifacts: string[] = [];
+	let sawArtifacts = false;
 	let environmentImage = "";
 	let verifierImage = "";
+	let environmentMode: "same" | "separate" = "same";
 	let verifierTimeoutSec = 300;
 	let verifierCpus = "2";
 	let verifierMemory = "4096m";
 
-	for (const raw of tomlText.split(/\r?\n/)) {
+	const lines = tomlText.split(/\r?\n/);
+	let collectingArtifacts = false;
+	let artifactsBuf = "";
+
+	const flushArtifacts = (buf: string) => {
+		// Match quoted string artifact paths only (skip inline table sidecars like `{ source = ..., service = ... }`)
+		const stripped = buf.replace(/\{[^}]*\}/g, "");
+		const items = [...stripped.matchAll(/"([^"]+)"/g)].map((m) => m[1]!).filter(Boolean);
+		artifacts = items;
+	};
+
+	for (const raw of lines) {
 		const line = raw.replace(/#.*$/, "").trim();
 		if (!line) continue;
+
+		if (collectingArtifacts) {
+			artifactsBuf += " " + line;
+			if (line.includes("]")) {
+				collectingArtifacts = false;
+				flushArtifacts(artifactsBuf);
+			}
+			continue;
+		}
+
 		const secMatch = /^\[([^\]]+)\]$/.exec(line);
 		if (secMatch) {
 			section = secMatch[1]!.trim();
@@ -54,29 +89,66 @@ export function parseHarborTaskToml(tomlText: string, taskDir: string): HarborTa
 		const unquote = (v: string) => v.replace(/^"(.*)"$/, "$1").replace(/^'(.*)'$/, "$1");
 
 		if (section === "" && key === "artifacts") {
-			const items = [...valRaw.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
-			if (items.length) artifacts = items;
+			sawArtifacts = true;
+			if (valRaw.includes("[") && !valRaw.includes("]")) {
+				collectingArtifacts = true;
+				artifactsBuf = valRaw;
+			} else {
+				flushArtifacts(valRaw);
+			}
 		} else if (section === "task" && key === "name") {
 			taskName = unquote(valRaw);
 		} else if (section === "environment" && key === "docker_image") {
 			environmentImage = unquote(valRaw);
+		} else if (section === "verifier" && key === "environment_mode") {
+			environmentMode = unquote(valRaw) === "separate" ? "separate" : "same";
 		} else if (section === "verifier.environment" && key === "docker_image") {
 			verifierImage = unquote(valRaw);
 		} else if (section === "verifier" && key === "timeout_sec") {
 			const n = Number(valRaw);
 			if (Number.isFinite(n) && n > 0) verifierTimeoutSec = n;
-		} else if (section === "verifier.environment" && key === "cpus") {
-			verifierCpus = String(Math.max(1, Number(valRaw) || 2));
-		} else if (section === "verifier.environment" && key === "memory_mb") {
+		} else if ((section === "verifier.environment" || section === "environment") && key === "cpus") {
+			if (section === "verifier.environment" || verifierCpus === "2") {
+				verifierCpus = String(Math.max(1, Number(valRaw) || 2));
+			}
+		} else if ((section === "verifier.environment" || section === "environment") && key === "memory_mb") {
 			const mb = Math.max(512, Number(valRaw) || 4096);
-			verifierMemory = `${mb}m`;
+			if (section === "verifier.environment" || verifierMemory === "4096m") {
+				verifierMemory = `${mb}m`;
+			}
 		}
 	}
 
-	if (!environmentImage) {
-		throw new Error(`Harbor task.toml in ${taskDir} missing [environment].docker_image`);
+	if (!sawArtifacts || artifacts.length === 0) {
+		artifacts = ["/app"];
 	}
-	if (!verifierImage) verifierImage = environmentImage;
+
+	const envDockerfile = join(taskDir, "environment", "Dockerfile");
+	const testsDockerfile = join(taskDir, "tests", "Dockerfile");
+	const slug = sanitizeImageSlug(taskName);
+
+	let buildEnvironmentFromDockerfile = false;
+	if (!environmentImage) {
+		if (!existsSync(envDockerfile)) {
+			throw new Error(`Harbor task.toml in ${taskDir} missing [environment].docker_image and no environment/Dockerfile found`);
+		}
+		const envHash = sha256Text(readFileSync(envDockerfile, "utf8")).slice(0, 12);
+		environmentImage = `onepiece-tb:${slug}-env-${envHash}`;
+		buildEnvironmentFromDockerfile = true;
+	}
+
+	let buildVerifierFromDockerfile = false;
+	if (!verifierImage) {
+		if ((environmentMode === "separate" || existsSync(testsDockerfile)) && existsSync(testsDockerfile)) {
+			const verHash = sha256Text(readFileSync(testsDockerfile, "utf8")).slice(0, 12);
+			verifierImage = `onepiece-tb:${slug}-ver-${verHash}`;
+			buildVerifierFromDockerfile = true;
+			environmentMode = "separate";
+		} else {
+			verifierImage = environmentImage;
+		}
+	}
+
 	const instrPath = join(taskDir, "instruction.md");
 	const instruction = existsSync(instrPath) ? readFileSync(instrPath, "utf8") : "";
 
@@ -86,6 +158,9 @@ export function parseHarborTaskToml(tomlText: string, taskDir: string): HarborTa
 		artifacts,
 		environmentImage,
 		verifierImage,
+		environmentMode,
+		buildEnvironmentFromDockerfile,
+		buildVerifierFromDockerfile,
 		verifierTimeoutSec,
 		verifierCpus,
 		verifierMemory,
@@ -93,15 +168,24 @@ export function parseHarborTaskToml(tomlText: string, taskDir: string): HarborTa
 	};
 }
 
-/** Discover cached Harbor / Terminal-Bench task directories on disk. */
+/** Discover cached Harbor / Terminal-Bench task directories on disk (supports Harbor cache & `.one_piece/datasets/terminal-bench`). */
 export function discoverHarborTasks(cacheRoot?: string): string[] {
-	const root = resolve(cacheRoot ?? process.env.TERMINAL_BENCH_CACHE_DIR ?? join(homedir(), ".cache", "harbor", "tasks"));
-	if (!existsSync(root)) return [];
+	const roots = cacheRoot
+		? [resolve(cacheRoot)]
+		: [
+			...(process.env.TERMINAL_BENCH_CACHE_DIR ? [resolve(process.env.TERMINAL_BENCH_CACHE_DIR)] : []),
+			resolve(process.cwd(), ".one_piece", "datasets", "terminal-bench"),
+			resolve(join(homedir(), ".cache", "harbor", "tasks")),
+		];
 	const found: string[] = [];
+	const seen = new Set<string>();
 	const walk = (dir: string, depth: number) => {
-		if (depth > 5) return;
+		if (depth > 5 || !existsSync(dir)) return;
 		if (existsSync(join(dir, "task.toml")) && existsSync(join(dir, "instruction.md"))) {
-			found.push(dir);
+			if (!seen.has(dir)) {
+				seen.add(dir);
+				found.push(dir);
+			}
 			return;
 		}
 		let entries: string[];
@@ -111,6 +195,7 @@ export function discoverHarborTasks(cacheRoot?: string): string[] {
 			return;
 		}
 		for (const name of entries) {
+			if (name === ".git" || name === "node_modules") continue;
 			const full = join(dir, name);
 			try {
 				if (statSync(full).isDirectory()) walk(full, depth + 1);
@@ -119,7 +204,7 @@ export function discoverHarborTasks(cacheRoot?: string): string[] {
 			}
 		}
 	};
-	walk(root, 0);
+	for (const r of roots) walk(r, 0);
 	return found;
 }
 
@@ -134,49 +219,75 @@ export function resolveHarborTaskSpec(options: Record<string, string>, seed: num
 	const discovered = discoverHarborTasks(options.cacheRoot);
 	if (!discovered.length) {
 		throw new Error(
-			"Terminal-Bench requires a Harbor 2.0 task directory via `--opt taskDir=/path/to/task` " +
-				"or cached tasks under `~/.cache/harbor/tasks` (or env `TERMINAL_BENCH_CACHE_DIR`).",
+			"Terminal-Bench requires a Harbor task directory via `--opt taskDir=/path/to/task` " +
+				"or cached tasks under `.one_piece/datasets/terminal-bench` or `~/.cache/harbor/tasks` (or env `TERMINAL_BENCH_CACHE_DIR`).",
 		);
 	}
 	let chosen = discovered[Math.abs(seed - 1) % discovered.length]!;
 	if (options.taskName) {
-		const match = discovered.find((d) => d.includes(options.taskName!));
+		const target = options.taskName.trim();
+		const exact = discovered.find((d) => basename(d) === target || d.endsWith(`/${target}`));
+		const partial = discovered.find((d) => d.includes(target));
+		const match = exact ?? partial;
 		if (!match) {
-			throw new Error(`Terminal-Bench task "${options.taskName}" not found. Discovered: ${discovered.join(", ")}`);
+			throw new Error(`Terminal-Bench task "${target}" not found. Discovered: ${discovered.join(", ")}`);
 		}
 		chosen = match;
 	}
 	return parseHarborTaskToml(readFileSync(join(chosen, "task.toml"), "utf8"), chosen);
 }
 
-/** Map a container artifact path like `/app/app/` to a relative workspace path like `app`. */
+/** Map a container artifact path like `/app/app/` or `/app/cracker.py` to a relative workspace path. */
 function artifactRelPath(containerPath: string): string {
 	const cleaned = containerPath.replace(/\/+$/, "");
-	if (cleaned === "/app") return ".";
+	if (cleaned === "/app" || cleaned === "") return ".";
 	if (cleaned.startsWith("/app/")) return cleaned.slice("/app/".length);
 	return cleaned.replace(/^\/+/, "");
 }
 
-function buildTerminalBenchExecScript(opts: { image: string; artifacts: readonly string[] }): string {
-	const mounts = opts.artifacts.map((art) => {
-		const containerClean = art.replace(/\/+$/, "");
-		const rel = artifactRelPath(art);
-		const hostExpr = rel === "." ? "$PWD" : `$PWD/${rel}`;
-		return `  -v "${hostExpr}:${containerClean}" \\`;
-	});
+function hashArtifactPath(fullPath: string): string {
+	if (!existsSync(fullPath)) return "";
+	const st = statSync(fullPath);
+	if (st.isDirectory()) return sha256Dir(fullPath);
+	return sha256Text(readFileSync(fullPath, "utf8"));
+}
+
+function buildTerminalBenchExecScript(opts: {
+	image: string;
+	artifacts: readonly string[];
+	artifactKinds: Record<string, "file" | "dir">;
+}): string {
+	const usesWholeApp = opts.artifacts.some((a) => artifactRelPath(a) === ".");
+	const seenContainer = new Set<string>();
+	const mountArgs: string[] = usesWholeApp ? ['  -v "$PWD:/app" \\'] : [];
+	if (!usesWholeApp) {
+		for (const art of opts.artifacts) {
+			const containerClean = art.replace(/\/+$/, "");
+			if (seenContainer.has(containerClean)) continue;
+			seenContainer.add(containerClean);
+			const rel = artifactRelPath(art);
+			const hostExpr = rel === "." ? "$PWD" : `$PWD/${rel}`;
+			mountArgs.push(`  -v "${hostExpr}:${containerClean}" \\`);
+		}
+	}
 	return [
 		"#!/usr/bin/env bash",
 		"set -euo pipefail",
-		"# Offline Terminal-Bench 2.0 container runner: mounts your editable artifact directory directly",
-		"# into the official environment container at its exact /app/... path with --network=none.",
+		"# Offline Terminal-Bench container runner: mounts your editable artifact path(s) directly",
+		"# into the official environment container at their exact /app/... path(s) with --network=none.",
 		'if [ "$#" -eq 0 ]; then',
 		'  echo "Usage: ./.eval-exec <command...>" >&2',
-		'  echo "Example: ./.eval-exec python3 -c \\"import app\\"" >&2',
+		'  echo "Example: ./.eval-exec python3 -c \\"print(1)\\"" >&2',
 		"  exit 2",
 		"fi",
+		...(usesWholeApp
+			? []
+			: opts.artifacts
+				.filter((a) => opts.artifactKinds[artifactRelPath(a)] === "file")
+				.map((a) => `mkdir -p "$(dirname "$PWD/${artifactRelPath(a)}")" && touch "$PWD/${artifactRelPath(a)}"`)),
 		"exec docker run --rm --network=none \\",
 		"  --memory 4g --cpus 2 --pids-limit 512 \\",
-		...mounts,
+		...mountArgs,
 		"  -w /app \\",
 		`  ${shellQuote(opts.image)} \\`,
 		'  "$@"',
@@ -184,15 +295,33 @@ function buildTerminalBenchExecScript(opts: { image: string; artifacts: readonly
 	].join("\n");
 }
 
+function ensureHarborImages(spec: HarborTaskSpec, pullIfMissing: boolean): void {
+	if (spec.buildEnvironmentFromDockerfile) {
+		ensureBuiltDockerImage(spec.environmentImage, join(spec.taskDir, "environment"), {
+			dockerfile: join(spec.taskDir, "environment", "Dockerfile"),
+		});
+	} else {
+		ensureDockerImage(spec.environmentImage, { pullIfMissing });
+	}
+	if (spec.buildVerifierFromDockerfile) {
+		ensureBuiltDockerImage(spec.verifierImage, join(spec.taskDir, "tests"), {
+			dockerfile: join(spec.taskDir, "tests", "Dockerfile"),
+		});
+	} else if (spec.verifierImage !== spec.environmentImage) {
+		ensureDockerImage(spec.verifierImage, { pullIfMissing });
+	}
+}
+
 /**
- * Strict Docker-Only Port of Harbor / Terminal-Bench 2.0 (`terminal-bench`).
+ * Strict Docker-Only Port of Harbor / Terminal-Bench (`2.0` and latest continuous `@latest`).
  * - Executes inside official Harbor environment & separate verifier Docker images (`--network=none`).
- * - Stages ONLY declared `artifacts` paths into the verifier container (zero anti-cheat leakage).
+ * - Supports both prebuilt Harbor images AND local Dockerfile builds (`environment/Dockerfile`, `tests/Dockerfile`).
+ * - Stages ONLY declared `artifacts` (files or directories) into the verifier container (zero anti-cheat leakage).
  * - Parses `/logs/verifier/reward.txt` (or `reward.json`) + optional CTRF test counts from `/logs/verifier/ctrf.json`.
  */
 export const terminalBenchTask: EvalTask = {
 	id: "terminal-bench",
-	title: "Terminal-Bench 2.0 (Strict Docker Harbor Port)",
+	title: "Terminal-Bench (Strict Docker Harbor Port — v2.0 & @latest)",
 	family: "coupled-swe",
 	tier: "long-horizon",
 	supportedN: [1, 2, 4, 8],
@@ -204,48 +333,69 @@ export const terminalBenchTask: EvalTask = {
 		assertDockerDaemon();
 		const spec = resolveHarborTaskSpec(options, seed);
 		const pullIfMissing = options.pull !== "false";
-		ensureDockerImage(spec.environmentImage, { pullIfMissing });
-		ensureDockerImage(spec.verifierImage, { pullIfMissing });
+		ensureHarborImages(spec, pullIfMissing);
 
 		mkdirSync(workDir, { recursive: true });
 		mkdirSync(hiddenDir, { recursive: true });
 
-		// Populate each declared artifact path into workDir from local environment/ or the Docker image
+		const artifactKinds: Record<string, "file" | "dir"> = {};
+		const baselineHashes: Record<string, string> = {};
+
+		// Populate each declared artifact (file OR directory) into workDir from the Docker image (or local environment/)
 		for (const art of spec.artifacts) {
 			const rel = artifactRelPath(art);
+			const containerClean = art.replace(/\/+$/, "");
 			const dst = rel === "." ? workDir : join(workDir, rel);
+			const looksLikeDir = art.endsWith("/") || rel === ".";
 			const localEnvSrc = rel === "." ? join(spec.taskDir, "environment") : join(spec.taskDir, "environment", rel);
-			mkdirSync(dst, { recursive: true });
+
 			if (existsSync(localEnvSrc) && rel !== ".") {
-				cpSync(localEnvSrc, dst, { recursive: true });
+				const st = statSync(localEnvSrc);
+				if (st.isDirectory()) {
+					mkdirSync(dst, { recursive: true });
+					cpSync(localEnvSrc, dst, { recursive: true });
+					artifactKinds[rel] = "dir";
+				} else {
+					mkdirSync(dirname(dst), { recursive: true });
+					copyFileSync(localEnvSrc, dst);
+					artifactKinds[rel] = "file";
+				}
 			} else {
-				copyFromDockerImage(spec.environmentImage, art.replace(/\/+$/, ""), dst);
+				try {
+					const copiedKind = copyPathFromDockerImage(spec.environmentImage, containerClean, dst);
+					artifactKinds[rel] = copiedKind;
+				} catch {
+					// Some tasks declare an artifact file that the agent must CREATE from scratch (e.g. `/app/cracker.py`)!
+					if (looksLikeDir) {
+						mkdirSync(dst, { recursive: true });
+						artifactKinds[rel] = "dir";
+					} else {
+						mkdirSync(dirname(dst), { recursive: true });
+						if (!existsSync(dst)) writeFileSync(dst, "", "utf8");
+						artifactKinds[rel] = "file";
+					}
+				}
 			}
+			baselineHashes[rel] = hashArtifactPath(dst);
 		}
 
 		// Record public starter artifact hashes so publicCheck works cleanly on non-git finding snapshots
 		// (never walking up to a parent repository `.git`).
-		const baselineHashes: Record<string, string> = {};
-		for (const art of spec.artifacts) {
-			const rel = artifactRelPath(art);
-			const dst = rel === "." ? workDir : join(workDir, rel);
-			baselineHashes[rel] = sha256Dir(dst);
-		}
 		writeFileSync(
 			join(workDir, ".tb-baseline.json"),
-			JSON.stringify({ taskName: spec.taskName, baselineHashes }, null, 2) + "\n",
+			JSON.stringify({ taskName: spec.taskName, baselineHashes, artifactKinds }, null, 2) + "\n",
 			"utf8",
 		);
 
 		// Write INSTRUCTION.md + .gitignore + clean git base commit (before adding .eval-exec)
 		const artifactList = spec.artifacts.map((a) => `\`${a}\` (local worktree path: \`./${artifactRelPath(a)}\`)`).join(", ");
 		const instrMd = [
-			`# Terminal-Bench 2.0: ${spec.taskName}`,
+			`# Terminal-Bench: ${spec.taskName}`,
 			"",
 			`- **Editable Artifacts:** ${artifactList}`,
 			`- **Container Runtime:** Run Python/shell tests inside the official offline environment container (\`${spec.environmentImage}\`) using \`./.eval-exec <cmd...>\`.`,
-			`- Note: Inside \`./.eval-exec\`, your local \`./${artifactRelPath(spec.artifacts[0]!)}\` is mounted directly at \`${spec.artifacts[0]!.replace(/\/+$/, "")}\`.`,
-			"- Do NOT add stray `pyproject.toml`, `conftest.py`, `pytest.ini`, or `sitecustomize.py` files inside the artifact directory.",
+			"- Inside `./.eval-exec`, your editable artifact path(s) are mounted directly at their exact `/app/...` container locations.",
+			"- Do NOT add stray `pyproject.toml`, `conftest.py`, `pytest.ini`, or `sitecustomize.py` files inside the artifact directory unless requested by the task.",
 			"",
 			"## Task Instructions",
 			"",
@@ -279,17 +429,22 @@ export const terminalBenchTask: EvalTask = {
 		}
 
 		const execHelperPath = join(workDir, ".eval-exec");
-		writeFileSync(execHelperPath, buildTerminalBenchExecScript({ image: spec.environmentImage, artifacts: spec.artifacts }), {
-			encoding: "utf8",
-			mode: 0o755,
-		});
+		writeFileSync(
+			execHelperPath,
+			buildTerminalBenchExecScript({ image: spec.environmentImage, artifacts: spec.artifacts, artifactKinds }),
+			{ encoding: "utf8", mode: 0o755 },
+		);
 		try {
 			chmodSync(execHelperPath, 0o755);
 		} catch {
 			// Ignore chmod errors.
 		}
 
-		writeFileSync(join(hiddenDir, "harbor-task.json"), JSON.stringify(spec, null, 2) + "\n", "utf8");
+		writeFileSync(
+			join(hiddenDir, "harbor-task.json"),
+			JSON.stringify({ ...spec, artifactKinds }, null, 2) + "\n",
+			"utf8",
+		);
 
 		return {
 			taskId: "terminal-bench",
@@ -301,7 +456,7 @@ export const terminalBenchTask: EvalTask = {
 			extraDeniedReadPaths: [join(spec.taskDir, "tests"), join(spec.taskDir, "solution")],
 			allowDockerSocket: true,
 			goal: `Solve Terminal-Bench task "${spec.taskName}" per INSTRUCTION.md. Verify your changes inside the official container using ./.eval-exec and commit clean edits.`,
-			rubric: `Official Harbor / Terminal-Bench 2.0 separate-container verifier (${spec.verifierImage}): /tests/test.sh must write reward=1 to /logs/verifier/reward.txt.`,
+			rubric: `Official Harbor / Terminal-Bench verifier (${spec.verifierImage}): /tests/test.sh must write reward=1 to /logs/verifier/reward.txt.`,
 			fixtureSha256: sha256Text(`${spec.taskName}:${instrMd}:${sha256Dir(workDir)}`),
 			graderSha256: sha256Dir(hiddenDir),
 			sandboxProfile: "eval-offline",
@@ -310,8 +465,6 @@ export const terminalBenchTask: EvalTask = {
 
 	async publicCheck({ artifactDir, options, seed }): Promise<PublicCheckResult> {
 		try {
-			// Primary check: compare artifact directory SHA-256 directly against starter baseline hash
-			// (works on both live git worktrees and non-git submission snapshots in run/submissions/).
 			const metaPath = join(artifactDir, ".tb-baseline.json");
 			if (existsSync(metaPath)) {
 				const meta = JSON.parse(readFileSync(metaPath, "utf8")) as { baselineHashes?: Record<string, string> };
@@ -319,7 +472,7 @@ export const terminalBenchTask: EvalTask = {
 				const changed: string[] = [];
 				for (const [rel, baseSha] of Object.entries(baseline)) {
 					const target = rel === "." ? artifactDir : join(artifactDir, rel);
-					if (existsSync(target) && sha256Dir(target) !== baseSha) {
+					if (existsSync(target) && hashArtifactPath(target) !== baseSha) {
 						changed.push(rel);
 					}
 				}
@@ -328,14 +481,13 @@ export const terminalBenchTask: EvalTask = {
 				}
 				return { passed: false, score: 0, details: "No edits against Terminal-Bench base snapshot yet." };
 			}
-			// Fallback when `.tb-baseline.json` is absent: compare against local Harbor starter `environment/`
 			const spec = resolveHarborTaskSpec(options, seed);
 			const changed: string[] = [];
 			for (const art of spec.artifacts) {
 				const rel = artifactRelPath(art);
 				const target = rel === "." ? artifactDir : join(artifactDir, rel);
 				const starter = rel === "." ? join(spec.taskDir, "environment") : join(spec.taskDir, "environment", rel);
-				if (existsSync(target) && existsSync(starter) && sha256Dir(target) !== sha256Dir(starter)) {
+				if (existsSync(target) && existsSync(starter) && hashArtifactPath(target) !== hashArtifactPath(starter)) {
 					changed.push(rel);
 				}
 			}
@@ -350,40 +502,64 @@ export const terminalBenchTask: EvalTask = {
 
 	async grade({ artifactDir, hiddenDir }): Promise<GradeReport> {
 		assertDockerDaemon();
-		const spec = JSON.parse(readFileSync(join(hiddenDir, "harbor-task.json"), "utf8")) as HarborTaskSpec;
+		const spec = JSON.parse(readFileSync(join(hiddenDir, "harbor-task.json"), "utf8")) as HarborTaskSpec & {
+			artifactKinds?: Record<string, "file" | "dir">;
+		};
 		const stageRoot = makeDockerMountableTempDir("eval-lab-tb-grade-");
 		const logsDir = join(stageRoot, "verifier-logs");
 		const artStage = join(stageRoot, "artifacts");
 		mkdirSync(logsDir, { recursive: true });
 		mkdirSync(artStage, { recursive: true });
 
+		const shouldKeepEntry = (p: string): boolean => {
+			const b = basename(p);
+			return (
+				b !== ".git" &&
+				b !== "__pycache__" &&
+				!b.endsWith(".pyc") &&
+				b !== ".eval-exec" &&
+				b !== ".eval-tmp" &&
+				b !== ".tb-baseline.json" &&
+				b !== ".gitignore" &&
+				b !== "INSTRUCTION.md" &&
+				b !== ".swarm" &&
+				b !== ".one_piece"
+			);
+		};
+
 		try {
-			// Stage ONLY declared artifact subtrees as clean regular files (no .git / __pycache__ / stray files)
 			const copyCommands: string[] = [];
 			for (let idx = 0; idx < spec.artifacts.length; idx++) {
 				const art = spec.artifacts[idx]!;
 				const rel = artifactRelPath(art);
 				const src = rel === "." ? artifactDir : join(artifactDir, rel);
-				const dst = join(artStage, `a${idx}`);
-				mkdirSync(dst, { recursive: true });
-				if (existsSync(src)) {
-					cpSync(src, dst, {
-						recursive: true,
-						filter: (p) => {
-							const b = basename(p);
-							return (
-								b !== ".git" &&
-								b !== "__pycache__" &&
-								!b.endsWith(".pyc") &&
-								b !== ".eval-exec" &&
-								b !== ".tb-baseline.json" &&
-								b !== "INSTRUCTION.md"
-							);
-						},
-					});
-				}
 				const targetPath = art.replace(/\/+$/, "");
-				copyCommands.push(`rm -rf ${shellQuote(targetPath)} && mkdir -p ${shellQuote(targetPath)} && cp -a /stage-artifacts/a${idx}/. ${shellQuote(targetPath)}/`);
+				const isFile =
+					spec.artifactKinds?.[rel] === "file" ||
+					(existsSync(src) && statSync(src).isFile());
+
+				if (isFile) {
+					if (existsSync(src) && statSync(src).isFile()) {
+						const stagedFile = join(artStage, `f${idx}`);
+						copyFileSync(src, stagedFile);
+						copyCommands.push(
+							`mkdir -p ${shellQuote(dirname(targetPath))} && cp -f /stage-artifacts/f${idx} ${shellQuote(targetPath)}`,
+						);
+					}
+				} else {
+					const dst = join(artStage, `a${idx}`);
+					mkdirSync(dst, { recursive: true });
+					if (existsSync(src)) {
+						cpSync(src, dst, { recursive: true, filter: shouldKeepEntry });
+					}
+					if (targetPath === "/app") {
+						copyCommands.push(`mkdir -p /app && cp -a /stage-artifacts/a${idx}/. /app/`);
+					} else {
+						copyCommands.push(
+							`rm -rf ${shellQuote(targetPath)} && mkdir -p ${shellQuote(targetPath)} && cp -a /stage-artifacts/a${idx}/. ${shellQuote(targetPath)}/`,
+						);
+					}
+				}
 			}
 
 			const localTestsDir = join(spec.taskDir, "tests");

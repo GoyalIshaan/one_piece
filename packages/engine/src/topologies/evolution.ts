@@ -135,6 +135,8 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 				{ readonly familyId: string; readonly operator: EvolutionOperator; readonly parentFindingIds?: readonly string[] }
 			>();
 			let directorLaunchedAnyFamily = false;
+			let directorLaunchingNow = false;
+			const passiveFallbackAuthors = new Set<string>();
 			let directorDirectFamilyId: string | undefined;
 			const ensureDirectorDirectFamily = (directorAgentId: string): string => {
 				if (directorDirectFamilyId && archive.getFamily(directorDirectFamilyId)) return directorDirectFamilyId;
@@ -191,6 +193,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 					parentFindingIds: meta?.parentFindingIds ?? finding.buildsOn,
 					diffStat,
 					summary: finding.summary || finding.claim,
+					explicitlyReported: !passiveFallbackAuthors.has(author.id),
 				});
 			});
 
@@ -461,7 +464,10 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 							.filter((f) => f.authorAgentId === worker!.agent.id)
 							.at(-1);
 
+						let explicitlyReported = Boolean(finding);
 						if (!finding && (res.status === "completed" || (res.status === "interrupted" && hasEdits))) {
+							explicitlyReported = false;
+							passiveFallbackAuthors.add(worker.agent.id);
 							const verifySig = closeoutSignal ?? os.closeoutSignal ?? new AbortController().signal;
 							finding = await os.trust.submitFinding(
 								{
@@ -490,6 +496,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 								parentFindingIds: params.parentFindingIds,
 								diffStat,
 								summary: finding.summary || res.finalText.slice(0, 320),
+								explicitlyReported,
 							});
 							score = rec.elite?.score ?? finding.score;
 							accepted = finding.status === "accepted";
@@ -700,6 +707,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 							required: ["name", "hypothesis", "niche_tag", "seed_prompt"],
 						},
 						execute: async (args, ctx) => {
+							directorLaunchingNow = true;
 							if (signal.aborted || os.isInCloseoutReserve() || stopRequestedByCheckpoint) {
 								return { text: "Cannot launch new family: run is closing or coalescing.", isError: true };
 							}
@@ -813,6 +821,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 							required: ["family_id", "parent_finding_id", "mutation_directive"],
 						},
 						execute: async (args, ctx) => {
+							directorLaunchingNow = true;
 							if (signal.aborted || os.isInCloseoutReserve() || stopRequestedByCheckpoint) {
 								return { text: "Cannot spawn mutation: run is closing or coalescing.", isError: true };
 							}
@@ -874,6 +883,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 							required: ["parent_a_finding_id", "parent_b_finding_id", "synthesis_hypothesis"],
 						},
 						execute: async (args, ctx) => {
+							directorLaunchingNow = true;
 							if (signal.aborted || os.isInCloseoutReserve() || stopRequestedByCheckpoint) {
 								return { text: "Cannot spawn crossover: run is closing or coalescing.", isError: true };
 							}
@@ -1129,6 +1139,34 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 							};
 						},
 					},
+					...(!scopeFamilyId
+						? [
+							{
+								name: "evo_nominate",
+								description: "Explicitly crown a verified archive elite as the preferred final deliverable (critical when multiple elites tie on coarse/binary public checks after you inspect their real diffs via evo_inspect_diff).",
+								inputSchema: {
+									type: "object",
+									properties: {
+										finding_id: { type: "string", description: "Accepted archive elite finding ID to prefer for final nomination" },
+										rationale: { type: "string", description: "Concrete technical reason this candidate is strongest (edge cases, tests, spec compliance)" },
+									},
+									required: ["finding_id", "rationale"],
+								},
+								execute: (args: Record<string, unknown>) => {
+									const fid = String(args.finding_id ?? "").trim();
+									const rationale = String(args.rationale ?? "").trim();
+									const elite = archive.preferElite(fid);
+									if (!elite) {
+										return { text: `Finding ${fid} not found in evolution archive.`, isError: true };
+									}
+									return {
+										text: `Marked elite ${elite.findingId} (score=${elite.score.toFixed(4)}, fam=${elite.familyId}) as Director-preferred winner: ${rationale.slice(0, 240)}`,
+										data: { findingId: elite.findingId, score: elite.score },
+									};
+								},
+							} satisfies ToolDefinition,
+						]
+						: []),
 				];
 
 				return [...baseTools, ...gaTools].sort((a, b) => a.name.localeCompare(b.name));
@@ -1284,14 +1322,14 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 				},
 				systemPrompt: [
 					"You are the Root Evolution Director running a true Asynchronous, Recursive Genetic Algorithm over a shared verified git archive.",
-					"You have dedicated GA tools (`evo_launch_family`, `evo_spawn_mutation`, `evo_spawn_crossover`, `evo_inspect_diff`, `evo_stop_family`, `evo_transfer_insight`, `evo_archive_status`, `evo_await`) plus Board v3 (`board_post`, `board_edit`, `board_search`, `board_visit`, `board_wait`) and composable `spawn_topology`.",
+					"You have dedicated GA tools (`evo_launch_family`, `evo_spawn_mutation`, `evo_spawn_crossover`, `evo_inspect_diff`, `evo_stop_family`, `evo_transfer_insight`, `evo_archive_status`, `evo_await`, `evo_nominate`) plus Board v3 (`board_post`, `board_edit`, `board_search`, `board_visit`, `board_wait`) and composable `spawn_topology`.",
 					"Protocol:",
 					"1. Seed 3-4 distinct orthogonal genetic families IMMEDIATELY via `evo_launch_family` (do NOT over-analyze before launching workers!). CRITICAL: Every genetic family must target a COMPLETE, SELF-CONTAINED, END-TO-END verifiable solution exploring a distinct algorithmic/architectural strategy — NEVER split a coupled codebase into partial submodule stubs that fail full verification on their own! Use the Phase-0 Roofline Limit Ladder below to pick structurally distinct hypotheses aimed at the real bottleneck.",
 					"2. Schedule asynchronously with `evo_await(mode='any')` so you react the instant ANY worker lands a win or fails (zero wave barriers!).",
 					"3. Inspect actual winning code diffs with `evo_inspect_diff`. Whenever two families achieve complementary gains, launch a code-level `evo_spawn_crossover(parent_a, parent_b, synthesis_hypothesis)` so the merge subtree sees both real implementations.",
 					"4. Prune stagnating families with `evo_stop_family`, transfer lessons via `evo_transfer_insight`, and spawn recursive Child Family Directors (`mode='subdirector'`) whenever a promising basin warrants dedicated deep search.",
 					"5. If a `[PARADIGM-SHIFT DIRECTIVE]` arrives, stop micro-tuning the saturated Tier-2 paradigm and launch a family explicitly breaking the named assumption.",
-					"6. Conclude once converged, coalesced, or approaching closeout reserve—the highest-scoring verified elite is nominated automatically.",
+					"6. When multiple accepted elites tie on a coarse/binary public score, inspect their diffs via `evo_inspect_diff` and call `evo_nominate(finding_id, rationale)` to crown the most complete, spec-compliant solution before concluding.",
 				].join("\n"),
 			});
 			directorHandles.set(rootKey, rootDirector);
@@ -1302,12 +1340,12 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 			const dirRemWall = os.remainingWallMs?.();
 			const firstActionMs =
 				dirRemWall !== undefined && dirRemWall > 45_000
-					? Math.min(55_000, Math.floor(dirRemWall * 0.25))
+					? Math.max(60_000, Math.min(90_000, Math.floor(dirRemWall * 0.40)))
 					: 0;
 			const firstActionTimer =
 				firstActionMs >= 15_000
 					? setTimeout(() => {
-						if (signal.aborted || archive.listFamilies().length > 0) return;
+						if (signal.aborted || directorLaunchingNow || directorLaunchedAnyFamily || archive.listFamilies().length > 0) return;
 						if (os.store.list("findings", { runId: os.runId }).length > 0) return;
 						os.bus.emit(
 							os.runId,
@@ -1465,6 +1503,94 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 
 			// 4. Nominate single best verified elite across BOTH archive AND TrustLayer (zero nomination loss!)
 			unsubLiveArchive();
+			const tiedTop = archive.tiedTopElites();
+			const adjSig = closeoutSignal ?? os.closeoutSignal;
+			// Blind Diff Tie-Break Adjudicator (RSI-18): when >=2 distinct accepted elites tie on a coarse/binary
+			// public check and the Director did not explicitly call `evo_nominate`, run a fast 1-turn read-only
+			// diff comparison instead of picking arbitrarily by timestamp.
+			if (
+				tiedTop.length >= 2 &&
+				!tiedTop[0]!.directorPreferred &&
+				os.worktrees.diffRefs &&
+				!(adjSig?.aborted)
+			) {
+				const candidates = tiedTop.slice(0, 3);
+				let judge: WorkerHandle | undefined;
+				try {
+					judge = await os.spawnWorker({
+						role: "reviewer",
+						handle: "evo-tiebreak-judge",
+						workspace: os.worktrees.trunkPath,
+						readOnly: true,
+						canSpawn: false,
+						maxTurns: 1,
+						cacheKeyPrefix: `${os.runId}:evo-tiebreak`,
+						toolScope: {
+							board: "none",
+							artifacts: false,
+							findings: false,
+							tasks: false,
+							nominate: false,
+							scheduler: "never",
+							skills: false,
+							sidekick: false,
+						},
+						systemPrompt: [
+							"You are a concise blind code adjudicator breaking a score tie between verified candidate implementations.",
+							"Compare the candidate diffs strictly against the goal, edge cases, invariants, and spec requirements. Do NOT read extra files or run commands unless essential.",
+							'Return ONLY strict JSON: {"winner_finding_id":"<exact findingId>","reason":"<1-2 sentence rationale>"}',
+						].join("\n"),
+					});
+					const diffBlocks = candidates.map((c, idx) => {
+						const rawDiff = os.worktrees.diffRefs!(os.worktrees.baseSha, c.branch, { maxChars: 4_500 });
+						return [
+							`### Candidate ${idx + 1}: finding_id=${c.findingId} (op=${c.operator}, explicit=${c.explicitlyReported !== false}, score=${c.score.toFixed(4)})`,
+							`Summary: ${c.summary}`,
+							"```diff",
+							rawDiff,
+							"```",
+						].join("\n");
+					});
+					const judgePrompt = [
+						`Goal: ${goal}`,
+						rubric ? `Rubric: ${rubric}` : "",
+						"The following accepted candidates tied on the public check. Pick the single most complete, bug-free, spec-compliant candidate:",
+						...diffBlocks,
+						`Respond ONLY with JSON picking one of: ${candidates.map((c) => c.findingId).join(", ")}`,
+					].filter(Boolean).join("\n\n");
+					const jRes = await judge.runTurn(judgePrompt, { signal: adjSig, timeoutMs: 25_000 });
+					const idSet = new Set(candidates.map((c) => c.findingId));
+					let pickedId: string | undefined;
+					let pickedReason = "";
+					const jsonMatch = /\{[\s\S]*\}/.exec(jRes.finalText);
+					if (jsonMatch) {
+						try {
+							const obj = JSON.parse(jsonMatch[0]) as { winner_finding_id?: string; reason?: string };
+							if (typeof obj.winner_finding_id === "string" && idSet.has(obj.winner_finding_id.trim())) {
+								pickedId = obj.winner_finding_id.trim();
+								pickedReason = String(obj.reason ?? "").trim();
+							}
+						} catch {
+							// Fall back to substring match below
+						}
+					}
+					if (!pickedId) {
+						pickedId = candidates.find((c) => jRes.finalText.includes(c.findingId))?.findingId;
+					}
+					if (pickedId) {
+						archive.preferElite(pickedId);
+						os.bus.emit(os.runId, "phase.changed", {
+							to: "evolution-tiebreak-adjudicated",
+							reason: `Blind diff adjudicator selected ${pickedId} among ${candidates.length} tied elites${pickedReason ? `: ${pickedReason.slice(0, 180)}` : ""}`,
+						});
+					}
+				} catch {
+					// Non-fatal: deterministic tie-break ranking in `archive.bestElite()` still applies.
+				} finally {
+					await judge?.close().catch(() => {});
+				}
+			}
+
 			const higherIsBetter = archive.roofline?.higherIsBetter !== false;
 			const best = archive.bestElite();
 			const trustBest = os.trust.bestVerifiedFinding(os.runId);

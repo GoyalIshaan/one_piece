@@ -146,6 +146,51 @@ export function ensureDockerImage(image: string, opts: { pullIfMissing?: boolean
 }
 
 /**
+ * Build a local Docker image from `<contextDir>/Dockerfile` if `tag` is not already present locally.
+ * Automatically falls back to a clean isolated DOCKER_CONFIG if host `~/.docker/config.json` references
+ * a missing credential helper (e.g., `docker-credential-desktop` under Colima).
+ */
+export function ensureBuiltDockerImage(
+	tag: string,
+	contextDir: string,
+	opts: { dockerfile?: string; platform?: string; timeoutMs?: number } = {},
+): void {
+	assertDockerDaemon();
+	if (hasLocalDockerImage(tag)) return;
+	const args = ["build", "-t", tag];
+	if (opts.platform) args.push("--platform", opts.platform);
+	if (opts.dockerfile) args.push("-f", resolve(opts.dockerfile));
+	args.push(resolve(contextDir));
+	const timeout = opts.timeoutMs ?? 15 * 60_000;
+	let res = spawnSync("docker", args, { encoding: "utf8", timeout });
+	const errOut = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
+	if (res.status !== 0 && /error getting credentials|docker-credential-/i.test(errOut)) {
+		const hostRes = spawnSync("docker", ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], {
+			encoding: "utf8",
+			timeout: 5_000,
+		});
+		const endpoint = hostRes.status === 0 ? hostRes.stdout.trim() : process.env.DOCKER_HOST;
+		const cleanCfg = mkdtempSync(join(tmpdir(), "onepiece-docker-cfg-"));
+		try {
+			res = spawnSync("docker", args, {
+				encoding: "utf8",
+				timeout,
+				env: {
+					...process.env,
+					DOCKER_CONFIG: cleanCfg,
+					...(endpoint ? { DOCKER_HOST: endpoint } : {}),
+				},
+			});
+		} finally {
+			rmSync(cleanCfg, { recursive: true, force: true });
+		}
+	}
+	if (res.status !== 0) {
+		throw new Error(`Failed to build Docker image "${tag}" from ${contextDir}: ${(res.stderr || res.stdout).slice(-600)}`);
+	}
+}
+
+/**
  * Resolve & ensure a Docker image from an ordered preference list (e.g., native `arm64` first on
  * Apple Silicon, falling back cleanly to `x86_64` via Rosetta if an instance only publishes amd64).
  */
@@ -281,6 +326,43 @@ export function copyFromDockerImage(image: string, containerSrcPath: string, hos
 			timeout: 120_000,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
+	} finally {
+		spawnSync("docker", ["rm", "-f", created], { timeout: 10_000, stdio: "ignore" });
+	}
+}
+
+/**
+ * Copy either a file OR a directory out of a Docker image (`docker create` -> `docker cp` -> `docker rm`).
+ * Returns `"file"` or `"dir"` depending on what existed at `containerSrcPath`.
+ */
+export function copyPathFromDockerImage(
+	image: string,
+	containerSrcPath: string,
+	hostDestPath: string,
+	platform?: string,
+): "file" | "dir" {
+	assertDockerDaemon();
+	const createArgs = ["create"];
+	if (platform) createArgs.push("--platform", platform);
+	createArgs.push(image, "true");
+	const created = execFileSync("docker", createArgs, { encoding: "utf8", timeout: 30_000 }).trim();
+	const absDest = resolve(hostDestPath);
+	try {
+		// Try directory copy first (append `/.`)
+		mkdirSync(absDest, { recursive: true });
+		const dirRes = spawnSync("docker", ["cp", `${created}:${containerSrcPath}/.`, absDest], {
+			timeout: 120_000,
+			encoding: "utf8",
+		});
+		if (dirRes.status === 0) return "dir";
+		// Fall back to single-file copy (remove empty dir we pre-created)
+		rmSync(absDest, { recursive: true, force: true });
+		mkdirSync(dirname(absDest), { recursive: true });
+		execFileSync("docker", ["cp", `${created}:${containerSrcPath}`, absDest], {
+			timeout: 120_000,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		return "file";
 	} finally {
 		spawnSync("docker", ["rm", "-f", created], { timeout: 10_000, stdio: "ignore" });
 	}
