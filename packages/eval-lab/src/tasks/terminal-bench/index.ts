@@ -77,7 +77,7 @@ export function parseHarborTaskToml(tomlText: string, taskDir: string): HarborTa
 			continue;
 		}
 
-		const secMatch = /^\[([^\]]+)\]$/.exec(line);
+		const secMatch = /^\[\[?([^\]]+)\]\]?$/.exec(line);
 		if (secMatch) {
 			section = secMatch[1]!.trim();
 			continue;
@@ -376,18 +376,10 @@ export const terminalBenchTask: EvalTask = {
 					}
 				}
 			}
-			baselineHashes[rel] = hashArtifactPath(dst);
 		}
 
-		// Record public starter artifact hashes so publicCheck works cleanly on non-git finding snapshots
-		// (never walking up to a parent repository `.git`).
-		writeFileSync(
-			join(workDir, ".tb-baseline.json"),
-			JSON.stringify({ taskName: spec.taskName, baselineHashes, artifactKinds }, null, 2) + "\n",
-			"utf8",
-		);
-
-		// Write INSTRUCTION.md + .gitignore + clean git base commit (before adding .eval-exec)
+		// Write INSTRUCTION.md + .gitignore BEFORE computing baselineHashes so whole-`/app` tasks
+		// (`rel === "."`) hash identically on an unmodified starter worktree (publicCheck=false until edited!).
 		const artifactList = spec.artifacts.map((a) => `\`${a}\` (local worktree path: \`./${artifactRelPath(a)}\`)`).join(", ");
 		const instrMd = [
 			`# Terminal-Bench: ${spec.taskName}`,
@@ -417,6 +409,19 @@ export const terminalBenchTask: EvalTask = {
 				"__pycache__/",
 				"*.pyc",
 			].join("\n") + "\n",
+			"utf8",
+		);
+
+		// Record public starter artifact hashes so publicCheck works cleanly on non-git finding snapshots
+		// (never walking up to a parent repository `.git`).
+		for (const art of spec.artifacts) {
+			const rel = artifactRelPath(art);
+			const dst = rel === "." ? workDir : join(workDir, rel);
+			baselineHashes[rel] = hashArtifactPath(dst);
+		}
+		writeFileSync(
+			join(workDir, ".tb-baseline.json"),
+			JSON.stringify({ taskName: spec.taskName, baselineHashes, artifactKinds }, null, 2) + "\n",
 			"utf8",
 		);
 

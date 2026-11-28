@@ -37,6 +37,7 @@ const IGNORED_HASH_DIRS = new Set([
 	"node_modules",
 	".eval-tmp",
 	".eval-exec",
+	".tb-baseline.json",
 	".onepiece-eval.patch",
 	".onepiece-snapshot.json",
 ]);
