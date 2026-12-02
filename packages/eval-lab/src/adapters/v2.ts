@@ -54,12 +54,13 @@ function bridgePublicVerifier(task: EvalTask | undefined, spec: HarnessRunSpec):
 		version: "1.0.0",
 		scopes: ["deliverable"],
 		defaultScope: "deliverable",
-		async check({ workspace }) {
+		async check({ workspace, signal }) {
 			const res = await checkFn({
 				artifactDir: workspace,
 				seed: spec.seed,
 				n: spec.totalSeats ?? spec.privateShards?.length ?? spec.swarmSize,
 				options: spec.taskOptions ?? {},
+				signal,
 			});
 			return {
 				status: res.passed ? "passed" : "failed",
@@ -113,6 +114,10 @@ export function createV2Adapter(options: V2AdapterOptions): HarnessAdapter {
 						spec.budget.wallClockMs !== undefined
 							? Math.max(1, Math.ceil(spec.budget.wallClockMs / 1000))
 							: undefined,
+					activeSeconds:
+						spec.budget.activeRuntimeMs !== undefined
+							? Math.max(1, Math.ceil(spec.budget.activeRuntimeMs / 1000))
+							: undefined,
 					reservePct: options.reservePct ?? 0.12,
 					verifier: bridgePublicVerifier(options.task, spec),
 					enableBlindReview: options.enableBlindReview ?? false,
@@ -131,7 +136,7 @@ export function createV2Adapter(options: V2AdapterOptions): HarnessAdapter {
 						},
 					},
 					store,
-					router: options.router,
+					router: options.router instanceof DriverQuotaRouter ? options.router.forRun() : options.router,
 				});
 
 				const unsub = os.bus.on((ev) => {
@@ -373,7 +378,7 @@ export function createCliV2Router(
 			case "grok-cli":
 				return { id: "grok-cli", kind: "grok-cli", maxConcurrent: 2, subscriptionMode: true, ...modelOpt };
 			default:
-				throw new Error(`Unknown CLI driver "${raw}". Supported: codex, codex-exec, gemini, agy, grok`);
+				throw new Error(`Unknown CLI driver "${raw}". Supported: codex, codex-exec, gemini, gemini-acp, gemini-cli, agy, claude, grok, grok-acp, grok-cli`);
 		}
 	});
 	const entries = configs.map((config) => ({ driver: createDriver(config), config }));

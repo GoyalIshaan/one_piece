@@ -5,9 +5,25 @@ export interface TriggerOptions {
 	bus: EventBus;
 	/** Number of consecutive identical (toolSig + diffSha) turns before marking an agent stalled. */
 	maxRepeatedTurns?: number;
+	/** Number of consecutive identical non-polling mid-turn tool calls before marking an agent stalled (default 6). */
+	maxRepeatedToolCalls?: number;
 	isInCloseoutReserve: () => boolean;
 	onStall?: (agentId: string, reason: string) => void;
 	onReserveEntered?: (reason: string) => void;
+}
+
+const LEGITIMATE_POLL_TOOLS = [
+	"evo_await",
+	"await_agents",
+	"board_wait",
+	"evo_archive_status",
+	"inspect_children",
+	"job_status",
+] as const;
+
+function isPollingTool(toolName: string): boolean {
+	const lower = toolName.toLowerCase();
+	return LEGITIMATE_POLL_TOOLS.some((name) => lower === name || lower.endsWith(`_${name}`) || lower.endsWith(`__${name}`) || lower.includes(name));
 }
 
 type TriggerLifecycle =
@@ -32,10 +48,12 @@ export class TriggerEngine {
 	private readonly runId: string;
 	private readonly bus: EventBus;
 	private readonly maxRepeats: number;
+	private readonly maxRepeatedToolCalls: number;
 	private readonly isInReserve: () => boolean;
 	private readonly onStall?: (agentId: string, reason: string) => void;
 	private readonly onReserveEntered?: (reason: string) => void;
 	private readonly stallTrackers = new Map<string, StallEntry>();
+	private readonly toolLoopTrackers = new Map<string, StallEntry>();
 	private readonly readyNotified = new Set<string>();
 	private lifecycle: TriggerLifecycle = { status: "stopped" };
 
@@ -43,6 +61,7 @@ export class TriggerEngine {
 		this.runId = opts.runId;
 		this.bus = opts.bus;
 		this.maxRepeats = opts.maxRepeatedTurns ?? 3;
+		this.maxRepeatedToolCalls = opts.maxRepeatedToolCalls ?? 6;
 		this.isInReserve = opts.isInCloseoutReserve;
 		this.onStall = opts.onStall;
 		this.onReserveEntered = opts.onReserveEntered;
@@ -66,7 +85,12 @@ export class TriggerEngine {
 		if (event.type === "task.status" && event.data.status === "done") {
 			this.checkUnblockedTasks();
 		} else if (event.type === "agent.turn" && event.nodeId) {
+			this.toolLoopTrackers.delete(event.nodeId);
 			this.checkStall(event.nodeId, event.data);
+		} else if (event.type === "driver.tool_call" && event.nodeId) {
+			this.checkMidTurnToolLoop(event.nodeId, event.data);
+		} else if (event.type === "finding.reported" && event.nodeId) {
+			this.toolLoopTrackers.delete(event.nodeId);
 		} else if (event.type === "budget.charged") {
 			this.checkReserve();
 		}
@@ -105,12 +129,37 @@ export class TriggerEngine {
 		}
 	}
 
+	private checkMidTurnToolLoop(agentId: string, data: Record<string, unknown>): void {
+		const tool = typeof data.tool === "string" ? data.tool.trim() : "";
+		if (!tool || isPollingTool(tool)) return;
+		const argsPreview = typeof data.argsPreview === "string" ? data.argsPreview.trim() : "";
+		// Require argsPreview so parameterless generic tool events (e.g. unnamed "tool") don't false-trigger.
+		if (!argsPreview) {
+			this.toolLoopTrackers.delete(agentId);
+			return;
+		}
+		const sig = `${tool}::${argsPreview.slice(0, 160)}`;
+		const prev = this.toolLoopTrackers.get(agentId);
+		if (prev && prev.state === "tracking" && prev.sig === sig) {
+			const nextCount = prev.count + 1;
+			if (nextCount >= this.maxRepeatedToolCalls) {
+				const reason = `Mid-turn repeated identical tool loop (${tool}) ${nextCount} times`;
+				this.toolLoopTrackers.set(agentId, { state: "stalled", sig, count: nextCount });
+				this.bus.emit(this.runId, "agent.stalled", { agentId, reason, repeatCount: nextCount }, agentId);
+				this.onStall?.(agentId, reason);
+			} else {
+				this.toolLoopTrackers.set(agentId, { state: "tracking", sig, count: nextCount });
+			}
+		} else if (!prev || prev.sig !== sig) {
+			this.toolLoopTrackers.set(agentId, { state: "tracking", sig, count: 1 });
+		}
+	}
+
 	private checkReserve(): void {
 		if (this.lifecycle.status !== "active" || this.lifecycle.reserve.fired) return;
 		if (this.isInReserve()) {
 			const reason = "Run entered closeout reserve; halting new exploration to verify and nominate best artifact.";
 			this.lifecycle.reserve = { fired: true, reason, at: Date.now() };
-			this.bus.emit(this.runId, "run.closing", { reason });
 			this.onReserveEntered?.(reason);
 		}
 	}

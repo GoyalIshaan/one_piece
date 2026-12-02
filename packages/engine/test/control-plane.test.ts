@@ -565,7 +565,8 @@ describe("2-Tier Roofline Limit Ladder & External Research/Eval Control Plane", 
 				expect(bound!.paradigmCeiling).toBeNull();
 				expect(bound!.activeBottleneck).toContain("auxiliary lemma");
 				expect(observedModel).toBe("gemini-4-neon-medium");
-				expect(observedTimeoutMs).toBeGreaterThanOrEqual(45_000);
+				// Macro-only timing philosophy: bounds.ts no longer enforces arbitrary micro-timeouts.
+				expect(observedTimeoutMs).toBeUndefined();
 			} finally {
 				await os.dispose();
 			}

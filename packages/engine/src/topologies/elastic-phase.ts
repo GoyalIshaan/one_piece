@@ -158,7 +158,7 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 						rubric ? `Rubric: ${rubric}` : "",
 						`Read the spec quickly (at most 2 file reads) and partition into 2 to ${targetPeers} disjoint parallel lanes with explicit cross_contracts (invariants every lane must preserve).`,
 					].filter(Boolean).join("\n\n");
-					const res = await scout.runTurn(scoutPrompt, { signal, outputSchema: PARTITION_SCHEMA, timeoutMs: 55_000 });
+					const res = await scout.runTurn(scoutPrompt, { signal, outputSchema: PARTITION_SCHEMA });
 					lanes = parseExploreLanes(res.finalText, goal, targetPeers);
 					const contracts = [...new Set(lanes.flatMap((l) => l.cross_contracts ?? []))];
 					if (contracts.length) {
@@ -241,14 +241,6 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 			);
 
 			try {
-				// Phase-budget reservation: cap wide-exploration turn time so Phase 3 (Dreaming) and
-				// Phase 4 (Verified Trunk Assembly + Semantic Auto-Repair) ALWAYS get dedicated time!
-				const remWall = os.remainingWallMs?.();
-				const wideTimeoutMs =
-					remWall !== undefined && remWall > 20_000
-						? Math.max(15_000, Math.floor(remWall * (hasSeatConfigs ? 0.85 : 0.62)))
-						: undefined;
-
 				await Promise.all(
 					workers.map(async (worker, idx) => {
 						if (signal.aborted) return;
@@ -276,7 +268,7 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 								"Implement your lane cleanly, coordinate interfaces on the board if needed, run tests, and finish promptly so Phase 4 trunk assembly verifies the integrated codebase.",
 							].filter(Boolean).join("\n\n");
 
-						const res = await worker.runTurn(prompt, { signal, ...(wideTimeoutMs ? { timeoutMs: wideTimeoutMs } : {}) });
+						const res = await worker.runTurn(prompt, { signal });
 						os.worktrees.commitWip(worker.workspace, `elastic(${worker.agent.handle})`);
 						const headSha = os.worktrees.headSha(worker.workspace);
 						const hasCommits = Boolean(worker.branch && headSha && headSha !== os.worktrees.baseSha);

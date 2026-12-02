@@ -57,6 +57,10 @@ const READ_ONLY_TOOLS = new Set([
 	"load_skill",
 	"delegate_explore",
 	"run_swarm_script",
+	"inspect_children",
+	"evo_archive_status",
+	"evo_inspect_diff",
+	"evo_checkout_candidate",
 ]);
 
 function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders: Record<string, string> = {}): void {

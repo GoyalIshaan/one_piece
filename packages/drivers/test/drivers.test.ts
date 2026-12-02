@@ -2,9 +2,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { EventBus, MemoryStore, Redactor } from "@one-piece/core";
+import { EventBus, MemoryStore, Redactor, type WorkerDriver } from "@one-piece/core";
 import {
 	AgyAcpDriver,
+	buildCliEnv,
 	classifyQuotaError,
 	CodexAppServerDriver,
 	CodexExecDriver,
@@ -227,6 +228,50 @@ describe("drivers & 3-class quota classification", () => {
 			await sess.close();
 		} finally {
 			delete process.env.XAI_API_KEY;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("settles Grok ACP's in-flight prompt when the provider closes stdin before cancellation", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "op-grok-closed-stdin-"));
+		const ready = Promise.withResolvers<void>();
+		const binary = makeFakeBinary(dir, "fake-grok-closed-stdin", `
+			const rl = require("node:readline").createInterface({ input: process.stdin });
+			const reply = (id, result) => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+			rl.on("line", (line) => {
+				const msg = JSON.parse(line);
+				if (msg.method === "initialize") reply(msg.id, { protocolVersion: 1 });
+				if (msg.method === "session/new") reply(msg.id, { sessionId: "broken-pipe" });
+				if (msg.method === "session/prompt") {
+					rl.close();
+					process.stdin.destroy();
+					require("node:fs").closeSync(0);
+					console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
+						update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "pipe closed" } }
+					} }));
+					setInterval(() => {}, 1_000);
+				}
+			});
+		`);
+		const driver = new GrokAcpDriver({ id: "grok", kind: "grok-acp", binary, cleanWorkerEnv: false });
+		try {
+			const session = await driver.spawn({
+				runId: "r1", agentId: "a1", role: "worker", workspace: dir,
+				onActivity: (event) => {
+					if (event.type === "text" && event.delta === "pipe closed") ready.resolve();
+				},
+			});
+			try {
+				const turn = session.runTurn("do work", { timeoutMs: 2_000 });
+				await Promise.race([ready.promise, turn.then(() => { throw new Error("Provider closed before the test write"); })]);
+				await session.interrupt!();
+				expect(await turn).toMatchObject({
+					status: "failed", finalText: "pipe closed", error: expect.stringMatching(/EPIPE|stdin closed/),
+				});
+			} finally {
+				await session.close();
+			}
+		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
@@ -657,6 +702,224 @@ describe("drivers & 3-class quota classification", () => {
 			expect(res.quotaError?.kind).toBe("window_exhausted");
 			await sess.close();
 		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves per-step streamed token telemetry on interrupted grok-acp and agy-acp turns", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "op-drv-stream-usage-"));
+		try {
+			const fakeGrok = makeFakeBinary(
+				dir,
+				"fake-grok-stream-usage",
+				`
+				const rl = require("node:readline").createInterface({ input: process.stdin });
+				rl.on("line", (line) => {
+					const m = JSON.parse(line);
+					if (m.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } }));
+					else if (m.method === "session/new") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { sessionId: "g-u1", models: { currentModelId: "grok-4.7" } } }));
+					else if (m.method === "session/prompt") {
+						console.log(JSON.stringify({ jsonrpc: "2.0", method: "_x.ai/session_notification", params: { sessionId: "g-u1", update: { sessionUpdate: "response_completed", usage: { input_tokens: 400, cache_read_input_tokens: 2000, cache_creation_input_tokens: 0, output_tokens: 50, reasoning_tokens: 20 } } } }));
+						console.log(JSON.stringify({ jsonrpc: "2.0", method: "_x.ai/session_notification", params: { sessionId: "g-u1", update: { sessionUpdate: "response_completed", usage: { input_tokens: 100, cache_read_input_tokens: 2500, cache_creation_input_tokens: 0, output_tokens: 30, reasoning_tokens: 10 } } } }));
+					} else if (m.method === "session/cancel") {
+						process.exit(0);
+					}
+				});
+				`,
+			);
+			const gDrv = new GrokAcpDriver({ id: "grok", kind: "grok-acp", binary: fakeGrok, model: "grok-4.7", cleanWorkerEnv: false });
+			const gSess = await gDrv.spawn({ runId: "r-gu", agentId: "a-gu", role: "worker", workspace: dir });
+			const gAbort = new AbortController();
+			setTimeout(() => gAbort.abort(), 120);
+			const gRes = await gSess.runTurn("long task", { signal: gAbort.signal });
+			expect(gRes.status).toBe("interrupted");
+			expect(gRes.usage?.inputTokens).toBe(5000);
+			expect(gRes.usage?.cachedTokens).toBe(4500);
+			expect(gRes.usage?.outputTokens).toBe(80);
+			expect(gRes.usage?.reasoningTokens).toBe(30);
+			expect(gRes.usage?.totalTokens).toBe(5080);
+			expect(gRes.usage?.cacheReadReported).toBe(true);
+			expect(gRes.usage?.reasoningReported).toBe(true);
+			await gSess.close();
+
+			const fakeAgy = makeFakeBinary(
+				dir,
+				"fake-agy-stream-usage",
+				`
+				const rl = require("node:readline").createInterface({ input: process.stdin });
+				rl.on("line", (line) => {
+					const m = JSON.parse(line);
+					if (m.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } }));
+					else if (m.method === "session/new") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { sessionId: "a-u1" } }));
+					else if (m.method === "session/set_model") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: {} }));
+					else if (m.method === "session/prompt") {
+						console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "a-u1", update: { sessionUpdate: "usage_update", used: 0, size: 1048576 } } }));
+						console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "a-u1", update: { sessionUpdate: "usage_update", used: 18688, size: 1048576 } } }));
+						console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "a-u1", update: { sessionUpdate: "usage_update", used: 19367, size: 1048576 } } }));
+					} else if (m.method === "session/cancel") {
+						process.exit(0);
+					}
+				});
+				`,
+			);
+			const aDrv = new AgyAcpDriver({ id: "gemini", kind: "agy-acp", binary: fakeAgy, model: "gemini-4-neon-low" });
+			const aSess = await aDrv.spawn({ runId: "r-au", agentId: "a-au", role: "worker", workspace: dir });
+			const aAbort = new AbortController();
+			setTimeout(() => aAbort.abort(), 120);
+			const aRes = await aSess.runTurn("long task", { signal: aAbort.signal });
+			expect(aRes.status).toBe("interrupted");
+			expect(aRes.usage?.totalTokens).toBe(38055);
+			await aSess.close();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("handles codex app-server unexpected exit without unhandled EPIPE and waits out temporary DriverQuotaRouter cooldown", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "op-drv-codex-epipe-"));
+		try {
+			const fakeCodex = makeFakeBinary(
+				dir,
+				"fake-codex-epipe",
+				`
+				const rl = require("node:readline").createInterface({ input: process.stdin });
+				rl.on("line", (line) => {
+					const m = JSON.parse(line);
+					if (m.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: {} }));
+					else if (m.method === "thread/start") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { thread: { id: "th-1", model: "gpt-5.4" } } }));
+					else if (m.method === "turn/start") {
+						console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { turn: { id: "tu-1" } } }));
+						setTimeout(() => process.exit(1), 25);
+					}
+				});
+				`,
+			);
+			const drv = new CodexAppServerDriver({ id: "codex", kind: "codex-app-server", binary: fakeCodex, cleanWorkerEnv: false });
+			const sess = await drv.spawn({ runId: "r-ce", agentId: "a-ce", role: "worker", workspace: dir });
+			const res = await sess.runTurn("crash cleanly");
+			expect(res.status).toBe("failed");
+			// Writing after exit must not throw EPIPE
+			await expect(sess.interrupt?.()).resolves.toBeUndefined();
+			await sess.close();
+
+			// DriverQuotaRouter waits out temporary cooldown instead of immediately throwing
+			const mockDrv: WorkerDriver = {
+				id: "solo-cd",
+				kind: "codex-exec",
+				capabilities: { supportsSteer: false, supportsResume: false, supportsOutputSchema: false, supportsMcpHttp: false },
+				async healthCheck() { return { ok: true, driverId: "solo-cd", kind: "codex-exec" }; },
+				async spawn() {
+					return { driverId: "solo-cd", async runTurn() { return { status: "completed", finalText: "ok" }; }, async close() {} };
+				},
+			};
+			const router = new DriverQuotaRouter({
+				drivers: [{ driver: mockDrv, config: { id: "solo-cd", kind: "codex-exec", maxConcurrent: 1 } }],
+				roles: { default: ["solo-cd"] },
+			});
+			router.reportQuotaError("solo-cd", { kind: "window_exhausted", resetAtMs: Date.now() + 120, raw: "temp cooldown" });
+			const t0 = Date.now();
+			const sel = await router.acquireForRole("worker");
+			expect(sel.driver.id).toBe("solo-cd");
+			expect(Date.now() - t0).toBeGreaterThanOrEqual(90);
+			sel.release();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("injects loopback NO_PROXY in buildCliEnv, isolates per-session GROK_HOME, and fails fast when Grok ACP MCP handshake fails", async () => {
+		const env = buildCliEnv(["SECRET_KEY"], { NO_PROXY: "internal.corp", SECRET_KEY: "removed" });
+		expect(env.SECRET_KEY).toBeUndefined();
+		expect(env.NO_PROXY).toContain("internal.corp");
+		expect(env.NO_PROXY).toContain("127.0.0.1");
+		expect(env.NO_PROXY).toContain("localhost");
+		expect(env.NO_PROXY).toContain("::1");
+		expect(env.no_proxy).toBe(env.NO_PROXY);
+
+		const dir = mkdtempSync(join(tmpdir(), "op-drv-grok-mcp-"));
+		const prevGrokHome = process.env.GROK_HOME;
+		delete process.env.GROK_HOME;
+		try {
+			// 1. Failing MCP server_status must reject spawn() immediately and clean up temp GROK_HOME
+			const capturedHomeFile = join(dir, "captured-home.txt");
+			const fakeFail = makeFakeBinary(
+				dir,
+				"fake-grok-mcp-fail",
+				`
+				const fs = require("node:fs");
+				fs.writeFileSync(${JSON.stringify(capturedHomeFile)}, process.env.GROK_HOME || "");
+				const rl = require("node:readline").createInterface({ input: process.stdin });
+				rl.on("line", (line) => {
+					const m = JSON.parse(line);
+					if (m.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: {} }));
+					else if (m.method === "session/new") {
+						console.log(JSON.stringify({ jsonrpc: "2.0", method: "_x.ai/mcp/init_progress", params: { total: 1, connected: 0 } }));
+						console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-fail" } }));
+						setTimeout(() => {
+							console.log(JSON.stringify({ jsonrpc: "2.0", method: "_x.ai/mcp/server_status", params: { name: "swarm", status: "unavailable", detail: "HTTP 400 Direct IP" } }));
+						}, 20);
+					}
+				});
+				`,
+			);
+			const failDrv = new GrokAcpDriver({ id: "grok", kind: "grok-acp", binary: fakeFail });
+			const errors: string[] = [];
+			await expect(
+				failDrv.spawn({
+					runId: "r-mf",
+					agentId: "a-mf",
+					role: "worker",
+					workspace: dir,
+					mcp: { serverName: "swarm", url: "http://127.0.0.1:9/mcp", token: "t", toolNames: ["report_finding"], stdioBridgePath: "" },
+					onActivity: (ev) => {
+						if (ev.type === "error") errors.push(ev.message);
+					},
+				}),
+			).rejects.toThrow(/MCP server "swarm" unavailable/);
+			expect(errors.length).toBe(1);
+			const failHome = readFileSync(capturedHomeFile, "utf8").trim();
+			expect(failHome).toContain("onepiece-grok-home-");
+			expect(existsSync(failHome)).toBe(false);
+
+			// 2. Ready MCP server_status succeeds, passes loopback NO_PROXY, and cleans up isolated GROK_HOME on close()
+			const capturedOkFile = join(dir, "captured-ok.json");
+			const fakeOk = makeFakeBinary(
+				dir,
+				"fake-grok-mcp-ok",
+				`
+				const fs = require("node:fs");
+				fs.writeFileSync(${JSON.stringify(capturedOkFile)}, JSON.stringify({ grokHome: process.env.GROK_HOME, noProxy: process.env.NO_PROXY }));
+				const rl = require("node:readline").createInterface({ input: process.stdin });
+				rl.on("line", (line) => {
+					const m = JSON.parse(line);
+					if (m.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: {} }));
+					else if (m.method === "session/new") {
+						console.log(JSON.stringify({ jsonrpc: "2.0", method: "_x.ai/mcp/init_progress", params: { total: 1, connected: 0 } }));
+						console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-ok" } }));
+						setTimeout(() => {
+							console.log(JSON.stringify({ jsonrpc: "2.0", method: "_x.ai/mcp/server_status", params: { name: "swarm", status: "ready" } }));
+						}, 20);
+					}
+				});
+				`,
+			);
+			const okDrv = new GrokAcpDriver({ id: "grok", kind: "grok-acp", binary: fakeOk });
+			const sess = await okDrv.spawn({
+				runId: "r-ok",
+				agentId: "a-ok",
+				role: "worker",
+				workspace: dir,
+				mcp: { serverName: "swarm", url: "http://127.0.0.1:9/mcp", token: "t", toolNames: ["report_finding"], stdioBridgePath: "" },
+			});
+			const okMeta = JSON.parse(readFileSync(capturedOkFile, "utf8"));
+			expect(okMeta.grokHome).toContain("onepiece-grok-home-");
+			expect(okMeta.grokHome).not.toBe(failHome);
+			expect(okMeta.noProxy).toContain("127.0.0.1");
+			expect(existsSync(okMeta.grokHome)).toBe(true);
+			await sess.close();
+			expect(existsSync(okMeta.grokHome)).toBe(false);
+		} finally {
+			if (prevGrokHome !== undefined) process.env.GROK_HOME = prevGrokHome;
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});

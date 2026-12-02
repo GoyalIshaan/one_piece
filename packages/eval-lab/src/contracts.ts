@@ -7,7 +7,7 @@ export type BenchmarkTier = "proxy" | "long-horizon";
 
 export type ControlRung = "solo" | "silent_bon" | "scripted_dag" | "swarm";
 
-export type BudgetMode = "tokens" | "wall_clock";
+export type BudgetMode = "tokens" | "active_runtime" | "wall_clock";
 
 export type EvalSandboxProfile = "eval-offline" | "eval-isolated-shards";
 
@@ -32,6 +32,8 @@ export interface RunBudget {
 	tokens?: number;
 	usd?: number;
 	wallClockMs?: number;
+	/** Wait-excluded active execution budget in ms (excludes permit/cooldown/backoff wait). */
+	activeRuntimeMs?: number;
 	cpuSeconds?: number;
 }
 
@@ -119,6 +121,7 @@ export interface EvalTask {
 		seed: number;
 		n: number;
 		options: Record<string, string>;
+		signal?: AbortSignal;
 	}): Promise<PublicCheckResult>;
 
 	grade(ctx: {
@@ -303,6 +306,23 @@ export interface TimeComputeBreakdown {
 	wallClockMs: number;
 	llmWaitMs: number;
 	quotaWaitMs: number;
+	/** Wait-excluded macro active runtime reported by SwarmOS (ms). */
+	activeMs?: number;
+	/** Sum of actual unparked execution time across all agents (ms). */
+	workerComputeMs?: number;
+	/** Cumulative provider permit / cooldown / retry backoff wait time (ms). */
+	providerWaitMs?: number;
+	/** Cumulative parked wait time across all agents (evo_await, await_agents, board_wait) (ms). */
+	parkedWaitMs?: number;
+	/** Per-agent separated execution vs provider-wait vs parked-wait timing breakdown (covers every role). */
+	byAgentTiming?: Record<string, {
+		role: string;
+		handle?: string;
+		execMs: number;
+		providerWaitMs: number;
+		parkedWaitMs: number;
+		turns: number;
+	}>;
 	toolExecMs: number;
 	graderComputeMs: number;
 	cpuSeconds: number;

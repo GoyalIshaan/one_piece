@@ -4,6 +4,7 @@ import type { AgentRoleCategory, CanonicalEvent } from "./contracts.ts";
 
 export interface AgentDocSummary {
 	id: string;
+	handle?: string;
 	role: string;
 	depth?: number;
 	subtreeId?: string;
@@ -127,6 +128,7 @@ export function readRunEvents(dbPath: string, runId: string, maxSeq?: number): R
 					if (id) {
 						agentDocs.push({
 							id,
+							handle: typeof doc.handle === "string" ? doc.handle : undefined,
 							role: String(doc.role ?? "worker"),
 							depth: typeof doc.depth === "number" ? doc.depth : undefined,
 							subtreeId: typeof doc.subtreeId === "string" ? doc.subtreeId : undefined,

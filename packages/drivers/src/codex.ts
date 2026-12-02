@@ -124,23 +124,67 @@ export class CodexAppServerDriver implements WorkerDriver {
 			| { readonly kind: "closed" };
 		let sessionState: CodexSessionState = { kind: "idle" };
 		const currentTurn = (): ActiveTurn | undefined => (sessionState.kind === "running" ? sessionState.turn : undefined);
+		let transportClosed = false;
+
+		const failTransport = (err: Error): void => {
+			if (transportClosed) return;
+			transportClosed = true;
+			const errMsg = err.message || stderrBuf.trim() || "codex app-server transport closed";
+			for (const waiter of pending.values()) waiter.reject(new Error(errMsg));
+			pending.clear();
+			const running = currentTurn();
+			sessionState = { kind: "closed" };
+			if (running) {
+				const quota = classifyQuotaError(errMsg);
+				const durationMs = Date.now() - running.startedAt;
+				const usage = running.usage ? { ...running.usage, durationMs } : { durationMs };
+				if (quota) {
+					running.resolve({ status: "rate_limited", finalText: running.chunks.join(""), sessionId: threadId, model: resolvedModel, usage, quotaError: quota, error: errMsg });
+				} else {
+					running.resolve({ status: "failed", finalText: running.chunks.join(""), sessionId: threadId, model: resolvedModel, usage, error: errMsg });
+				}
+			}
+		};
+
+		child.stdin?.on("error", (err) => {
+			failTransport(err instanceof Error ? err : new Error(String(err)));
+		});
+		child.on("error", (err) => {
+			failTransport(err instanceof Error ? err : new Error(String(err)));
+		});
+
+		const writeMessage = (payload: Record<string, unknown>): boolean => {
+			if (transportClosed || !child.stdin || child.killed || child.stdin.destroyed || child.stdin.writableEnded) {
+				return false;
+			}
+			try {
+				child.stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
+					if (err) failTransport(err);
+				});
+				return true;
+			} catch (err) {
+				failTransport(err instanceof Error ? err : new Error(String(err)));
+				return false;
+			}
+		};
 
 		const sendRpc = (method: string, params: Record<string, unknown>): Promise<any> => {
 			return new Promise((resolve, reject) => {
-				if (!child.stdin || child.killed) {
+				if (transportClosed || !child.stdin || child.killed) {
 					reject(new Error("codex app-server stdin closed"));
 					return;
 				}
 				const id = nextId++;
 				pending.set(id, { resolve, reject });
-				child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+				if (!writeMessage({ jsonrpc: "2.0", id, method, params })) {
+					pending.delete(id);
+					reject(new Error("codex app-server stdin closed"));
+				}
 			});
 		};
 
 		const sendResponse = (id: string | number, result: unknown): void => {
-			if (child.stdin && !child.killed) {
-				child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
-			}
+			writeMessage({ jsonrpc: "2.0", id, result });
 		};
 
 		const rl = createInterface({ input: child.stdout!, crlfDelay: Infinity });
@@ -184,6 +228,8 @@ export class CodexAppServerDriver implements WorkerDriver {
 
 			if (method === "turn/started" && active) {
 				active.turnId = String(params.turn?.id ?? params.turnId ?? "");
+			} else if (method.startsWith("item/reasoning") && active) {
+				spec.onActivity?.({ type: "heartbeat", kind: "thought" });
 			} else if ((method === "item/agentMessage/delta" || method === "item/delta") && active) {
 				const delta = String(params.delta ?? params.text ?? "");
 				if (delta) {
@@ -296,21 +342,7 @@ export class CodexAppServerDriver implements WorkerDriver {
 		});
 
 		child.on("close", (code) => {
-			const errMsg = stderrBuf.trim() || `codex app-server exited with code ${code ?? "null"}`;
-			for (const waiter of pending.values()) waiter.reject(new Error(errMsg));
-			pending.clear();
-			const running = currentTurn();
-			sessionState = { kind: "closed" };
-			if (running) {
-				const quota = classifyQuotaError(errMsg);
-				const durationMs = Date.now() - running.startedAt;
-				const usage = running.usage ? { ...running.usage, durationMs } : { durationMs };
-				if (quota) {
-					running.resolve({ status: "rate_limited", finalText: running.chunks.join(""), sessionId: threadId, model: resolvedModel, usage, quotaError: quota, error: errMsg });
-				} else {
-					running.resolve({ status: "failed", finalText: running.chunks.join(""), sessionId: threadId, model: resolvedModel, usage, error: errMsg });
-				}
-			}
+			failTransport(new Error(stderrBuf.trim() || `codex app-server exited with code ${code ?? "null"}`));
 		});
 
 		// Initialize JSON-RPC handshake + thread

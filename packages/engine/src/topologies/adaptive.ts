@@ -405,7 +405,7 @@ export async function resolveAdaptiveExecutionPlan(
 			delegate: fallback.delegate,
 			dreamingMode: "deterministic",
 			enableBoard: true,
-			estimateBounds: fallback.regime === "scalar-optimization",
+			estimateBounds: false,
 			widthMultiplier: 1,
 			confidence: 0.7,
 			reason: fallback.reason,
@@ -475,7 +475,6 @@ export async function resolveAdaptiveExecutionPlan(
 		const fgAns = getNoulAnswer(res.answers, "enable_wave1_field_guide");
 		const dreamAns = getNoulAnswer(res.answers, "enable_llm_dreaming");
 		const boardAns = getNoulAnswer(res.answers, "enable_board");
-		const boundAns = getNoulAnswer(res.answers, "estimate_first_principles_bound");
 		const widthAns = getChoiceAnswer(res.answers, "initial_width_tier");
 
 		let delegate: AdaptiveDelegateName =
@@ -502,8 +501,7 @@ export async function resolveAdaptiveExecutionPlan(
 			dreamAns && dreamAns.confidence >= minConf && dreamAns.p >= 0.65 ? "llm" : "deterministic";
 		const enableBoard =
 			params.hasSeatConfigs || (boardAns && boardAns.confidence >= minConf ? boardAns.p >= 0.5 : delegate !== "evolution");
-		const estimateBounds =
-			boundAns && boundAns.confidence >= minConf ? boundAns.p >= 0.65 : fallback.regime === "scalar-optimization";
+		const estimateBounds = false;
 
 		const usedDecisionModel = Boolean(topoAns && topoAns.confidence >= minConf);
 		return {
@@ -527,7 +525,7 @@ export async function resolveAdaptiveExecutionPlan(
 			delegate: fallback.delegate,
 			dreamingMode: "deterministic",
 			enableBoard: fallback.delegate !== "evolution",
-			estimateBounds: fallback.regime === "scalar-optimization",
+			estimateBounds: false,
 			widthMultiplier: 1,
 			confidence: 0.5,
 			reason: `Decision model error -> fallback: ${fallback.reason}`,
@@ -643,7 +641,7 @@ export function adaptiveTopology(opts: AdaptiveTopologyOptions = {}): TopologyPl
 			let liveStalls = 0;
 			let liveConflicts = 0;
 
-			const initialWallBudgetMs = os.remainingWallMs?.();
+			const initialBudgetMs = os.remainingActiveMs?.() ?? os.remainingWallMs?.();
 			const unsubWatchdog = allowMorph
 				? os.bus.on((ev) => {
 					if (ev.runId !== os.runId || liveMorphTarget || liveMorphCheckInFlight || signal.aborted || os.isInCloseoutReserve()) {
@@ -663,13 +661,13 @@ export function adaptiveTopology(opts: AdaptiveTopologyOptions = {}): TopologyPl
 						return;
 					}
 
-					const remWall = os.remainingWallMs?.();
-					const enoughWallLeft =
-						remWall === undefined ||
-						initialWallBudgetMs === undefined ||
-						remWall > initialWallBudgetMs * 0.30;
+					const remBudgetMs = os.remainingActiveMs?.() ?? os.remainingWallMs?.();
+					const enoughBudgetLeft =
+						remBudgetMs === undefined ||
+						initialBudgetMs === undefined ||
+						remBudgetMs > initialBudgetMs * 0.30;
 					const distressTripped =
-						enoughWallLeft &&
+						enoughBudgetLeft &&
 						(consecutiveUnrepairedRollbacks >= 2 || liveStalls >= 2 || liveConflicts >= 3);
 					if (!distressTripped) return;
 
@@ -679,7 +677,7 @@ export function adaptiveTopology(opts: AdaptiveTopologyOptions = {}): TopologyPl
 							state: [
 								`Goal: ${goal}`,
 								`Live Delegate In-Flight: ${plan.delegate}`,
-								`Live Distress Signals: consecutiveUnrepairedRollbacks=${consecutiveUnrepairedRollbacks}, stalls=${liveStalls}, mergeConflicts=${liveConflicts}, remainingWallMs=${remWall ?? "unbounded"}`,
+								`Live Distress Signals: consecutiveUnrepairedRollbacks=${consecutiveUnrepairedRollbacks}, stalls=${liveStalls}, mergeConflicts=${liveConflicts}, remainingBudgetMs=${remBudgetMs ?? "unbounded"}`,
 							].join("\n"),
 							questions: {
 								should_pivot_to_evolution: {
@@ -768,14 +766,14 @@ export function adaptiveTopology(opts: AdaptiveTopologyOptions = {}): TopologyPl
 				const stalls = events.filter((e) => e.type === "agent.stalled").length;
 				const findings = os.store.list("findings", { runId: os.runId });
 				const bestRawScore = findings.reduce((m, f) => Math.max(m, f.score ?? -Infinity), -Infinity);
-				const remWall = os.remainingWallMs?.();
+				const remBudgetMs = os.remainingActiveMs?.() ?? os.remainingWallMs?.();
 
 				try {
 					const morphRes = await os.decisionClient!.decide({
 						state: [
 							`Goal: ${goal}`,
 							`Initial Topology: ${plan.delegate} (finished without accepted verified deliverable)`,
-							`Live Telemetry: findings=${findings.length}, bestRawScore=${Number.isFinite(bestRawScore) ? bestRawScore.toFixed(4) : "none"}, mergeConflicts=${conflicts}, semanticRegressions=${semanticRegs}, stalledAgents=${stalls}, remainingWallMs=${remWall ?? "unbounded"}`,
+							`Live Telemetry: findings=${findings.length}, bestRawScore=${Number.isFinite(bestRawScore) ? bestRawScore.toFixed(4) : "none"}, mergeConflicts=${conflicts}, semanticRegressions=${semanticRegs}, stalledAgents=${stalls}, remainingBudgetMs=${remBudgetMs ?? "unbounded"}`,
 							`Initial Summary: ${firstOut.summary.slice(0, 500)}`,
 						].join("\n"),
 						questions: {

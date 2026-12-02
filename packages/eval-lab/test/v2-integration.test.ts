@@ -223,8 +223,13 @@ describe("eval-lab <-> one_piece v2 SwarmOS end-to-end integration", () => {
 				expect(firstEntry.model).toBe("v2-sim-model");
 			}
 
-			// Verify transient_rpm retry telemetry was recorded on the first peer run
+			// Verify transient_rpm retry telemetry was recorded without double-counting and per-agent timing is populated
 			expect(peerCards.some((c) => c.time.quotaWaitMs >= 15 && c.dynamics.modelErrors >= 1)).toBe(true);
+			for (const c of [...peerCards, ...refineryCards]) {
+				expect(typeof c.time.activeMs).toBe("number");
+				expect(typeof c.time.workerComputeMs).toBe("number");
+				expect(Object.keys(c.time.byAgentTiming ?? {}).length).toBeGreaterThanOrEqual(2);
+			}
 
 			// Verify Coordination Lift vs silent_bon is strictly positive in campaign summary
 			const summary = JSON.parse(readFileSync(result.summaryPath, "utf8")) as {

@@ -1,6 +1,6 @@
 import type { DecisionModelClient, DecisionQuestion } from "@one-piece/core";
 import { formatCompactTraceEvent, isAnchorTraceEvent, type TraceNavEvent } from "@one-piece/engine";
-import type { EvalLedger, LedgerRunRecord, TraceScoreLabel, TraceScoreLocality, TraceScoreRecord } from "./ledger.ts";
+import type { EvalLedger, LedgerRunRecord, TraceScoreLabel, TraceScoreRecord } from "./ledger.ts";
 import { sha256Text } from "./sandbox.ts";
 import { loadOfflineTraceSnapshot, type OfflineTraceSnapshot } from "./trace-navigator.ts";
 

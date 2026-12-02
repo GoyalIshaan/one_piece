@@ -1,10 +1,12 @@
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { createMockAdapter } from "../src/adapters/mock.ts";
 import { runCampaign } from "../src/runner.ts";
+import { gitReproducibility } from "../src/sandbox.ts";
 import { bootstrapCI, evaluatePromotionBar, mcnemarExact } from "../src/stats.ts";
 import { miniCoopInterpTask } from "../src/tasks/mini-coop-interp/index.ts";
 
@@ -51,6 +53,41 @@ describe("statistical engine & 4-rung paired campaign runner", () => {
 		expect(
 			evaluatePromotionBar({ ...strong, candidateFaults: 1 }, { minSeeds: 5, minPassRateGain: 0.1, maxIntegrityFaults: 0 }).verdict,
 		).toBe("REJECT");
+	});
+
+	it("uses the campaign's launch fingerprint even if the harness worktree changes during a run", async () => {
+		const repoRoot = mkdtempSync(join(tmpdir(), "eval-campaign-fingerprint-"));
+		try {
+			const source = join(repoRoot, "harness.txt");
+			writeFileSync(source, "initial\n");
+			execFileSync("git", ["init", "-q"], { cwd: repoRoot });
+			execFileSync("git", ["add", "harness.txt"], { cwd: repoRoot });
+			execFileSync("git", ["-c", "user.name=Eval", "-c", "user.email=eval@example.test", "commit", "-qm", "initial"], { cwd: repoRoot });
+			const launch = gitReproducibility(repoRoot);
+			const adapter = createMockAdapter({ mode: "starter" });
+			const outDir = join(repoRoot, "campaign");
+			const result = await runCampaign({
+				task: miniCoopInterpTask,
+				adapter: {
+					...adapter,
+					async run(spec) {
+						writeFileSync(source, "changed while running\n");
+						return adapter.run(spec);
+					},
+				},
+				arms: [{ id: "solo-n1", controlRung: "solo", swarmSize: 1 }],
+				seeds: [1],
+				budget: { tokens: 60_000 },
+				outDir,
+				repoRoot,
+				skipCalibration: true,
+			});
+			expect(gitReproducibility(repoRoot)).not.toEqual(launch);
+			expect(JSON.parse(readFileSync(join(outDir, "protocol.json"), "utf8")).git).toEqual(launch);
+			expect(result.scorecards[0]?.reproducibility).toMatchObject(launch);
+		} finally {
+			rmSync(repoRoot, { recursive: true, force: true });
+		}
 	});
 
 	it("runs an interleaved paired solo vs silent_bon vs swarm campaign and computes Coordination Lift", async () => {

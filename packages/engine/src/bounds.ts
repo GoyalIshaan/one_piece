@@ -301,7 +301,6 @@ export async function estimateFirstPrinciplesBound(
 		workspace: os.worktrees.trunkPath,
 		readOnly: true,
 		canSpawn: false,
-		maxTurns: 2,
 		cacheKeyPrefix: `${os.runId}:bound-analyst`,
 		toolScope: {
 			board: "read",
@@ -327,11 +326,6 @@ export async function estimateFirstPrinciplesBound(
 	});
 
 	try {
-		const remWall = os.remainingWallMs?.();
-		// Generous safety cap so orientation never gets killed mid-thought; prompt enforces brevity.
-		const defaultTimeout = remWall !== undefined
-			? Math.max(45_000, Math.min(120_000, Math.floor(remWall * 0.40)))
-			: 120_000;
 		const res = await analyst.runTurn(
 			[
 				`Goal: ${opts.goal}`,
@@ -341,7 +335,6 @@ export async function estimateFirstPrinciplesBound(
 			{
 				signal: opts.signal,
 				outputSchema: BOUND_SCHEMA,
-				timeoutMs: opts.timeoutMs ?? defaultTimeout,
 			},
 		);
 		const parsed = parseBoundJson(res.finalText, 1);
@@ -403,7 +396,6 @@ export async function refineRooflineBound(
 			workspace: os.worktrees.trunkPath,
 			readOnly: true,
 			canSpawn: false,
-			maxTurns: 1,
 			cacheKeyPrefix: `${os.runId}:bound-analyst`,
 			toolScope: {
 				board: "read",
@@ -419,10 +411,6 @@ export async function refineRooflineBound(
 				"You are refining an empirical 2-tier Roofline Limit Ladder after the swarm broke the prior Tier-2 paradigm ceiling. Keep `hard_ceiling`/`paradigm_ceiling` honest (use `null` if no tight numeric bound exists in the exact verifier units). Return ONLY strict JSON matching the schema.",
 		});
 		try {
-			const remWall = os.remainingWallMs?.();
-			const refineTimeout = remWall !== undefined
-				? Math.max(45_000, Math.min(90_000, Math.floor(remWall * 0.30)))
-				: 90_000;
 			const res = await analyst.runTurn(
 				[
 					`Goal: ${opts.goal}`,
@@ -431,7 +419,7 @@ export async function refineRooflineBound(
 					opts.recentEvidence ? `Recent empirical evidence:\n${opts.recentEvidence.slice(0, 1500)}` : "",
 					"Derive the updated Tier-2 `paradigm_ceiling` (or `null` if open), new `active_bottleneck`, and remaining `breakable_assumptions`.",
 				].filter(Boolean).join("\n\n"),
-				{ signal: opts.signal, outputSchema: BOUND_SCHEMA, timeoutMs: refineTimeout },
+				{ signal: opts.signal, outputSchema: BOUND_SCHEMA },
 			);
 			const reparsed = parseBoundJson(res.finalText, current.revision + 1);
 			if (reparsed) {

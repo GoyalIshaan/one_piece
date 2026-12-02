@@ -285,6 +285,7 @@ export class TrustLayer implements TrustService {
 						: undefined;
 					const reviewer = await this.spawnReviewer({
 						role: "reviewer",
+						allowDuringCloseout: true,
 						avoidDrivers: usedDrivers.size ? [...usedDrivers] : undefined,
 						workspace: submission.snapshotDir,
 						readOnly: true,
@@ -422,7 +423,8 @@ export class TrustLayer implements TrustService {
 			const scoreA = a.score ?? a.confidence ?? 0;
 			const scoreB = b.score ?? b.confidence ?? 0;
 			if (scoreB !== scoreA) return scoreB - scoreA;
-			return b.updatedAt - a.updatedAt;
+			// Incumbent preservation: earliest verified candidate wins ties.
+			return a.createdAt - b.createdAt;
 		});
 		const best = accepted[0]!;
 		return { finding: best, revision: best.submissions.at(-1)!.revision };
@@ -450,7 +452,8 @@ export class TrustLayer implements TrustService {
 			const scoreA = a.score ?? a.submissions.at(-1)?.score ?? 0;
 			const scoreB = b.score ?? b.submissions.at(-1)?.score ?? 0;
 			if (scoreB !== scoreA) return scoreB - scoreA;
-			return b.updatedAt - a.updatedAt;
+			// Incumbent preservation: earliest verified partial snapshot wins ties.
+			return a.createdAt - b.createdAt;
 		});
 		const best = partials[0]!;
 		const latestSub = best.submissions.at(-1)!;

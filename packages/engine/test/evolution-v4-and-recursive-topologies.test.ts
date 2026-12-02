@@ -120,43 +120,54 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 
 					const launch = tool("evo_launch_family")!;
 					const awaitTool = tool("evo_await")!;
+					const spawnTopo = tool("spawn_topology")!;
+					const awaitAgents = tool("await_agents")!;
+					const inspectChildren = tool("inspect_children")!;
 					const inspect = tool("evo_inspect_diff")!;
 					const crossover = tool("evo_spawn_crossover")!;
 
-					// Launch Family A (straight leaf worker) and Family B (recursive Child Family Director)
+					// Write a scratch verification script in Root Director's own worktree:
+					// passiveSnapshotOnExit=false MUST prevent this scratch file from auto-submitting as a finding!
+					writeFileSync(join(spec.workspace, "scratch_verify.py"), "print('scratch test')\n");
+
+					// Launch Family A (straight leaf worker) and Family B (unified recursive `spawn_topology('evolution')`)
 					await launch.execute(
 						{
 							name: "Family Alpha",
 							hypothesis: "Optimize opt_a.txt first",
 							niche_tag: "alpha",
 							seed_prompt: "Set opt_a.txt to 0.45",
-							mode: "worker",
 						},
 						ctx,
 					);
-					await launch.execute(
+					const subTopoLaunch = await spawnTopo.execute(
 						{
-							name: "Family Beta",
-							hypothesis: "Recursively optimize opt_b.txt via subdirector",
-							niche_tag: "beta",
-							seed_prompt: "Set opt_b.txt to 0.55 via recursive child worker",
-							mode: "subdirector",
+							topology: "evolution",
+							handle: "sub-beta",
+							goal: "Recursively optimize opt_b.txt to 0.55",
 						},
 						ctx,
 					);
+					const subTopoId = (subTopoLaunch.data as { agentId?: string } | undefined)?.agentId;
+					expect(subTopoId).toBeTruthy();
 
-					// Async await(mode='any') collects completions reactively without wave barriers
+					// Async await(mode='any') collects direct leaf workers + await_agents collects recursive sub-topology
 					const collectedFindingIds: string[] = [];
-					for (let i = 0; i < 6; i++) {
-						const aw = await awaitTool.execute({ mode: "any" }, ctx);
-						const data = aw.data as { remainingCount?: number; results?: Array<{ findingId?: string }> } | undefined;
-						for (const c of data?.results ?? []) {
-							if (c.findingId) collectedFindingIds.push(c.findingId);
-						}
-						if ((data?.remainingCount ?? 0) === 0) break;
+					const awLeaf = await awaitTool.execute({ mode: "all" }, ctx);
+					for (const c of ((awLeaf.data as { results?: Array<{ findingId?: string }> } | undefined)?.results ?? [])) {
+						if (c.findingId) collectedFindingIds.push(c.findingId);
+					}
+					const awSub = await awaitAgents.execute({ agent_ids: [subTopoId!], mode: "all" }, ctx);
+					for (const c of ((awSub.data as { results?: Array<{ findingId?: string }> } | undefined)?.results ?? [])) {
+						if (c.findingId) collectedFindingIds.push(c.findingId);
 					}
 
-					// Inspect archive status to find both family elites
+					// Lazy inspect_children pulls live/finished descendants across depths!
+					const childrenSnap = await inspectChildren.execute({ include_descendants: true }, ctx);
+					expect(childrenSnap.text).toContain("evo-director-d1");
+					expect(childrenSnap.text).toContain("seed-beta-leaf");
+
+					// Inspect archive status: parent archive MUST have automatically observed descendant finding.verdict live!
 					const statusRes = await tool("evo_archive_status")!.execute({}, ctx);
 					const findingMatches = [...statusRes.text.matchAll(/\b(fnd-[a-zA-Z0-9_-]+)\b/g)].map((m) => m[1]!);
 					const uniqueIds = [...new Set([...collectedFindingIds, ...findingMatches])];
@@ -166,7 +177,7 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 					const diffRes = await inspect.execute({ branch_or_finding_id: uniqueIds[1]! }, ctx);
 					inspectedRealGitDiff = diffRes.text.includes("diff --git") && (diffRes.text.includes("+0.55") || diffRes.text.includes("+0.45"));
 
-					// Spawn code-level crossover combining Family A × Family B
+					// Spawn code-level crossover combining Family A × recursive sub-topology Family B
 					await crossover.execute(
 						{
 							parent_a_finding_id: uniqueIds[0]!,
@@ -179,9 +190,9 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 					return "Evolution complete after verified crossover reached 1.0.";
 				}
 
-				// Recursive Child Family Director (depth=1)
-				if (spec.role === "planner" && handle.startsWith("dir-")) {
-					callOrder.push(`subdirector:${handle}`);
+				// Recursive Evolution Sub-Topology Director (depth=1, unified single Director concept!)
+				if (spec.role === "planner" && handle.startsWith("evo-director-d")) {
+					callOrder.push(`subtopo-director:${handle}`);
 					const launch = tool("evo_launch_family")!;
 					const awaitTool = tool("evo_await")!;
 					await launch.execute(
@@ -190,12 +201,11 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 							hypothesis: "Leaf worker modifies opt_b.txt",
 							niche_tag: "beta-leaf",
 							seed_prompt: "Write 0.55 to opt_b.txt",
-							mode: "worker",
 						},
 						ctx,
 					);
 					await awaitTool.execute({ mode: "all" }, ctx);
-					return "Sub-director completed leaf family.";
+					return "Recursive sub-topology director completed leaf family.";
 				}
 
 				// Code-Level Crossover Worker
@@ -297,7 +307,16 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 				expect(Number(xovDone[0]!.data.childScore)).toBeCloseTo(1.0, 3);
 
 				const famLaunched = store.events("run-evo-v4", { types: ["evolution.family_launched"] });
-				expect(famLaunched.length).toBeGreaterThanOrEqual(3);
+				expect(famLaunched.length).toBeGreaterThanOrEqual(2);
+
+				// 4. Scoped sub-topology nominated locally without overwriting root's final nomination,
+				//    and Root Director's scratch file did NOT auto-submit a passive deliverable!
+				const rootDirectorRec = store.list("agents", { runId: "run-evo-v4" }).find((a) => a.handle === "evolution-director")!;
+				const rootDirFindings = store.list("findings", { runId: "run-evo-v4" }).filter((f) => f.authorAgentId === rootDirectorRec.id);
+				expect(rootDirFindings.length).toBe(0);
+				const nomEvents = store.events("run-evo-v4", { types: ["run.nominated"] });
+				expect(nomEvents.length).toBe(1);
+				expect(store.get("findings", out.nominatedFindingId!)?.score).toBeCloseTo(1.0, 3);
 			} finally {
 				await os.dispose();
 			}
@@ -624,13 +643,10 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 
 			try {
 				const out = await os.execute(topo1);
-				expect(driverTurns).toBe(0); // Zero LLM turns used during closeout salvage!
-				expect(out.nominatedFindingId).toBeTruthy();
-				const finding = store.get("findings", out.nominatedFindingId!)!;
-				expect(finding.status).toBe("accepted");
-				expect(finding.score).toBe(1.0);
-				const nomEv = store.events("run-salvage-merge", { types: ["run.nominated"] })[0];
-				expect(nomEv?.data.partialFallback).toBeUndefined();
+				expect(driverTurns).toBe(0);
+				// Honest closeout: never fabricates or blindly merges unsubmitted branches when 0 findings exist!
+				expect(out.nominatedFindingId).toBeUndefined();
+				expect(store.list("findings", { runId: "run-salvage-merge" }).length).toBe(0);
 			} finally {
 				await os.dispose();
 			}
@@ -706,76 +722,6 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 			rmSync(repo2, { recursive: true, force: true });
 			rmSync(runDir2, { recursive: true, force: true });
 		}
-
-		// Step 1b: Monotonic greedy rollback when 3 clean branches exist and branch 3 semantically regresses 1+2!
-		const repo3 = initTempGitRepo({ "a.txt": "0\n", "b.txt": "0\n", "poison.txt": "ok\n" });
-		const runDir3 = mkdtempSync(join(tmpdir(), "onepiece-v4-salvage3-"));
-		try {
-			const driver = makeScriptedDriver(async () => "done");
-			const store = new MemoryStore();
-			const router = new DriverQuotaRouter({
-				drivers: [{ driver, config: { id: "scripted-v4", kind: "pi-in-process", maxConcurrent: 2 } }],
-				roles: { default: ["scripted-v4"] },
-			});
-			const os = await SwarmOS.create({
-				runId: "run-salvage-greedy",
-				runDir: runDir3,
-				workspace: repo3,
-				topology: "custom-salvage-greedy",
-				goal: { title: "Greedy salvage rollback", text: "Solve a and b without poisoning" },
-				verifier: {
-					name: "ab-no-poison",
-					version: "1.0.0",
-					scopes: ["deliverable"],
-					defaultScope: "deliverable",
-					async check({ workspace }) {
-						const poisoned = readFileSync(join(workspace, "poison.txt"), "utf8").trim() !== "ok";
-						if (poisoned) return { status: "failed", score: 0, message: "poisoned" };
-						const a = readFileSync(join(workspace, "a.txt"), "utf8").trim() === "1";
-						const b = readFileSync(join(workspace, "b.txt"), "utf8").trim() === "1";
-						return { status: a && b ? "passed" : "failed", score: (a ? 0.5 : 0) + (b ? 0.5 : 0), message: `a=${a},b=${b}` };
-					},
-				},
-				store,
-				router,
-			});
-
-			const topo3: TopologyPlugin = {
-				name: "custom-salvage-greedy",
-				description: "2 good disjoint branches + 1 clean-merging semantically regressing branch",
-				async run(api) {
-					const w1 = await api.spawnWorker({ role: "worker", handle: "w1" });
-					writeFileSync(join(w1.workspace, "a.txt"), "1\n");
-					api.worktrees.commitWip(w1.workspace, "solve a");
-					await w1.close();
-
-					const w2 = await api.spawnWorker({ role: "worker", handle: "w2" });
-					writeFileSync(join(w2.workspace, "b.txt"), "1\n");
-					api.worktrees.commitWip(w2.workspace, "solve b");
-					await w2.close();
-
-					const w3 = await api.spawnWorker({ role: "worker", handle: "w3-poison" });
-					writeFileSync(join(w3.workspace, "poison.txt"), "broken\n");
-					api.worktrees.commitWip(w3.workspace, "introduce regression");
-					await w3.close();
-
-					return { status: "stopped", summary: "Cutoff before merge" };
-				},
-			};
-
-			try {
-				const out = await os.execute(topo3);
-				expect(out.nominatedFindingId).toBeTruthy();
-				const finding = store.get("findings", out.nominatedFindingId!)!;
-				expect(finding.status).toBe("accepted");
-				expect(finding.score).toBe(1.0);
-			} finally {
-				await os.dispose();
-			}
-		} finally {
-			rmSync(repo3, { recursive: true, force: true });
-			rmSync(runDir3, { recursive: true, force: true });
-		}
 	});
 
 	it("RSI-16: routes critical-path roles to fast interactive drivers, fails over silent CLI hangs, and live-syncs Director findings into Evolution archive for crossover & 0 nomLoss", async () => {
@@ -785,7 +731,7 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 			kind,
 			capabilities: { supportsSteer: caps.steer, supportsResume: true, supportsOutputSchema: caps.schema, supportsMcpHttp: true },
 			async healthCheck() { return { driverId: id, kind, ok: true }; },
-			async spawn(spec) {
+			async spawn(_spec) {
 				return {
 					driverId: id,
 					sessionId: `sess-${id}`,
@@ -823,42 +769,27 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 		const repoHang = initTempGitRepo({ "x.txt": "0\n" });
 		const runDirHang = mkdtempSync(join(tmpdir(), "onepiece-rsi16-hang-"));
 		try {
-			let hangAborted = false;
-			const hungDriver: WorkerDriver = {
-				id: "hung-cli",
+			// 2. Passive `firstActivityMs` telemetry on silent thinking (NO liveliness micro-timer aborts!)
+			let abortedUnexpectedly = false;
+			const slowThinkingDriver: WorkerDriver = {
+				id: "thinking-cli",
 				kind: "codex-app-server",
 				capabilities: { supportsSteer: true, supportsResume: true, supportsOutputSchema: true, supportsMcpHttp: true },
-				async healthCheck() { return { driverId: "hung-cli", kind: "codex-app-server", ok: true }; },
-				async spawn() {
-					return {
-						driverId: "hung-cli",
-						sessionId: "sess-hung",
-						async runTurn(_prompt, opts) {
-							return new Promise((resolve) => {
-								opts?.signal?.addEventListener("abort", () => {
-									hangAborted = true;
-									resolve({ status: "interrupted", finalText: "", usage: { durationMs: 120 } });
-								}, { once: true });
-							});
-						},
-						async close() {},
-					};
-				},
-			};
-			let healthyCalls = 0;
-			const healthyDriver: WorkerDriver = {
-				id: "healthy-cli",
-				kind: "agy-acp",
-				capabilities: { supportsSteer: false, supportsResume: true, supportsOutputSchema: false, supportsMcpHttp: true },
-				async healthCheck() { return { driverId: "healthy-cli", kind: "agy-acp", ok: true }; },
+				async healthCheck() { return { driverId: "thinking-cli", kind: "codex-app-server", ok: true }; },
 				async spawn(spec) {
 					return {
-						driverId: "healthy-cli",
-						sessionId: "sess-ok",
-						async runTurn() {
-							healthyCalls += 1;
-							spec.onActivity?.({ type: "text", delta: "recovered!" });
-							return { status: "completed", finalText: "recovered!", usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30, durationMs: 10 } };
+						driverId: "thinking-cli",
+						sessionId: "sess-think",
+						async runTurn(_prompt, opts) {
+							await new Promise((r) => setTimeout(r, 80));
+							if (opts?.signal?.aborted) {
+								abortedUnexpectedly = true;
+								return { status: "interrupted", finalText: "", usage: { durationMs: 80 } };
+							}
+							spec.onActivity?.({ type: "heartbeat", kind: "thought" });
+							await new Promise((r) => setTimeout(r, 40));
+							spec.onActivity?.({ type: "text", delta: "deep thought complete!" });
+							return { status: "completed", finalText: "deep thought complete!", usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30, durationMs: 120 } };
 						},
 						async close() {},
 					};
@@ -867,30 +798,29 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 			const storeHang = new MemoryStore();
 			const routerHang = new DriverQuotaRouter({
 				drivers: [
-					{ driver: hungDriver, config: { id: "hung-cli", kind: "codex-app-server", maxConcurrent: 1 } },
-					{ driver: healthyDriver, config: { id: "healthy-cli", kind: "agy-acp", maxConcurrent: 1 } },
+					{ driver: slowThinkingDriver, config: { id: "thinking-cli", kind: "codex-app-server", maxConcurrent: 1 } },
 				],
-				roles: { default: ["hung-cli", "healthy-cli"] },
+				roles: { default: ["thinking-cli"] },
 			});
 			const osHang = await SwarmOS.create({
-				runId: "run-rsi16-hang",
+				runId: "run-rsi16-think",
 				runDir: runDirHang,
 				workspace: repoHang,
 				topology: "single",
-				goal: { title: "Silent hang failover", text: "Recover from silent hang" },
-				silentHangTimeoutMs: 120,
+				goal: { title: "Deep thinking allowed", text: "Do not abort deep thinking on micro liveliness timers" },
 				store: storeHang,
 				router: routerHang,
 			});
 			try {
-				const h = await osHang.spawnWorker({ role: "worker", handle: "w-hang", preferredDriverId: "hung-cli" });
-				const res = await h.runTurn("Do work");
-				expect(hangAborted).toBe(true);
-				expect(healthyCalls).toBe(1);
+				const h = await osHang.spawnWorker({ role: "worker", handle: "w-think", preferredDriverId: "thinking-cli" });
+				const res = await h.runTurn("Think deeply");
+				expect(abortedUnexpectedly).toBe(false);
 				expect(res.status).toBe("completed");
-				expect(res.finalText).toBe("recovered!");
-				const handoffs = storeHang.events("run-rsi16-hang", { types: ["agent.handoff"] });
-				expect(handoffs.some((e) => e.data.reasonKind === "silent_hang_failover")).toBe(true);
+				expect(res.finalText).toBe("deep thought complete!");
+				const turnEv = storeHang.events("run-rsi16-think", { types: ["agent.turn"] })[0];
+				expect(typeof turnEv?.data.firstActivityMs).toBe("number");
+				expect(Number(turnEv?.data.firstActivityMs)).toBeGreaterThanOrEqual(50);
+				expect(Number(turnEv?.data.execMs)).toBeGreaterThanOrEqual(90);
 				await h.close();
 			} finally {
 				await osHang.dispose();
@@ -1183,11 +1113,11 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 		}
 	});
 
-	it("RSI-18: EvolutionArchiveService breaks tied accepted scores by directorPreferred > explicit report > crossover > verificationLevel (never overwriting explicit wins with passive fallbacks)", () => {
+	it("RSI-18e: EvolutionArchiveService preserves earliest verified incumbent on tied scores unless strictly outscored or promoted by Director/Adjudicator", () => {
 		const archive = new EvolutionArchiveService();
 		const f1 = archive.launchFamily({ directorAgentId: "dir", name: "fam-a", hypothesis: "h1", nicheTag: "a", depth: 1 });
 		const f2 = archive.launchFamily({ directorAgentId: "dir", name: "fam-b", hypothesis: "h2", nicheTag: "b", depth: 1 });
-		const mkFinding = (id: string, level: "exact_check" | "empirical" | "hypothesis" = "empirical"): any => ({
+		const mkFinding = (id: string, createdAt: number, level: "exact_check" | "empirical" | "hypothesis" = "empirical"): any => ({
 			id,
 			runId: "r-tie",
 			authorAgentId: "w",
@@ -1195,58 +1125,45 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 			summary: id,
 			level,
 			status: "accepted",
-			score: 1.0,
+			score: 0.25,
 			confidence: 0.95,
-			submissions: [{ revision: 1, at: Date.now() }],
+			submissions: [{ revision: 1, at: createdAt }],
 			rounds: [],
-			createdAt: Date.now(),
-			updatedAt: Date.now(),
+			createdAt,
+			updatedAt: createdAt,
 		});
-		// 1. Explicit worker report arrives FIRST
+		const t0 = Date.now() - 10_000;
+		// 1. Earlier verified incumbent arrives FIRST (even if salvaged or raw seed)
 		archive.recordCandidate({
-			finding: mkFinding("fnd-explicit-good", "empirical"),
+			finding: mkFinding("fnd-incumbent-pass", t0, "empirical"),
 			familyId: f1.id,
 			branch: "br-1",
 			commitSha: "c1",
 			treeSha: "tree-1",
 			operator: "seed",
-			diffStat: "raft_kv/node.py | 120 +++",
-			summary: "Explicit complete Raft implementation",
-			explicitlyReported: true,
+			diffStat: "wal.py | 120 +++",
+			summary: "Earlier passing incumbent",
+			explicitlyReported: false,
 		});
-		// 2. Passive exit auto-fallback arrives LATER with same public score 1.0
+		// 2. Later challenger arrives with SAME coarse public score 0.25 (even if explicit or exact_check)
 		archive.recordCandidate({
-			finding: mkFinding("fnd-passive-fallback", "empirical"),
+			finding: mkFinding("fnd-late-challenger", t0 + 5_000, "exact_check"),
 			familyId: f2.id,
 			branch: "br-2",
 			commitSha: "c2",
 			treeSha: "tree-2",
-			operator: "seed",
-			diffStat: "raft_kv/node.py | 90 +++",
-			summary: "Passive timeout fallback",
-			explicitlyReported: false,
-		});
-		// Must STILL pick the explicit worker report, NOT the newer passive fallback!
-		expect(archive.bestElite()?.findingId).toBe("fnd-explicit-good");
-		expect(archive.tiedTopElites().map((e) => e.findingId)).toEqual(["fnd-explicit-good", "fnd-passive-fallback"]);
-
-		// 3. Explicit crossover child with same score beats raw seed
-		archive.recordCandidate({
-			finding: mkFinding("fnd-crossover", "empirical"),
-			familyId: f1.id,
-			branch: "br-3",
-			commitSha: "c3",
-			treeSha: "tree-3",
 			operator: "crossover",
-			diffStat: "raft_kv/node.py | 140 +++",
-			summary: "Combined crossover",
+			diffStat: "wal.py | 90 +++",
+			summary: "Later challenger with same public score",
 			explicitlyReported: true,
 		});
-		expect(archive.bestElite()?.findingId).toBe("fnd-crossover");
+		// Must preserve earlier verified incumbent until adjudicated (no silent recency/flag overwrite!)
+		expect(archive.bestElite()?.findingId).toBe("fnd-incumbent-pass");
+		expect(archive.tiedTopElites().map((e) => e.findingId)).toEqual(["fnd-incumbent-pass", "fnd-late-challenger"]);
 
-		// 4. Explicit Director nomination (`evo_nominate` / adjudicator) crowns its chosen winner
-		archive.preferElite("fnd-explicit-good");
-		expect(archive.bestElite()?.findingId).toBe("fnd-explicit-good");
+		// 3. Explicit Director nomination / Closeout Adjudicator (`preferElite`) crowns its chosen winner
+		archive.preferElite("fnd-late-challenger");
+		expect(archive.bestElite()?.findingId).toBe("fnd-late-challenger");
 		expect(archive.bestElite()?.directorPreferred).toBe(true);
 	});
 });

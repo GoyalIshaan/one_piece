@@ -451,6 +451,14 @@ export const terminalBenchTask: EvalTask = {
 			"utf8",
 		);
 
+		const imageId = (tag: string) => execFileSync("docker", ["image", "inspect", "--format", "{{.Id}}", tag], {
+			encoding: "utf8",
+			timeout: 5_000,
+		}).trim();
+		const environmentImageId = imageId(spec.environmentImage);
+		const verifierImageId = spec.verifierImage === spec.environmentImage ? environmentImageId : imageId(spec.verifierImage);
+		const testsDir = join(spec.taskDir, "tests");
+
 		return {
 			taskId: "terminal-bench",
 			seed,
@@ -462,8 +470,8 @@ export const terminalBenchTask: EvalTask = {
 			allowDockerSocket: true,
 			goal: `Solve Terminal-Bench task "${spec.taskName}" per INSTRUCTION.md. Verify your changes inside the official container using ./.eval-exec and commit clean edits.`,
 			rubric: `Official Harbor / Terminal-Bench verifier (${spec.verifierImage}): /tests/test.sh must write reward=1 to /logs/verifier/reward.txt.`,
-			fixtureSha256: sha256Text(`${spec.taskName}:${instrMd}:${sha256Dir(workDir)}`),
-			graderSha256: sha256Dir(hiddenDir),
+			fixtureSha256: sha256Text(`${spec.taskName}:${instrMd}:${sha256Dir(workDir)}:${environmentImageId}`),
+			graderSha256: sha256Text(`${sha256Dir(hiddenDir)}:${verifierImageId}:${existsSync(testsDir) ? sha256Dir(testsDir) : ""}`),
 			sandboxProfile: "eval-offline",
 		};
 	},

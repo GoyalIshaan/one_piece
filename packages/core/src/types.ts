@@ -95,6 +95,8 @@ interface AgentFields {
 	parentAgentId?: string;
 	/** Subtree root identifier used to scope Board v2 epistemic digests cleanly at high parallelism. */
 	subtreeId?: string;
+	/** Default Board v3 channel assigned to this agent (e.g. "swarm" or "team-<subtreeId>"). */
+	boardChannel?: string;
 	/** Recursive depth in the Planner/Worker search forest (0 = root). */
 	depth?: number;
 	taskId?: string;
@@ -171,6 +173,12 @@ export interface BoardPost {
 	visibility?: BoardVisibility;
 	authorAgentId: string;
 	authorHandle?: string;
+	/** Resolved recipient agent IDs for explicit direct messages (`to`). */
+	toAgentIds?: string[];
+	/** Resolved agent IDs mentioned via `@handle` / `@agentId` in this post. */
+	mentions?: string[];
+	/** True when posted as an explicit DM (`to` specified without a public channel). */
+	isDm?: boolean;
 	summary: string;
 	body: string;
 	references?: BoardReference[];
@@ -216,7 +224,7 @@ export interface EvolutionFamilyFields {
 
 export type EvolutionFamilyRecord = EvolutionFamilyFields & EvolutionFamilyPhase;
 
-export type EvolutionOperator = "seed" | "mutate" | "crossover" | "subdirector";
+export type EvolutionOperator = "seed" | "mutate" | "crossover" | "subtopology";
 
 export interface EvolutionEliteRecord {
 	readonly findingId: string;

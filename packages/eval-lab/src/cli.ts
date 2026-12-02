@@ -80,8 +80,9 @@ async function main(): Promise<void> {
 				"  chaos                                Run the zero-token Real-OS chaos, concurrency & security red-team suite",
 				"  verify [--skip-typecheck] [--out <cert.json>]  Run full Harness Verification Gate & emit Health Certificate",
 				"  run --task <id> [--rungs solo,silent_bon,swarm] [--topology pull-refinery] [--topologies a,b] [--n 2] [--seeds 1..5]",
-				"      [--budget-tokens 120000] [--wall-ms 300000] [--budget-mode tokens|wall_clock] [--opt key=val]",
-				"      [--no-field-guide] [--no-semantic-repair] [--out <dir>] [--adapter mock:reference|mock:starter|v2] [--drivers codex,gemini,grok]",
+				"      [--budget-tokens 120000] [--wall-ms 300000] [--active-ms 300000] [--worker-timeout-ms 180000] [--budget-mode tokens|active_runtime|wall_clock] [--opt key=val]",
+				"      [--no-field-guide] [--no-semantic-repair] [--out <dir>] [--adapter mock:reference|mock:starter|v2]",
+				"      [--drivers codex,gemini,grok-acp[:model],grok-cli[:model]] [--deny-read <path> ...]",
 				"  correlate --dirs <dir1,dir2,...> [--out <report.md>]  Compute proxy-to-long-horizon rank correlations",
 				"  ledger <backfill|ingest|status> [--root <dir>] [--dir <campaignDir>] [--gen <id>] [--label <name>] [--ledger <db>] [--index]",
 				"  index [--ledger <db>] [--gen <id>] [--task <id>] [--only-suboptimal] [--probes a,b] [--no-jev] [--limit <N>] [--concurrency 4]",
@@ -184,6 +185,8 @@ async function main(): Promise<void> {
 		const budgetTokens = Number(parseFlag(rest, "--budget-tokens") ?? 120_000);
 		const wallMsRaw = parseFlag(rest, "--wall-ms");
 		const wallClockMs = wallMsRaw !== undefined ? Number(wallMsRaw) : undefined;
+		const activeMsRaw = parseFlag(rest, "--active-ms");
+		const activeRuntimeMs = activeMsRaw !== undefined ? Number(activeMsRaw) : undefined;
 		const budgetMode = (parseFlag(rest, "--budget-mode") ?? "tokens") as BudgetMode;
 		const adapterArg = parseFlag(rest, "--adapter") ?? "mock:starter";
 		const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -250,9 +253,14 @@ async function main(): Promise<void> {
 			adapter,
 			arms,
 			seeds,
-			budget: { tokens: budgetTokens, ...(wallClockMs !== undefined ? { wallClockMs } : {}) },
+			budget: {
+				tokens: budgetTokens,
+				...(wallClockMs !== undefined ? { wallClockMs } : {}),
+				...(activeRuntimeMs !== undefined ? { activeRuntimeMs } : {}),
+			},
 			budgetMode,
 			taskOptions: parseOptions(rest),
+			deniedReadPaths: rest.flatMap((arg, i) => arg === "--deny-read" && rest[i + 1] ? [resolve(rest[i + 1]!)] : []),
 			outDir,
 			repoRoot: REPO_ROOT,
 			log: (line) => console.log(line),

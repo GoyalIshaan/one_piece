@@ -72,10 +72,31 @@ function parseResetTimestamp(text: string): number | undefined {
 	return undefined;
 }
 
+const LOOPBACK_NO_PROXY_HOSTS = ["127.0.0.1", "localhost", "::1"] as const;
+
+function mergeLoopbackNoProxy(existing: string | undefined): string {
+	const entries = (existing ?? "")
+		.split(",")
+		.map((s) => s.trim())
+		.filter(Boolean);
+	const seen = new Set(entries.map((s) => s.toLowerCase()));
+	for (const host of LOOPBACK_NO_PROXY_HOSTS) {
+		if (!seen.has(host)) {
+			entries.push(host);
+			seen.add(host);
+		}
+	}
+	return entries.join(",");
+}
+
 /** Build a clean env for CLI subprocesses, stripping API keys when subscriptionMode is enabled. */
 export function buildCliEnv(stripKeys: readonly string[], extra: Record<string, string> = {}): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { ...process.env, PYTHONDONTWRITEBYTECODE: "1", ...extra };
 	for (const key of stripKeys) delete env[key];
+	// Always bypass HTTP(S)_PROXY for loopback so local McpBusServer (127.0.0.1) handshakes never hit a proxy.
+	const mergedNoProxy = mergeLoopbackNoProxy(env.NO_PROXY ?? env.no_proxy);
+	env.NO_PROXY = mergedNoProxy;
+	env.no_proxy = mergedNoProxy;
 	return env;
 }
 

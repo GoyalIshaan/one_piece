@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+	EventBus,
+	Redactor,
 	type DriverCapabilities,
 	type FindingVerifier,
 	type WorkerDriver,
@@ -19,9 +21,9 @@ class MockWorkerDriver implements WorkerDriver {
 	readonly id: string;
 	readonly kind = "codex-exec" as const;
 	readonly capabilities: DriverCapabilities = { supportsSteer: false, supportsResume: true, supportsOutputSchema: true, supportsMcpHttp: true };
-	private readonly handler: (spec: WorkerSpawnSpec, prompt: string, turn: number) => Promise<WorkerTurnResult>;
+	private readonly handler: (spec: WorkerSpawnSpec, prompt: string, turn: number, signal?: AbortSignal) => Promise<WorkerTurnResult>;
 
-	constructor(id: string, handler: (spec: WorkerSpawnSpec, prompt: string, turn: number) => Promise<WorkerTurnResult>) {
+	constructor(id: string, handler: (spec: WorkerSpawnSpec, prompt: string, turn: number, signal?: AbortSignal) => Promise<WorkerTurnResult>) {
 		this.id = id;
 		this.handler = handler;
 	}
@@ -37,9 +39,9 @@ class MockWorkerDriver implements WorkerDriver {
 		return {
 			driverId: id,
 			sessionId: `${id}-${spec.agentId}`,
-			async runTurn(prompt) {
+			async runTurn(prompt, opts) {
 				turn += 1;
-				return handler(spec, prompt, turn);
+				return handler(spec, prompt, turn, opts?.signal);
 			},
 			async close() {},
 		};
@@ -115,7 +117,7 @@ describe("SwarmOS v2 core, failover, triggers, closeout, and all 5 native topolo
 		}
 	});
 
-	it("automatically fails over worktree with .swarm/HANDOFF.md when Driver A hits Class 2 quota cap", async () => {
+	it.each([false, true])("fails over when Driver A hits a quota cap (readOnly=%s)", async (readOnly) => {
 		const dir = mkdtempSync(join(tmpdir(), "op-failover-"));
 		try {
 			const seed = join(dir, "seed");
@@ -124,7 +126,7 @@ describe("SwarmOS v2 core, failover, triggers, closeout, and all 5 native topolo
 
 			const store = new SqliteStore(":memory:");
 			const failingDriver = new MockWorkerDriver("grok", async (spec) => {
-				writeFileSync(join(spec.workspace, "wip.txt"), "partial progress from grok\n", "utf8");
+				if (!readOnly) writeFileSync(join(spec.workspace, "wip.txt"), "partial progress from grok\n", "utf8");
 				return {
 					status: "rate_limited",
 					finalText: "",
@@ -133,10 +135,14 @@ describe("SwarmOS v2 core, failover, triggers, closeout, and all 5 native topolo
 				};
 			});
 			const backupDriver = new MockWorkerDriver("gemini", async (spec, prompt) => {
-				expect(prompt).toContain(".swarm/HANDOFF.md");
-				expect(existsSync(join(spec.workspace, ".swarm", "HANDOFF.md"))).toBe(true);
-				expect(readFileSync(join(spec.workspace, "wip.txt"), "utf8")).toContain("partial progress from grok");
-				writeFileSync(join(spec.workspace, "done.txt"), "finished by gemini\n", "utf8");
+				if (readOnly) {
+					expect(prompt).toBe("Implement feature X");
+					expect(existsSync(join(spec.workspace, ".swarm", "HANDOFF.md"))).toBe(false);
+				} else {
+					expect(prompt).toContain(".swarm/HANDOFF.md");
+					expect(existsSync(join(spec.workspace, ".swarm", "HANDOFF.md"))).toBe(true);
+					expect(readFileSync(join(spec.workspace, "wip.txt"), "utf8")).toContain("partial progress from grok");
+				}
 				return { status: "completed", finalText: "Completed after seamless handoff" };
 			});
 
@@ -158,7 +164,7 @@ describe("SwarmOS v2 core, failover, triggers, closeout, and all 5 native topolo
 			});
 
 			try {
-				const worker = await os.spawnWorker({ role: "worker", preferredDriverId: "grok" });
+				const worker = await os.spawnWorker({ role: "worker", preferredDriverId: "grok", readOnly });
 				const res = await worker.runTurn("Implement feature X");
 				expect(res.status).toBe("completed");
 				expect(res.finalText).toContain("seamless handoff");
@@ -173,6 +179,80 @@ describe("SwarmOS v2 core, failover, triggers, closeout, and all 5 native topolo
 			}
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("cancels simultaneous work at the token limit and rejects later turns without losing charges", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "op-token-cap-"));
+		const store = new SqliteStore(":memory:");
+		const workspace = join(dir, "seed");
+		mkdirSync(workspace, { recursive: true });
+		writeFileSync(join(workspace, "code.txt"), "starter");
+		const ready = Promise.withResolvers<void>();
+		const turns: string[] = [];
+		const driver = new MockWorkerDriver("budget", async (_spec, prompt, _turn, signal) => {
+			turns.push(prompt);
+			if (prompt === "wait") {
+				const stopped = Promise.withResolvers<void>();
+				signal!.addEventListener("abort", () => stopped.resolve(), { once: true });
+				ready.resolve();
+				await stopped.promise;
+				return { status: "interrupted", finalText: "", usage: { totalTokens: 5 } };
+			}
+			return { status: "completed", finalText: "done", usage: { totalTokens: 12 } };
+		});
+		const router = new DriverQuotaRouter({
+			drivers: [{ driver, config: { id: driver.id, kind: driver.kind, maxConcurrent: 2 } }],
+			roles: { default: [driver.id] },
+		});
+		const os = await SwarmOS.create({
+			runDir: join(dir, "run"), workspace, topology: "single",
+			goal: { title: "Token cap", text: "Exercise budget cancellation" },
+			budget: { tokens: 10 }, store, router,
+		});
+		try {
+			const waiting = await os.spawnWorker({ role: "worker" });
+			const charging = await os.spawnWorker({ role: "worker" });
+			const inFlight = waiting.runTurn("wait");
+			await ready.promise;
+			await charging.runTurn("charge");
+			expect((await inFlight).status).toBe("interrupted");
+			expect((await charging.runTurn("must not dispatch")).status).toBe("interrupted");
+			expect(turns).toEqual(["wait", "charge"]);
+			expect(os.run().spent.tokens).toBe(17);
+			expect(store.events(os.runId, { types: ["run.closing"] })).toHaveLength(1);
+		} finally {
+			await os.dispose();
+			store.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("shares provider permits across runs without writing into a finished run's trace", async () => {
+		const driver = new MockWorkerDriver("shared", async () => ({ status: "completed", finalText: "" }));
+		const router = new DriverQuotaRouter({
+			drivers: [{ driver, config: { id: driver.id, kind: driver.kind, maxConcurrent: 1 } }],
+			roles: { default: [driver.id] },
+		});
+		const firstStore = new SqliteStore(":memory:");
+		const secondStore = new SqliteStore(":memory:");
+		try {
+			const first = router.forRun();
+			const second = router.forRun();
+			first.attachBus!(new EventBus(firstStore, new Redactor()), "first");
+			second.attachBus!(new EventBus(secondStore, new Redactor()), "second");
+			const permit = await first.acquireForRole("worker");
+			const waiting = second.acquireForRole("worker");
+			expect(second.status()[0]?.waiting).toBe(1);
+			permit.release();
+			(await waiting).release();
+			first.reportQuotaError(driver.id, { kind: "window_exhausted", raw: "5-hour usage limit reached" });
+			expect(firstStore.events("first", { types: ["quota.cooldown"] })).toHaveLength(1);
+			expect(secondStore.events("second", { types: ["quota.cooldown"] })).toHaveLength(0);
+			expect(second.status()[0]?.state).toBe("cooldown");
+		} finally {
+			firstStore.close();
+			secondStore.close();
 		}
 	});
 

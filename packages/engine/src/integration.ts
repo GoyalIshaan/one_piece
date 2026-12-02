@@ -154,12 +154,14 @@ export class IntegrationPipeline implements IntegrationService {
 				let repCommitSha: string | undefined;
 				let addedBranches: string[] = [];
 
-				if (input.enableSemanticRepair !== false && !input.signal.aborted) {
+				const repairSignal = input.closeoutSignal ?? this.os.closeoutSignal ?? input.signal;
+				if (input.enableSemanticRepair !== false && !repairSignal.aborted) {
 					const repairer = await this.os.spawnWorker({
 						role: "integrator",
 						handle: "semantic-integrator",
 						baseRef: merged.commitSha,
 						canSpawn: false,
+						allowDuringCloseout: true,
 						cacheKeyPrefix: `${cachePrefix}-semantic-repair`,
 						toolScope: {
 							board: "read",
@@ -190,7 +192,7 @@ export class IntegrationPipeline implements IntegrationService {
 							"",
 							"Fix the cross-feature interaction in your workspace while keeping both existing trunk features and the new changes working.",
 						].join("\n");
-						const repRes = await repairer.runTurn(repairPrompt, { signal: input.signal });
+						const repRes = await repairer.runTurn(repairPrompt, { signal: repairSignal });
 						const repWip = repRes.workspaceSnapshot?.wipSha ?? this.os.worktrees.commitWip(repairer.workspace, `${actorName}-semantic-repair(${input.task?.id ?? input.label})`);
 						const repHead = repRes.workspaceSnapshot?.headSha ?? this.os.worktrees.headSha(repairer.workspace);
 						const repChanged = Boolean(repRes.workspaceSnapshot?.hasEdits) || Boolean(repWip) || (Boolean(repHead) && repHead !== merged.commitSha);
@@ -319,12 +321,14 @@ export class IntegrationPipeline implements IntegrationService {
 		const conflictFiles = merged.conflictFiles;
 		this.recordConflictHotspots(conflictFiles, actorName);
 
-		if (input.enableConflictResolution !== false && conflictFiles.length > 0 && !input.signal.aborted) {
+		const resolveSignal = input.closeoutSignal ?? this.os.closeoutSignal ?? input.signal;
+		if (input.enableConflictResolution !== false && conflictFiles.length > 0 && !resolveSignal.aborted) {
 			const preview = this.os.worktrees.mergePreviewDiff(input.branch);
 			const resolver = await this.os.spawnWorker({
 				role: "integrator",
 				baseRef: prevGreenSha,
 				canSpawn: false,
+				allowDuringCloseout: true,
 				cacheKeyPrefix: `${cachePrefix}-resolver`,
 				toolScope: {
 					board: "read",
@@ -362,7 +366,7 @@ export class IntegrationPipeline implements IntegrationService {
 					"",
 					"Edit the workspace files cleanly so both trunk and incoming changes work together, then exit.",
 				].join("\n");
-				const resolveRes = await resolver.runTurn(resolvePrompt, { signal: input.signal });
+				const resolveRes = await resolver.runTurn(resolvePrompt, { signal: resolveSignal });
 				const resolverWip = resolveRes.workspaceSnapshot?.wipSha ?? this.os.worktrees.commitWip(resolver.workspace, `${actorName}-resolve(${input.task?.id ?? input.label})`);
 				const resolvedHead = resolveRes.workspaceSnapshot?.headSha ?? this.os.worktrees.headSha(resolver.workspace);
 				const resolverMadeChanges = Boolean(resolveRes.workspaceSnapshot?.hasEdits) || Boolean(resolverWip) || (Boolean(resolvedHead) && resolvedHead !== prevGreenSha);
@@ -530,7 +534,8 @@ export class IntegrationPipeline implements IntegrationService {
 				isOsActor: true,
 			});
 
-			if (input.enableConflictResolution !== false && merged.conflictFiles.length > 0 && !input.signal.aborted) {
+			const resolveSignal = input.closeoutSignal ?? this.os.closeoutSignal ?? input.signal;
+			if (input.enableConflictResolution !== false && merged.conflictFiles.length > 0 && !resolveSignal.aborted) {
 				const preview = this.os.worktrees.mergePreviewDiff(cand.branch);
 				const baseBeforeResolve = this.bestGreenSha;
 				const resolver = await this.os.spawnWorker({
@@ -538,6 +543,7 @@ export class IntegrationPipeline implements IntegrationService {
 					handle: `${input.actorName}-resolver`,
 					baseRef: baseBeforeResolve,
 					canSpawn: false,
+					allowDuringCloseout: true,
 					cacheKeyPrefix: `${input.cachePrefix}-resolver`,
 					toolScope: {
 						board: "read",
@@ -562,7 +568,7 @@ export class IntegrationPipeline implements IntegrationService {
 						`## Incoming ${cand.handle} diff (${preview.baseSha.slice(0, 8)}..${cand.branch})\n\`\`\`diff\n${preview.branchDiff.slice(0, 8000)}\n\`\`\``,
 						"Reconcile both sides cleanly in your workspace, verify tests, and exit.",
 					].join("\n\n");
-					const res = await resolver.runTurn(resolvePrompt, { signal: input.signal });
+					const res = await resolver.runTurn(resolvePrompt, { signal: resolveSignal });
 					const wipSha = res.workspaceSnapshot?.wipSha ?? this.os.worktrees.commitWip(resolver.workspace, `${input.actorName}-resolve(${cand.handle})`);
 					const headAfter = res.workspaceSnapshot?.headSha ?? this.os.worktrees.headSha(resolver.workspace);
 					const madeChanges = Boolean(res.workspaceSnapshot?.hasEdits) || Boolean(wipSha) || (Boolean(headAfter) && headAfter !== baseBeforeResolve);
@@ -605,7 +611,8 @@ export class IntegrationPipeline implements IntegrationService {
 			);
 			this.ratchet = transitionTrunkRatchet(this.ratchet, { sha: this.bestGreenSha, finding: trunkFinding });
 
-			if (input.enableSemanticRepair && this.os.trust.verifier && trunkFinding.status !== "accepted" && !input.signal.aborted) {
+			const repairSignal = input.closeoutSignal ?? this.os.closeoutSignal ?? input.signal;
+			if (input.enableSemanticRepair && this.os.trust.verifier && trunkFinding.status !== "accepted" && !repairSignal.aborted) {
 				const failReason = trunkFinding.rounds.at(-1)?.message ?? "Executable verifier rejected assembled trunk";
 				const repaired = await this.runCompletionPass({
 					goal: input.goal,
@@ -662,6 +669,7 @@ export class IntegrationPipeline implements IntegrationService {
 			handle: input.handle,
 			baseRef: prevSha,
 			canSpawn: false,
+			allowDuringCloseout: true,
 			cacheKeyPrefix: input.cachePrefix,
 			toolScope: {
 				board: "read",
@@ -692,7 +700,8 @@ export class IntegrationPipeline implements IntegrationService {
 				"Diagnose, complete any missing requirements, fix cross-module interference, verify locally, and exit cleanly.",
 			].filter(Boolean).join("\n\n");
 
-			const repRes = await repairer.runTurn(prompt, { signal: input.signal });
+			const completionSignal = input.closeoutSignal ?? this.os.closeoutSignal ?? input.signal;
+			const repRes = await repairer.runTurn(prompt, { signal: completionSignal });
 			const wipSha = repRes.workspaceSnapshot?.wipSha ?? this.os.worktrees.commitWip(repairer.workspace, `${input.handle}-repair`);
 			const headAfter = repRes.workspaceSnapshot?.headSha ?? this.os.worktrees.headSha(repairer.workspace);
 			const madeChanges = Boolean(repRes.workspaceSnapshot?.hasEdits) || Boolean(wipSha) || (Boolean(headAfter) && headAfter !== prevSha);
