@@ -1,9 +1,10 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
+	clampReasoningEffort,
 	type DriverCapabilities,
 	type DriverConfig,
 	type DriverHealth,
@@ -15,6 +16,151 @@ import {
 } from "@one-piece/core";
 import { buildCliEnv, classifyQuotaError, probeCliBinary } from "./classify.ts";
 import { bindTurnCancellation, killProcessTreeNow } from "./supervisor.ts";
+
+const NETWORK_OFF_PERM_RE =
+	/\b(web_?search|search_?web|web_?fetch|curl|wget|gh\s|git\s+(?:fetch|pull|clone|ls-remote)|urllib|http\.client|requests\.(?:get|post|request)|httpx|aiohttp)\b|https?:\/\//i;
+
+const READ_ONLY_BINS = new Set([
+	"ls", "find", "rg", "grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "tree", "pwd", "stat", "file", "sort", "uniq", "cut", "tr", "echo", "dirname", "basename", "which",
+]);
+
+const READ_ONLY_GIT_SUBS = new Set([
+	"status", "ls-files", "grep", "log", "show", "diff", "rev-parse", "branch", "tag", "ls-tree", "describe",
+]);
+
+/** Split a shell command on unquoted control operators (`&&`, `||`, `|`, `;`) while ignoring operators inside quotes or regex escapes. */
+function splitUnquotedShellSegments(cmd: string): string[] {
+	const segments: string[] = [];
+	let cur = "";
+	let quote: "'" | '"' | null = null;
+	let escaped = false;
+	for (let i = 0; i < cmd.length; i++) {
+		const ch = cmd[i]!;
+		if (escaped) {
+			cur += ch;
+			escaped = false;
+			continue;
+		}
+		if (quote === "'") {
+			if (ch === "'") quote = null;
+			cur += ch;
+			continue;
+		}
+		if (ch === "\\") {
+			cur += ch;
+			escaped = true;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === '"') quote = null;
+			cur += ch;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			cur += ch;
+			continue;
+		}
+		const two = cmd.slice(i, i + 2);
+		if (two === "&&" || two === "||") {
+			if (cur.trim()) segments.push(cur.trim());
+			cur = "";
+			i += 1;
+			continue;
+		}
+		if (ch === "|" || ch === ";") {
+			if (cur.trim()) segments.push(cur.trim());
+			cur = "";
+			continue;
+		}
+		cur += ch;
+	}
+	if (cur.trim()) segments.push(cur.trim());
+	return segments;
+}
+
+/** Strip quoted string bodies so redirection/subshell checks only inspect unquoted shell syntax (except `$()` inside double quotes). */
+function hasUnsafeShellSyntax(cmd: string): boolean {
+	let quote: "'" | '"' | null = null;
+	let escaped = false;
+	for (let i = 0; i < cmd.length; i++) {
+		const ch = cmd[i]!;
+		if (escaped) {
+			escaped = false;
+			continue;
+		}
+		if (quote === "'") {
+			if (ch === "'") quote = null;
+			continue;
+		}
+		if (ch === "\\") {
+			escaped = true;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === '"') quote = null;
+			else if (ch === "`" || (ch === "$" && cmd[i + 1] === "(")) return true;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			continue;
+		}
+		if (ch === ">" || ch === "<" || ch === "`" || (ch === "$" && cmd[i + 1] === "(")) return true;
+	}
+	return false;
+}
+
+/** Returns true iff a shell command string performs strictly read-only local inspection with no writes or network I/O. */
+export function isSafeReadOnlyCommand(command: string): boolean {
+	const trimmed = command.trim();
+	if (!trimmed) return false;
+	const withoutSafeStderr = trimmed.replace(/\b2\s*>\s*(?:\/dev\/null|&1)\b/g, "");
+	if (hasUnsafeShellSyntax(withoutSafeStderr)) return false;
+	if (NETWORK_OFF_PERM_RE.test(withoutSafeStderr)) return false;
+
+	const segments = splitUnquotedShellSegments(withoutSafeStderr);
+	if (!segments.length) return false;
+
+	for (const seg of segments) {
+		const tokens = seg.split(/\s+/).filter(Boolean);
+		if (!tokens.length) return false;
+		const bin = tokens[0]!.replace(/^.*\//, "");
+		if (bin === "git") {
+			let idx = 1;
+			while (idx < tokens.length && tokens[idx]!.startsWith("-")) {
+				const flag = tokens[idx]!;
+				idx += flag === "-C" || flag === "-c" ? 2 : 1;
+			}
+			const sub = tokens[idx];
+			if (!sub || !READ_ONLY_GIT_SUBS.has(sub)) return false;
+			continue;
+		}
+		if (!READ_ONLY_BINS.has(bin)) return false;
+		if (bin === "find" && tokens.some((t) => /^-(delete|exec|execdir|ok|okdir|fprint|fls)/.test(t))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/** Evaluate an ACP `session/request_permission` payload against worker `readOnly` and `networkOff` constraints. */
+export function shouldAllowAgyPermission(
+	params: any,
+	policy: { readOnly?: boolean; networkOff?: boolean },
+): boolean {
+	const permText = policy.networkOff ? JSON.stringify(params ?? "") : "";
+	if (policy.networkOff && NETWORK_OFF_PERM_RE.test(permText)) return false;
+	if (!policy.readOnly) return true;
+	const tc = params?.toolCall ?? {};
+	const kind = String(tc.kind ?? "").toLowerCase();
+	if (kind === "read" || kind === "search") return true;
+	if (kind === "execute") {
+		const cmd = String(tc.rawInput?.CommandLine ?? tc.args?.CommandLine ?? tc.rawInput?.command ?? tc.args?.command ?? tc.title ?? "");
+		return isSafeReadOnlyCommand(cmd);
+	}
+	return false;
+}
 
 /**
  * Antigravity CLI (`agy`) native ACP JSON-RPC 2.0 driver.
@@ -69,12 +215,21 @@ export class AgyAcpDriver implements WorkerDriver {
 
 		let nextId = 1;
 		const pending = new Map<number, { resolve: (val: any) => void; reject: (err: Error) => void }>();
+		let transportError: Error | undefined;
+		const failTransport = (error: Error): void => {
+			if (transportError) return;
+			transportError = error;
+			for (const waiter of pending.values()) waiter.reject(error);
+			pending.clear();
+		};
+		child.stdin?.on("error", failTransport);
+		child.once("error", failTransport);
 		let stderr = "";
 		let acpSessionId: string | undefined = spec.resumeSessionId;
 		let resolvedModel: string | undefined = spec.model ?? this.config.model;
 		type AgySessionState =
 			| { readonly kind: "idle" }
-			| { readonly kind: "running"; readonly chunks: string[] }
+			| { readonly kind: "running"; readonly chunks: string[]; streamedTotalTokens: number }
 			| { readonly kind: "closed" };
 		let sessionState: AgySessionState = { kind: "idle" };
 		const resetToIdle = (): void => {
@@ -89,15 +244,23 @@ export class AgyAcpDriver implements WorkerDriver {
 			return false;
 		};
 
+		const writeMessage = (message: object): void => {
+			if (transportError) return;
+			if (!child.stdin?.writable || child.killed) {
+				failTransport(new Error("agy acp stdin closed"));
+				return;
+			}
+			child.stdin.write(`${JSON.stringify(message)}\n`, (error) => {
+				if (error) failTransport(error);
+			});
+		};
+
 		const sendRpc = (method: string, params: Record<string, unknown>): Promise<any> =>
 			new Promise((resolve, reject) => {
-				if (!child.stdin || child.killed) {
-					reject(new Error("agy acp stdin closed"));
-					return;
-				}
+				if (transportError) return reject(transportError);
 				const id = nextId++;
 				pending.set(id, { resolve, reject });
-				child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+				writeMessage({ jsonrpc: "2.0", id, method, params });
 			});
 
 		const normalizeTool = (update: any): { name: string; isMcp: boolean; fallbackArgs?: string } => {
@@ -142,20 +305,32 @@ export class AgyAcpDriver implements WorkerDriver {
 			}
 			if (msg.id !== undefined && msg.method === "session/request_permission") {
 				const allowOpt = (msg.params?.options ?? []).find((o: any) => o.kind === "allow_once" || o.kind === "allow_always");
-				const outcome = spec.readOnly ? { outcome: "cancelled" } : { outcome: "selected", optionId: allowOpt?.optionId ?? "allow" };
-				child.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { outcome } })}\n`);
+				const rejectOpt = (msg.params?.options ?? []).find((o: any) => o.kind === "reject_once" || o.kind === "reject_always");
+				const allowed = shouldAllowAgyPermission(msg.params, { readOnly: spec.readOnly, networkOff: spec.networkOff });
+				const outcome = allowed
+					? { outcome: "selected", optionId: allowOpt?.optionId ?? "allow" }
+					: (rejectOpt ? { outcome: "selected", optionId: rejectOpt.optionId } : { outcome: "cancelled" });
+				writeMessage({ jsonrpc: "2.0", id: msg.id, result: { outcome } });
 				return;
 			}
 			if (msg.method === "session/update") {
 				const update = msg.params?.update ?? msg.params;
-				if (update?.sessionUpdate === "agent_message_chunk" && typeof update.content?.text === "string") {
+				if (update?.sessionUpdate === "usage_update") {
+					const used = Number(update.used ?? 0) || 0;
+					if (used > 0 && sessionState.kind === "running") {
+						sessionState.streamedTotalTokens += used;
+					}
+					spec.onActivity?.({ type: "heartbeat", kind: "usage" });
+				} else if (update?.sessionUpdate === "agent_thought_chunk") {
+					spec.onActivity?.({ type: "heartbeat", kind: "thought" });
+				} else if (update?.sessionUpdate === "agent_message_chunk" && typeof update.content?.text === "string") {
 					if (sessionState.kind === "running") sessionState.chunks.push(update.content.text);
 					spec.onActivity?.({ type: "text", delta: update.content.text });
 				} else if (update?.sessionUpdate === "tool_call") {
 					const norm = normalizeTool(update);
 					const argsRaw = update.rawInput ?? update.arguments ?? update.input;
 					const argsPreview = argsRaw !== undefined
-						? (typeof argsRaw === "string" ? argsRaw : JSON.stringify(argsRaw)).slice(0, 240)
+						? (typeof argsRaw === "string" ? argsRaw : JSON.stringify(argsRaw)).slice(0, 1024)
 						: norm.fallbackArgs;
 					spec.onActivity?.({ type: "tool_call", name: norm.name, argsPreview, isMcp: norm.isMcp });
 				} else if (update?.sessionUpdate === "tool_call_update" && (update.status === "completed" || update.status === "failed")) {
@@ -180,9 +355,7 @@ export class AgyAcpDriver implements WorkerDriver {
 		});
 
 		child.on("close", (code) => {
-			const err = new Error(stderr.trim() || `agy acp exited ${code ?? "null"}`);
-			for (const waiter of pending.values()) waiter.reject(err);
-			pending.clear();
+			failTransport(new Error(stderr.trim() || `agy acp exited ${code ?? "null"}`));
 		});
 
 		try {
@@ -204,16 +377,30 @@ export class AgyAcpDriver implements WorkerDriver {
 			}
 			acpSessionId = String(created?.sessionId ?? acpSessionId ?? "");
 			const defaultModel = created?.models?.currentModelId ?? created?.models?.availableModels?.[0]?.modelId;
-			if (!resolvedModel && typeof defaultModel === "string" && defaultModel) {
+			const resolvedEffort = clampReasoningEffort(spec.effort ?? this.config.effort, this.config.supportedEfforts);
+			let requestedModel = spec.model ?? this.config.model;
+			if (!spec.model && this.config.modelPrefix && resolvedEffort) {
+				requestedModel = `${this.config.modelPrefix}-${resolvedEffort}`;
+			} else if (requestedModel && resolvedEffort && !spec.model) {
+				const stripped = requestedModel.replace(/-(?:low|medium|high|xhigh|max)$/i, "");
+				if (stripped !== requestedModel) requestedModel = `${stripped}-${resolvedEffort}`;
+			} else if (requestedModel && spec.effort) {
+				const stripped = requestedModel.replace(/-(?:low|medium|high|xhigh|max)$/i, "");
+				if (stripped !== requestedModel || this.config.modelPrefix) {
+					requestedModel = `${this.config.modelPrefix ?? stripped}-${resolvedEffort}`;
+				}
+			}
+			if (requestedModel && acpSessionId) {
+				try {
+					await sendRpc("session/set_model", { sessionId: acpSessionId, modelId: requestedModel });
+					resolvedModel = requestedModel;
+				} catch {
+					if (typeof defaultModel === "string" && defaultModel) resolvedModel = defaultModel;
+				}
+			} else if (!resolvedModel && typeof defaultModel === "string" && defaultModel) {
 				resolvedModel = defaultModel;
 			}
 			if (acpSessionId) spec.onActivity?.({ type: "session", sessionId: acpSessionId, model: resolvedModel });
-
-			const model = spec.model ?? this.config.model;
-			if (model && acpSessionId) {
-				await sendRpc("session/set_model", { sessionId: acpSessionId, modelId: model }).catch(() => {});
-				resolvedModel = model;
-			}
 		} catch (error) {
 			rl.close();
 			killProcessTreeNow(child);
@@ -235,8 +422,8 @@ export class AgyAcpDriver implements WorkerDriver {
 					throw new Error("AgyAcpDriver session already has an active turn in flight");
 				}
 				const startedAt = Date.now();
-				const chunks: string[] = [];
-				sessionState = { kind: "running", chunks };
+				const turn: Extract<AgySessionState, { kind: "running" }> = { kind: "running", chunks: [], streamedTotalTokens: 0 };
+				sessionState = turn;
 				const text = spec.systemPrompt && !sentSystemFallback ? `${spec.systemPrompt}\n\n${prompt}` : prompt;
 				sentSystemFallback = true;
 				if (opts.signal?.aborted) {
@@ -251,6 +438,10 @@ export class AgyAcpDriver implements WorkerDriver {
 						if (acpSessionId) void sendRpc("session/cancel", { sessionId: acpSessionId }).catch(() => {});
 					},
 				});
+				const fallbackUsage = (durationMs: number): WorkerTurnResult["usage"] =>
+					turn.streamedTotalTokens > 0
+						? { totalTokens: turn.streamedTotalTokens, durationMs }
+						: { durationMs };
 				try {
 					const res = await sendRpc("session/prompt", { sessionId: acpSessionId, prompt: [{ type: "text", text }] });
 					const rawUsage = res?.usage;
@@ -262,16 +453,34 @@ export class AgyAcpDriver implements WorkerDriver {
 							cacheWriteTokens: Number(rawUsage.cachedWriteTokens ?? rawUsage.cache_creation_input_tokens ?? 0) || undefined,
 							outputTokens: Number(rawUsage.outputTokens ?? rawUsage.output_tokens ?? 0) || undefined,
 							reasoningTokens: Number(rawUsage.thoughtTokens ?? rawUsage.reasoningTokens ?? 0) || undefined,
-							totalTokens: Number(rawUsage.totalTokens ?? rawUsage.total_tokens ?? 0) || undefined,
+							totalTokens: Number(rawUsage.totalTokens ?? rawUsage.total_tokens ?? 0) || (turn.streamedTotalTokens || undefined),
 							cacheReadReported: rawUsage.cachedReadTokens !== undefined || rawUsage.cache_read_input_tokens !== undefined,
 							cacheWriteReported: rawUsage.cachedWriteTokens !== undefined || rawUsage.cache_creation_input_tokens !== undefined,
 							reasoningReported: rawUsage.thoughtTokens !== undefined || rawUsage.reasoningTokens !== undefined,
 							durationMs,
 						}
-						: { durationMs };
+						: fallbackUsage(durationMs);
+					const finalText = turn.chunks.join("").trim();
+					const wasCancelled = Boolean(opts.signal?.aborted || cancel.wasCancelled());
+					// Detect soft-text quota banners emitted by agy-acp as normal assistant replies with 0 tokens
+					// (e.g. "⚠ Third-party quota reached. Please switch to Gemini models... Resets in 3h24m9s.").
+					if (!wasCancelled && !usage?.totalTokens && finalText.length > 0 && finalText.length <= 500) {
+						const softQuota = classifyQuotaError(finalText);
+						if (softQuota) {
+							return {
+								status: "rate_limited",
+								finalText,
+								sessionId: acpSessionId,
+								model: resolvedModel,
+								usage,
+								quotaError: softQuota,
+								error: finalText,
+							};
+						}
+					}
 					return {
-						status: opts.signal?.aborted || cancel.wasCancelled() ? "interrupted" : "completed",
-						finalText: chunks.join("").trim(),
+						status: wasCancelled ? "interrupted" : "completed",
+						finalText,
 						sessionId: acpSessionId,
 						model: resolvedModel,
 						usage,
@@ -279,14 +488,14 @@ export class AgyAcpDriver implements WorkerDriver {
 				} catch (error) {
 					const raw = `${error instanceof Error ? error.message : String(error)}\n${stderr}`.trim();
 					const quota = classifyQuotaError(raw);
-					const usage = { durationMs: Date.now() - startedAt };
+					const usage = fallbackUsage(Date.now() - startedAt);
 					if (opts.signal?.aborted || cancel.wasCancelled()) {
-						return { status: "interrupted", finalText: chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage };
+						return { status: "interrupted", finalText: turn.chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage };
 					}
 					if (quota) {
-						return { status: "rate_limited", finalText: chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage, quotaError: quota, error: raw };
+						return { status: "rate_limited", finalText: turn.chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage, quotaError: quota, error: raw };
 					}
-					return { status: "failed", finalText: chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage, error: raw };
+					return { status: "failed", finalText: turn.chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage, error: raw };
 				} finally {
 					cancel.dispose();
 					resetToIdle();
@@ -299,6 +508,7 @@ export class AgyAcpDriver implements WorkerDriver {
 			},
 			async close(): Promise<void> {
 				sessionState = { kind: "closed" };
+				failTransport(new Error("agy acp session closed"));
 				rl.close();
 				killProcessTreeNow(child);
 			},

@@ -420,7 +420,7 @@ describe("RSI Harness Upgrades: Field Guide, Semantic Auto-Repair, Fail-Closed T
 			mkdirSync(seed, { recursive: true });
 			writeFileSync(join(seed, "out.txt"), "starter\n");
 
-			let spawnedCount = 0;
+			let workerCount = 0;
 			const mixedDriver: WorkerDriver = {
 				id: "mixed",
 				kind: "codex-exec",
@@ -429,11 +429,14 @@ describe("RSI Harness Upgrades: Field Guide, Semantic Auto-Repair, Fail-Closed T
 					return { ok: true, driverId: "mixed", kind: "codex-exec", version: "1" };
 				},
 				async spawn(spec) {
-					const idx = ++spawnedCount;
+					const idx = spec.role === "planner" ? 0 : ++workerCount;
 					return {
 						driverId: "mixed",
-						sessionId: `s-${idx}`,
+						sessionId: `s-${spec.agentId}`,
 						async runTurn(_prompt, opts) {
+							if (spec.role === "planner") {
+								return { status: "completed", finalText: "director delegating to fallback" };
+							}
 							if (idx === 1) {
 								writeFileSync(join(spec.workspace, "out.txt"), "GOOD\n");
 								return { status: "completed", finalText: "slot 1 finished fast" };
@@ -705,26 +708,30 @@ describe("RSI Harness Upgrades: Field Guide, Semantic Auto-Repair, Fail-Closed T
 		}
 	});
 
-	it("hands off a zero-diff straggler ticket in pull-refinery to a different provider and completes it (RSI-8)", async () => {
-		const root = mkdtempSync(join(tmpdir(), "rsi8-straggler-handoff-"));
+	it("routes schema-requiring planners to schema-capable drivers and runs pull-refinery workers without artificial micro-timers (RSI-8)", async () => {
+		const root = mkdtempSync(join(tmpdir(), "rsi8-schema-routing-"));
 		try {
 			const seed = join(root, "seed");
 			mkdirSync(seed, { recursive: true });
 			writeFileSync(join(seed, "out.txt"), "todo\n");
 
-			const stalledDriver: WorkerDriver = {
-				id: "staller",
+			let observedPlannerTimeout: number | undefined;
+			let observedWorkerTimeout: number | undefined;
+			let plannerDriverId = "";
+			const nonSchemaDriver: WorkerDriver = {
+				id: "heavy-no-schema",
 				kind: "agy-acp",
 				capabilities: { supportsSteer: false, supportsResume: false, supportsOutputSchema: false, supportsMcpHttp: false },
 				async healthCheck() {
-					return { ok: true, driverId: "staller", kind: "agy-acp" };
+					return { ok: true, driverId: "heavy-no-schema", kind: "agy-acp" };
 				},
-				async spawn() {
+				async spawn(spec) {
 					return {
-						driverId: "staller",
-						async runTurn() {
-							// Simulates a worker that timed out with ZERO workspace edits!
-							return { status: "interrupted", finalText: "" };
+						driverId: "heavy-no-schema",
+						async runTurn(_prompt, opts) {
+							observedWorkerTimeout = opts?.timeoutMs;
+							writeFileSync(join(spec.workspace, "out.txt"), "FIXED\n");
+							return { status: "completed", finalText: "wrote FIXED" };
 						},
 						async close() {},
 					};
@@ -740,8 +747,10 @@ describe("RSI Harness Upgrades: Field Guide, Semantic Auto-Repair, Fail-Closed T
 				async spawn(spec) {
 					return {
 						driverId: "fast",
-						async runTurn() {
+						async runTurn(_prompt, opts) {
 							if (spec.role === "planner") {
+								plannerDriverId = "fast";
+								observedPlannerTimeout = opts?.timeoutMs;
 								return {
 									status: "completed",
 									finalText: JSON.stringify({
@@ -749,6 +758,7 @@ describe("RSI Harness Upgrades: Field Guide, Semantic Auto-Repair, Fail-Closed T
 									}),
 								};
 							}
+							observedWorkerTimeout = opts?.timeoutMs;
 							writeFileSync(join(spec.workspace, "out.txt"), "FIXED\n");
 							return { status: "completed", finalText: "wrote FIXED" };
 						},
@@ -762,7 +772,8 @@ describe("RSI Harness Upgrades: Field Guide, Semantic Auto-Repair, Fail-Closed T
 				runDir: join(root, "run"),
 				workspace: seed,
 				topology: "pull-refinery",
-				goal: { title: "Straggler handoff", text: "Write FIXED to out.txt" },
+				goal: { title: "Schema routing", text: "Write FIXED to out.txt" },
+				wallSeconds: 300,
 				verifier: {
 					name: "fixed-check",
 					version: "1.0.0",
@@ -776,21 +787,19 @@ describe("RSI Harness Upgrades: Field Guide, Semantic Auto-Repair, Fail-Closed T
 				store,
 				router: new DriverQuotaRouter({
 					drivers: [
-						{ driver: stalledDriver, config: { id: "staller", kind: "agy-acp", maxConcurrent: 2, weight: 100 } },
+						{ driver: nonSchemaDriver, config: { id: "heavy-no-schema", kind: "agy-acp", maxConcurrent: 2, weight: 100 } },
 						{ driver: fastDriver, config: { id: "fast", kind: "codex-app-server", maxConcurrent: 2, weight: 1 } },
 					],
-					roles: { default: ["staller", "fast"] },
+					roles: { default: ["heavy-no-schema", "fast"] },
 				}),
 			});
 			try {
 				const out = await os.execute(createTopology("pull-refinery", { concurrency: 1 }));
-				// Planner MUST have been routed to `fast` (supportsOutputSchema=true despite 100x lower weight!),
-				// and worker attempt 1 (routed to heavy-weight `staller`, returning interrupted+0-diff) MUST hand off to `fast`!
+				expect(plannerDriverId).toBe("fast");
+				expect(observedPlannerTimeout).toBeUndefined();
+				expect(observedWorkerTimeout).toBeUndefined();
 				expect(readFileSync(join(os.worktrees.trunkPath, "out.txt"), "utf8").trim()).toBe("FIXED");
 				expect(out.nominatedFindingId).toBeTruthy();
-				const handoffs = store.events(os.runId, { types: ["task.ready"] }).filter((e) => e.data.reason === "straggler-handoff");
-				expect(handoffs.length).toBe(1);
-				expect(handoffs[0]!.data.avoidedDriver).toBe("staller");
 			} finally {
 				await os.dispose();
 				store.close();

@@ -1,5 +1,5 @@
 import type { DecisionModelClient } from "./decision.ts";
-import type { DriverPoolSelection, DriverTier, McpConnectionInfo, QuotaPoolRouter, WorkerSession, WorkerTurnResult } from "./driver.ts";
+import type { DriverPoolSelection, DriverTier, McpConnectionInfo, QuotaPoolRouter, ReasoningEffort, WorkerSession, WorkerTurnResult } from "./driver.ts";
 import type { EventBus } from "./events.ts";
 import type { FindingVerifier, ResourceScheduler, SecretBroker } from "./services.ts";
 import type { BoardPostLabelResult, Store } from "./store.ts";
@@ -131,6 +131,10 @@ export interface BoardPublishInput {
 	runId: string;
 	authorAgentId: string;
 	authorHandle?: string;
+	/** Target agent ID(s) or handle(s) for direct messaging or targeted notification. */
+	to?: string | readonly string[];
+	/** Optional explicit mentioned agent IDs or handles (in addition to inline `@handle` parsing). */
+	mentions?: readonly string[];
 	topic: string;
 	/** Reddit/X-native channel ("swarm" or "team-<subtreeId>"). Takes precedence over legacy `board`. */
 	channel?: string;
@@ -227,6 +231,8 @@ export interface BoardWaitOptions {
 	visibility?: BoardVisibility;
 	threadId?: string;
 	labels?: readonly string[];
+	/** When waiting on `dm`, restrict matches to DMs involving this agent. */
+	recipientAgentId?: string;
 	minPosts?: number;
 	timeoutMs?: number;
 	signal?: AbortSignal;
@@ -345,6 +351,8 @@ interface SpawnWorkerRequestBase {
 	strictCapabilities?: boolean;
 	/** Prefer fast in-process API driver when available for control-plane roles. */
 	preferInProcess?: boolean;
+	/** Prefer low-latency interactive orchestration drivers for serial critical-path roles (director/planner/integrator). */
+	preferFastOrchestrator?: boolean;
 	/** Reuse an existing workspace path instead of creating a new git worktree. */
 	workspace?: string;
 	/** Base git ref to branch the new worktree from (defaults to trunk baseSha). */
@@ -354,6 +362,8 @@ interface SpawnWorkerRequestBase {
 	readOnly?: boolean;
 	systemPrompt?: string;
 	model?: string;
+	/** Optional reasoning effort level for this worker (clamped to driver's supported levels). */
+	effort?: ReasoningEffort;
 	maxTurns?: number;
 	/** Explicit tool menu exposed to this worker via MCP / in-process bridge. */
 	tools?: ToolDefinition[];
@@ -365,18 +375,21 @@ interface SpawnWorkerRequestBase {
 
 /**
  * Compile-time two-role spawn permission invariant:
- * - `role: "worker"` CANNOT set `canSpawn: true` or `toolScope.spawnAgents: true`!
- * - Non-worker roles (e.g. `"planner"`, `"root"`) may opt into recursive spawning.
+ * - `role: "worker"` CANNOT set `canSpawn: true`, `toolScope.spawnAgents: true`, or `allowDuringCloseout: true`!
+ * - Non-worker roles (e.g. `"planner"`, `"root"`, `"reviewer"`, `"integrator"`) may opt into recursive spawning;
+ *   `"planner"`, `"reviewer"`, and `"integrator"` may opt into `allowDuringCloseout: true` to run under `closeoutSignal`.
  */
 export type SpawnWorkerRequest = SpawnWorkerRequestBase & (
 	| {
 		readonly role: "worker";
 		readonly canSpawn?: false;
+		readonly allowDuringCloseout?: false;
 		readonly toolScope?: WorkerToolScope;
 	}
 	| {
 		readonly role: Exclude<Role, "worker">;
 		readonly canSpawn?: boolean;
+		readonly allowDuringCloseout?: boolean;
 		readonly toolScope?: ToolScope;
 	}
 );
@@ -545,6 +558,10 @@ export type TopologyOutcome = {
 export interface SwarmOsApi {
 	readonly runId: string;
 	readonly runDir: string;
+	/** Subtree scope of this OS facade ("root" at top level; hierarchical path inside sub-topologies). */
+	readonly subtreeId?: string;
+	/** Recursive nesting depth of this OS facade (0 at top level). */
+	readonly depth?: number;
 	readonly bus: EventBus;
 	readonly store: Store;
 	readonly worktrees: WorktreeManager;
@@ -564,10 +581,20 @@ export interface SwarmOsApi {
 	/** Toggle Wave-1 / subsequent Field Guide prompt injection dynamically (e.g., from Meta-Router). */
 	setFieldGuideEnabled?(enabled: boolean): void;
 	run(): Run;
-	/** Check remaining wall-clock/token/USD fraction (0..1); returns true once reserve threshold is reached. */
+	/** Check remaining wall-clock/active/token/USD fraction (0..1); returns true once reserve threshold is reached. */
 	isInCloseoutReserve(): boolean;
 	/** Remaining wall-clock budget in milliseconds (undefined if no wallSeconds limit is configured). */
 	remainingWallMs?(): number | undefined;
+	/** Remaining wait-excluded active execution budget in milliseconds (undefined if no activeSeconds limit is configured). */
+	remainingActiveMs?(): number | undefined;
+	/** Cumulative milliseconds spent waiting on provider permits, cooldowns, or rate-limit backoffs (excluded from active time). */
+	totalWaitedMs?(): number;
+	/** Execute an awaiting block while parking the agent's permit + active turn clock and attributing elapsed time to `parkedWaitMs`. */
+	withParkedWait?<T>(agentId: string, fn: () => Promise<T>): Promise<T>;
+	/** Wait until one or more unread DMs/`@mentions` arrive for `agentId` (used to wake parked Directors/Planners immediately). */
+	waitForIncomingMessage?(agentId: string, signal?: AbortSignal): Promise<BoardPost[]>;
+	/** Drain unread DMs/`@mentions` queued for `agentId` (marks them delivered). */
+	drainIncomingMessages?(agentId: string, via?: "mcp_piggyback" | "await_wakeup" | "native_steer"): BoardPost[];
 	/** Create a new task on the shared task table. */
 	createTask(input: {
 		title: string;
@@ -618,7 +645,7 @@ export interface SwarmOsApi {
 		depth: number;
 		options?: Record<string, unknown>;
 		signal: AbortSignal;
-	}): Promise<TopologyOutcome & { bestBranch?: string; bestScore?: number }>;
+	}): Promise<TopologyOutcome & { bestBranch?: string; bestScore?: number; subtreeId?: string }>;
 }
 
 export interface TopologyPlugin {

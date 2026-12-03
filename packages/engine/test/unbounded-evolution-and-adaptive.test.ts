@@ -11,7 +11,7 @@ import {
 	type WorkerSpawnSpec,
 } from "@one-piece/core";
 import { DriverQuotaRouter, MockDecisionClient } from "@one-piece/drivers";
-import { adaptiveTopology, type CheckpointOutcome, evolutionTopology, SwarmOS } from "../src/index.ts";
+import { adaptiveTopology, type CheckpointOutcome, evolutionTopology, resolveAdaptiveExecutionPlan, SwarmOS } from "../src/index.ts";
 
 function initTempGitRepo(): string {
 	const dir = mkdtempSync(join(tmpdir(), "onepiece-v3-evo-"));
@@ -245,6 +245,120 @@ describe("v3 Unbounded Evolution, First-Principles Bound Analyst & Jev Adaptive 
 			}
 		} finally {
 			rmSync(repo, { recursive: true, force: true });
+			rmSync(runDir, { recursive: true, force: true });
+		}
+	});
+
+	it("enables Phase-0 Bound Analyst automatically on scalar-optimization runs (both offline and under Jev) while keeping non-scalar tasks off unless Jev recommends it", async () => {
+		const scalarRepo = mkdtempSync(join(tmpdir(), "onepiece-v3-scalar-"));
+		const sweRepo = mkdtempSync(join(tmpdir(), "onepiece-v3-swe-"));
+		const runDir = mkdtempSync(join(tmpdir(), "onepiece-v3-bplan-"));
+		try {
+			for (const r of [scalarRepo, sweRepo]) {
+				execFileSync("git", ["init", "-q"], { cwd: r });
+				execFileSync("git", ["config", "user.email", "test@onepiece.dev"], { cwd: r });
+				execFileSync("git", ["config", "user.name", "OnePieceTest"], { cwd: r });
+			}
+			writeFileSync(join(scalarRepo, "perf_takehome.py"), "def build_kernel(): return []\n");
+			execFileSync("git", ["add", "-A"], { cwd: scalarRepo });
+			execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: scalarRepo });
+
+			writeFileSync(join(sweRepo, "SPEC.md"), "# Spec\n## Phase 1\n## Phase 2\n");
+			writeFileSync(join(sweRepo, "app.ts"), "export const x = 1;\n");
+			execFileSync("git", ["add", "-A"], { cwd: sweRepo });
+			execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: sweRepo });
+
+			const driver = scriptedDriver(async () => "ok");
+			const router = new DriverQuotaRouter({
+				drivers: [{ driver, config: { id: "evo-sim", kind: "pi-in-process", maxConcurrent: 2 } }],
+				roles: { default: ["evo-sim"] },
+			});
+			const store = new MemoryStore();
+
+			// 1. Scalar-optimization offline fallback enables estimateBounds automatically
+			const osOffline = await SwarmOS.create({
+				runId: "run-bplan-offline",
+				runDir: join(runDir, "r1"),
+				workspace: scalarRepo,
+				topology: "adaptive",
+				goal: { title: "Minimize cycles", text: "Minimize VLIW cycles and maximize speedup in perf_takehome.py" },
+				store,
+				router,
+			});
+			try {
+				const plan = await resolveAdaptiveExecutionPlan(osOffline, {
+					workspaceDir: osOffline.worktrees.trunkPath,
+					goal: "Minimize VLIW cycles and maximize speedup in perf_takehome.py",
+					hasSeatConfigs: false,
+				});
+				expect(plan.regime).toBe("scalar-optimization");
+				expect(plan.delegate).toBe("evolution");
+				expect(plan.estimateBounds).toBe(true);
+			} finally {
+				await osOffline.dispose();
+			}
+
+			// 2. Scalar-optimization with Jev (even when Jev returns low bound p=0.2) still enables estimateBounds when routed to evolution
+			const jevLowBound = new MockDecisionClient((): Record<string, DecisionAnswer> => ({
+				initial_topology: {
+					type: "choice",
+					choice: "evolution",
+					confidence: 0.55,
+					probabilities: { evolution: 0.55, "elastic-phase": 0.45 },
+				},
+				enable_wave1_field_guide: { type: "noul", noul: 0.5, confidence: 0.4 },
+				enable_llm_dreaming: { type: "noul", noul: 0.2, confidence: 0.7 },
+				enable_board: { type: "noul", noul: 0.8, confidence: 0.8 },
+				estimate_first_principles_bound: { type: "noul", noul: 0.2, confidence: 0.8 },
+				initial_width_tier: { type: "choice", choice: "balanced", confidence: 0.6, probabilities: { balanced: 0.6 } },
+			}));
+			const osScalarJev = await SwarmOS.create({
+				runId: "run-bplan-jev",
+				runDir: join(runDir, "r2"),
+				workspace: scalarRepo,
+				topology: "adaptive",
+				goal: { title: "Minimize cycles", text: "Minimize VLIW cycles and maximize speedup in perf_takehome.py" },
+				decisionClient: jevLowBound,
+				store,
+				router,
+			});
+			try {
+				const plan = await resolveAdaptiveExecutionPlan(osScalarJev, {
+					workspaceDir: osScalarJev.worktrees.trunkPath,
+					goal: "Minimize VLIW cycles and maximize speedup in perf_takehome.py",
+					hasSeatConfigs: false,
+				});
+				expect(plan.delegate).toBe("evolution");
+				expect(plan.estimateBounds).toBe(true);
+			} finally {
+				await osScalarJev.dispose();
+			}
+
+			// 3. Non-scalar task with Jev low bound keeps estimateBounds = false
+			const osSwe = await SwarmOS.create({
+				runId: "run-bplan-swe",
+				runDir: join(runDir, "r3"),
+				workspace: sweRepo,
+				topology: "adaptive",
+				goal: { title: "Fix bug", text: "Fix API bug in app.ts" },
+				decisionClient: jevLowBound,
+				store,
+				router,
+			});
+			try {
+				const plan = await resolveAdaptiveExecutionPlan(osSwe, {
+					workspaceDir: osSwe.worktrees.trunkPath,
+					goal: "Fix API bug in app.ts",
+					hasSeatConfigs: false,
+				});
+				expect(plan.regime).toBe("decomposable-multi-phase");
+				expect(plan.estimateBounds).toBe(false);
+			} finally {
+				await osSwe.dispose();
+			}
+		} finally {
+			rmSync(scalarRepo, { recursive: true, force: true });
+			rmSync(sweRepo, { recursive: true, force: true });
 			rmSync(runDir, { recursive: true, force: true });
 		}
 	});

@@ -223,8 +223,13 @@ describe("eval-lab <-> one_piece v2 SwarmOS end-to-end integration", () => {
 				expect(firstEntry.model).toBe("v2-sim-model");
 			}
 
-			// Verify transient_rpm retry telemetry was recorded on the first peer run
+			// Verify transient_rpm retry telemetry was recorded without double-counting and per-agent timing is populated
 			expect(peerCards.some((c) => c.time.quotaWaitMs >= 15 && c.dynamics.modelErrors >= 1)).toBe(true);
+			for (const c of [...peerCards, ...refineryCards]) {
+				expect(typeof c.time.activeMs).toBe("number");
+				expect(typeof c.time.workerComputeMs).toBe("number");
+				expect(Object.keys(c.time.byAgentTiming ?? {}).length).toBeGreaterThanOrEqual(2);
+			}
 
 			// Verify Coordination Lift vs silent_bon is strictly positive in campaign summary
 			const summary = JSON.parse(readFileSync(result.summaryPath, "utf8")) as {
@@ -416,11 +421,18 @@ describe("eval-lab <-> one_piece v2 SwarmOS end-to-end integration", () => {
 			expect(silent.hasHarnessFault).toBe(false);
 			expect(swarm.hasHarnessFault).toBe(false);
 			expect(solo.deliveredPass).toBe(false);
-			expect(solo.autoNominated).toBe(false);
+			// Harness v4 Step-2 Verified Partial Fallback honestly delivers solo's valid 1/4 seat artifact
+			// with `partialFallback: true`, zero nominationLoss, and zero falseCertificationRate.
+			expect(solo.autoNominated).toBe(true);
+			expect(solo.partialFallback).toBe(true);
+			expect(solo.deliveredScore).toBe(0.25);
+			expect(solo.losses.nominationLoss).toBe(0);
+			expect(solo.losses.falseCertificationRate).toBe(0);
 			expect(silent.deliveredPass).toBe(false);
 			// Fair non-strawman silent_bon mechanically assembles all 4 disjoint seat files (passing public schema),
 			// yet without Board communication Seats 1..3 have offset=0 so only Seat 0 (1/4 = 0.25) is correct.
 			expect(silent.autoNominated).toBe(true);
+			expect(silent.partialFallback).toBeUndefined();
 			expect(silent.deliveredScore).toBe(0.25);
 			expect(swarm.deliveredPass).toBe(true);
 			expect(swarm.deliveredScore).toBe(1);

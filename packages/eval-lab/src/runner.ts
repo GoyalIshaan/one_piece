@@ -45,6 +45,7 @@ export interface CampaignOptions {
 	candidateArmId?: string;
 	/** Skip the automatic zero-cost pre-campaign task calibration gate (default false). */
 	skipCalibration?: boolean;
+	deniedReadPaths?: readonly string[];
 	log?: (line: string) => void;
 }
 
@@ -60,6 +61,7 @@ function splitBudget(total: RunBudget, count: number): RunBudget {
 		tokens: total.tokens !== undefined ? Math.max(1, Math.floor(total.tokens / count)) : undefined,
 		usd: total.usd !== undefined ? total.usd / count : undefined,
 		wallClockMs: total.wallClockMs,
+		activeRuntimeMs: total.activeRuntimeMs,
 		cpuSeconds: total.cpuSeconds !== undefined ? total.cpuSeconds / count : undefined,
 	};
 }
@@ -80,12 +82,14 @@ function cloneWorkspaceForSeat(srcWorkspace: string, dstWorkspace: string): void
 				const st = lstatSync(src);
 				if (st.isSymbolicLink()) {
 					symlinkSync(readlinkSync(src), dst);
-				} else if (name === ".eval-exec" && st.isFile()) {
+				} else if ((name === ".eval-exec" || name === "ISSUE.md") && st.isFile()) {
 					copyFileSync(src, dst);
-					try {
-						chmodSync(dst, 0o755);
-					} catch {
-						// Ignore chmod errors.
+					if (name === ".eval-exec") {
+						try {
+							chmodSync(dst, 0o755);
+						} catch {
+							// Ignore chmod errors.
+						}
 					}
 				}
 			}
@@ -147,7 +151,11 @@ async function runSilentBestOfN(
 				soloSeatPrompts: spec.soloSeatPrompts,
 				seatIndex: i,
 				totalSeats: spec.totalSeats ?? spec.seats?.length ?? spec.privateShards?.length ?? n,
-				hiddenDenyPaths: spec.hiddenDenyPaths,
+				hiddenDenyPaths: [
+					...spec.hiddenDenyPaths,
+					...Array.from({ length: n }, (_, seat) => seat).filter((seat) => seat !== i)
+						.map((seat) => join(spec.runDir, `silent-seat-${seat}`)),
+				],
 				controlRung: "solo",
 				topology: "silent_bon_member",
 				swarmSize: 1,
@@ -157,7 +165,7 @@ async function runSilentBestOfN(
 		};
 
 		const seatResults =
-			spec.budgetMode === "wall_clock"
+			spec.budgetMode === "wall_clock" || spec.budgetMode === "active_runtime"
 				? await Promise.all(Array.from({ length: n }, (_, i) => runOneSeat(i)))
 				: await (async () => {
 					const out: Array<Awaited<ReturnType<typeof runOneSeat>>> = [];
@@ -204,7 +212,7 @@ async function runSilentBestOfN(
 		// cross-seat communication; mechanically assemble those disjoint seat files just like swarm trunk
 		// assembly so `silent_bon` is a fair, non-strawman no-communication baseline (all 4 seats present).
 		const higher = task.higherIsBetter ?? true;
-		let chosen: { dir: string; sha256: string; score: number; passed: boolean } | undefined;
+		let chosen: { dir: string; sha256: string; score: number; passed: boolean; partialFallback?: boolean } | undefined;
 
 		const resolvedSeats: readonly SeatSpec[] = spec.seats?.length
 			? spec.seats
@@ -282,12 +290,13 @@ async function runSilentBestOfN(
 					atWallMs: Math.max(0, Date.now() - began),
 					acceptedByVerifier: pub.passed,
 				});
-				if (pub.passed) {
+				if (pub.passed || pub.score > 0) {
 					chosen = {
 						dir: assembledDir,
 						sha256: assembledSha,
 						score: pub.score,
 						passed: pub.passed,
+						...(!pub.passed ? { partialFallback: true } : {}),
 					};
 				}
 			}
@@ -295,7 +304,7 @@ async function runSilentBestOfN(
 
 		// For unsharded tasks (or fallback when no sharded seat files were produced), pick the best
 		// individual seat artifact using `task.publicCheck()` only.
-		if (!chosen) {
+		if (!chosen || !chosen.passed) {
 			for (const sub of subReceipts) {
 				if (!sub.nominatedArtifactDir || !existsSync(sub.nominatedArtifactDir)) continue;
 				const pub = task.publicCheck
@@ -320,6 +329,7 @@ async function runSilentBestOfN(
 						sha256: sub.nominatedSha256,
 						score: pub.score,
 						passed: pub.passed,
+						...(!pub.passed && sub.partialFallback ? { partialFallback: true } : {}),
 					};
 				}
 			}
@@ -333,6 +343,7 @@ async function runSilentBestOfN(
 				nominatedAtTokens: cumulativeTokens,
 				nominatedAtWallMs: Date.now() - began,
 				autoNominated: true as const,
+				...(chosen.partialFallback ? { partialFallback: true as const } : {}),
 			}
 			: { autoNominated: false as const };
 		return {
@@ -433,6 +444,7 @@ export async function runCampaign(options: CampaignOptions): Promise<CampaignRes
 	const scorecards: Scorecard[] = [];
 	const byArmId = new Map<string, Scorecard[]>();
 	for (const arm of arms) byArmId.set(arm.id, []);
+	const cellIds = seeds.flatMap((seed) => arms.map((arm) => `${task.id}-s${seed}-${arm.id}`));
 
 	for (const seed of seeds) {
 		// Interleave arm order across odd/even seeds to cancel provider latency/cache drift.
@@ -477,7 +489,26 @@ export async function runCampaign(options: CampaignOptions): Promise<CampaignRes
 				soloSeatPrompts: prepared.soloSeatPrompts,
 				seatIndex: arm.controlRung === "solo" ? 0 : undefined,
 				totalSeats: prepared.n,
-				hiddenDenyPaths: [...new Set([hiddenDir, dbPath, `${dbPath}-wal`, `${dbPath}-shm`, ...(prepared.extraDeniedReadPaths ?? [])])],
+				hiddenDenyPaths: [...new Set([
+					hiddenDir,
+					dbPath,
+					`${dbPath}-wal`,
+					`${dbPath}-shm`,
+					join(runDir, "transcripts"),
+					join(runDir, "snapshots"),
+					join(runDir, "artifacts"),
+					join(runDir, "logs"),
+					join(outDir, "protocol.json"),
+					join(outDir, "results.jsonl"),
+					join(outDir, "report.md"),
+					join(outDir, "scorecards"),
+					...(existsSync(join(options.repoRoot, "packages", "eval-lab"))
+						? [join(options.repoRoot, "packages", "eval-lab")]
+						: []),
+					...(prepared.extraDeniedReadPaths ?? []),
+					...(options.deniedReadPaths ?? []),
+					...cellIds.filter((id) => id !== runId).map((id) => join(outDir, "runs", id)),
+				])],
 				allowDockerSocket: prepared.allowDockerSocket,
 				controlRung: arm.controlRung,
 				topology: arm.topology ?? arm.controlRung,
@@ -502,6 +533,7 @@ export async function runCampaign(options: CampaignOptions): Promise<CampaignRes
 				adapterName: adapter.name,
 				armOrderIndex: orderIdx,
 				repoRoot,
+				git,
 			});
 
 			scorecards.push(scorecard);

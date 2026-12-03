@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, relative } from "node:path";
 import {
 	assertNever,
@@ -40,7 +40,7 @@ export interface AdaptiveTopologyOptions {
 	/** Researcher checkpoint policy. */
 	checkpointPolicy?: CheckpointPolicy;
 	onHumanCheckpoint?: HumanCheckpointHandler;
-	/** Minimum Jev confidence required to accept its routing choice over structural fallback (default 0.55). */
+	/** Minimum Jev confidence required to accept its routing choice over structural fallback (defaults: 0.25 for 6-way topology choice, 0.55 for binary noul/morph gates). */
 	minDecisionConfidence?: number;
 }
 
@@ -329,16 +329,26 @@ export function classifyAdaptiveRegime(params: {
 		};
 	}
 
-	const isCompactSingleContext = s.codeFiles <= 12 && s.codeBytes <= 32_768 && s.sourceDirs <= 2;
+	// Greenfield / single-file or compact single-package workspaces cannot be partitioned cleanly into
+	// disjoint parallel file lanes without collapsing to wide=1 or introducing semantic interference;
+	// route them to Evolution (full-context diverse orthogonal families + crossover + blind diff adjudication).
+	const isGreenfieldOrSingleModule = existsSync(workspaceDir) && s.codeFiles <= 2 && s.sourceDirs <= 1;
+	const isCompactCoupledPackage = s.codeFiles <= 24 && s.codeBytes <= 80_000 && s.sourceDirs <= 1 && s.internalImportEdges > 0;
+	const isCompactSingleContext = s.codeFiles <= 16 && s.codeBytes <= 48_000 && s.sourceDirs <= 2;
 	const isStructurallyCoupled = s.codeFiles >= 3 && (s.maxImportFanOut >= 3 || s.importCouplingDensity >= 0.5);
 	const hasGenericCouplingCue = GENERIC_COUPLING_RE.test(text);
 
-	if (!isStaged && isCompactSingleContext && (isStructurallyCoupled || hasGenericCouplingCue)) {
+	if (
+		!isStaged &&
+		(isGreenfieldOrSingleModule ||
+			isCompactCoupledPackage ||
+			(isCompactSingleContext && (isStructurallyCoupled || hasGenericCouplingCue)))
+	) {
 		return {
 			regime: "coupled-single-context",
 			delegate: "evolution",
 			...s,
-			reason: `Compact coupled repo (${s.codeFiles} files, ${s.codeBytes}B, maxFanOut=${s.maxImportFanOut}, density=${s.importCouplingDensity}) -> routing to evolution (full-context diverse search + crossover) to avoid cross-lane semantic interference.`,
+			reason: `Compact/single-package repo (${s.codeFiles} files, ${s.codeBytes}B, dirs=${s.sourceDirs}, maxFanOut=${s.maxImportFanOut}, density=${s.importCouplingDensity}) -> routing to evolution (full-context diverse search + crossover) to avoid wide=1 collapse or cross-lane semantic interference.`,
 		};
 	}
 
@@ -359,14 +369,14 @@ const VALID_DELEGATES = new Set<AdaptiveDelegateName>([
 	"hierarchy",
 ]);
 
-/** Strictly neutral, structure-only descriptions (zero task-domain biasing!). */
+/** Strictly neutral, structure-only descriptions (zero task-domain biasing!). All delegates run recursively under adaptive. */
 export const NEUTRAL_TOPOLOGY_CRITERIA = {
-	"elastic-phase": "Four-stage sequential width schedule: 1 scout partitions work into lanes -> K parallel isolated workers execute lanes -> context reset/consolidation -> 1 integrator merges branches and repairs.",
-	evolution: "Asynchronous Director-led genetic search over a shared verified git archive: optional serial Phase-0 2-tier Roofline analysis -> seeds distinct parallel families -> supports recursive child family directors, pruning, and code-level branch crossover/merging.",
+	"elastic-phase": "Four-stage recursive width schedule: 1 recursive scout partitions work into lanes -> K parallel recursive lane leads execute or spawn child agents/sub-topologies -> context reset/consolidation -> 1 integrator merges branches and repairs.",
+	evolution: "Asynchronous Director-led recursive genetic search over a shared verified git archive: optional serial Phase-0 2-tier Roofline analysis -> seeds distinct parallel families -> supports recursive child family directors/sub-topologies, pruning, and code-level branch crossover/merging.",
 	"recursive-planners": "Dynamic two-role Planner/Worker tree: root planner recursively spawns child planners, leaf workers, and nested sub-topologies over shared board channels, assembling committed branches at closeout.",
-	"substrate-peers": "Flat symmetric communicating peers in isolated worktrees coordinating directly over a shared message board, followed by mechanical trunk assembly.",
-	"pull-refinery": "Upfront dependency-DAG task queue with atomic ticket leasing by parallel workers and a serialized one-by-one merge refinery.",
-	hierarchy: "Planner decomposes work into subtasks (optionally spawning recursive sub-topologies), parallel leaf workers execute, and a single integrator synthesizes results.",
+	"substrate-peers": "Symmetric communicating recursive peer leads in isolated worktrees coordinating directly over a shared message board (each able to spawn child agents/sub-topologies), followed by mechanical trunk assembly.",
+	"pull-refinery": "Upfront recursive dependency-DAG task queue with atomic ticket leasing by parallel recursive ticket leads (able to spawn child agents/sub-topologies) and a serialized one-by-one merge refinery.",
+	hierarchy: "Recursive planner decomposes work into subtasks (able to spawn child agents/sub-topologies), parallel leaf workers execute, and a single integrator synthesizes results.",
 } as const;
 
 /**
@@ -387,6 +397,9 @@ export async function resolveAdaptiveExecutionPlan(
 ): Promise<AdaptiveExecutionPlan> {
 	const fallback = classifyAdaptiveRegime(params);
 	const minConf = params.minConfidence ?? 0.55;
+	// 6-way choice has uniform baseline 1/6 (~0.167), so calibrated Jev confidence for a decisive 6-way
+	// split sits in ~0.25-0.45; respect explicit caller overrides while avoiding constant fallback to static heuristics.
+	const minTopologyConf = params.minConfidence ?? 0.25;
 
 	if (!os.decisionClient) {
 		return {
@@ -451,6 +464,7 @@ export async function resolveAdaptiveExecutionPlan(
 			signal: params.signal,
 		});
 
+		const topoAns = getChoiceAnswer(res.answers, "initial_topology");
 		os.bus.emit(os.runId, "decision.evaluated", {
 			purpose: "adaptive_preflight_router",
 			provider: res.provider,
@@ -458,19 +472,21 @@ export async function resolveAdaptiveExecutionPlan(
 			questionCount: 6,
 			inputTokens: res.inputTokens,
 			latencyMs: res.latencyMs,
+			...(topoAns ? { choice: topoAns.choice, confidence: topoAns.confidence, probabilities: topoAns.probabilities } : {}),
 		});
 
-		const topoAns = getChoiceAnswer(res.answers, "initial_topology");
 		const fgAns = getNoulAnswer(res.answers, "enable_wave1_field_guide");
 		const dreamAns = getNoulAnswer(res.answers, "enable_llm_dreaming");
 		const boardAns = getNoulAnswer(res.answers, "enable_board");
 		const boundAns = getNoulAnswer(res.answers, "estimate_first_principles_bound");
 		const widthAns = getChoiceAnswer(res.answers, "initial_width_tier");
 
-		let delegate: AdaptiveDelegateName =
-			topoAns && VALID_DELEGATES.has(topoAns.choice as AdaptiveDelegateName) && topoAns.confidence >= minConf
-				? (topoAns.choice as AdaptiveDelegateName)
-				: fallback.delegate;
+		const acceptedTopologyChoice = Boolean(
+			topoAns && VALID_DELEGATES.has(topoAns.choice as AdaptiveDelegateName) && topoAns.confidence >= minTopologyConf,
+		);
+		let delegate: AdaptiveDelegateName = acceptedTopologyChoice
+			? (topoAns!.choice as AdaptiveDelegateName)
+			: fallback.delegate;
 
 		if (params.hasSeatConfigs && delegate !== "elastic-phase" && delegate !== "substrate-peers") {
 			delegate = "elastic-phase";
@@ -492,9 +508,11 @@ export async function resolveAdaptiveExecutionPlan(
 		const enableBoard =
 			params.hasSeatConfigs || (boardAns && boardAns.confidence >= minConf ? boardAns.p >= 0.5 : delegate !== "evolution");
 		const estimateBounds =
-			boundAns && boundAns.confidence >= minConf ? boundAns.p >= 0.65 : fallback.regime === "scalar-optimization";
+			delegate === "evolution" &&
+			(fallback.regime === "scalar-optimization" ||
+				Boolean(boundAns && boundAns.confidence >= minConf && boundAns.p >= 0.6));
 
-		const usedDecisionModel = Boolean(topoAns && topoAns.confidence >= minConf);
+		const usedDecisionModel = acceptedTopologyChoice;
 		return {
 			source: usedDecisionModel ? "decision-model" : "structural-heuristic",
 			regime: fallback.regime,
@@ -507,7 +525,7 @@ export async function resolveAdaptiveExecutionPlan(
 			confidence: topoAns?.confidence ?? 0.5,
 			reason: usedDecisionModel
 				? `Jev Meta-Router selected ${delegate} (conf=${topoAns!.confidence.toFixed(2)}, wave1FG=${enableWave1FieldGuide ?? "default"}, dream=${dreamingMode}, bound=${estimateBounds})`
-				: `Low Jev confidence (${(topoAns?.confidence ?? 0).toFixed(2)} < ${minConf}) -> fallback: ${fallback.reason}`,
+				: `Low Jev confidence (${(topoAns?.confidence ?? 0).toFixed(2)} < ${minTopologyConf}) -> fallback: ${fallback.reason}`,
 		};
 	} catch {
 		return {
@@ -558,14 +576,17 @@ async function runDelegateTopology(
 		case "substrate-peers":
 			return substratePeersTopology({
 				peers: scaledWidth,
+				rounds: opts.seatConfigs?.length ? 1 : 2,
 				seatConfigs: opts.seatConfigs,
 				enableSemanticRepair: opts.enableSemanticRepair,
-				allowPeerSpawning: !opts.seatConfigs?.length,
+				allowPeerSpawning: true,
+				recursive: true,
 			}).run(os, input);
 		case "pull-refinery":
 			return pullRefineryTopology({
 				concurrency: scaledWidth,
 				enableSemanticRepair: opts.enableSemanticRepair,
+				recursive: true,
 			}).run(os, input);
 		case "elastic-phase": {
 			const elasticOpts: ElasticPhaseOptions = {
@@ -574,6 +595,7 @@ async function runDelegateTopology(
 				seatConfigs: opts.seatConfigs,
 				enableDreaming: opts.enableDreaming,
 				enableSemanticRepair: opts.enableSemanticRepair,
+				recursive: true,
 			};
 			return elasticPhaseTopology(elasticOpts).run(os, input);
 		}
@@ -631,7 +653,7 @@ export function adaptiveTopology(opts: AdaptiveTopologyOptions = {}): TopologyPl
 			let liveStalls = 0;
 			let liveConflicts = 0;
 
-			const initialWallBudgetMs = os.remainingWallMs?.();
+			const initialBudgetMs = os.remainingActiveMs?.() ?? os.remainingWallMs?.();
 			const unsubWatchdog = allowMorph
 				? os.bus.on((ev) => {
 					if (ev.runId !== os.runId || liveMorphTarget || liveMorphCheckInFlight || signal.aborted || os.isInCloseoutReserve()) {
@@ -651,13 +673,13 @@ export function adaptiveTopology(opts: AdaptiveTopologyOptions = {}): TopologyPl
 						return;
 					}
 
-					const remWall = os.remainingWallMs?.();
-					const enoughWallLeft =
-						remWall === undefined ||
-						initialWallBudgetMs === undefined ||
-						remWall > initialWallBudgetMs * 0.30;
+					const remBudgetMs = os.remainingActiveMs?.() ?? os.remainingWallMs?.();
+					const enoughBudgetLeft =
+						remBudgetMs === undefined ||
+						initialBudgetMs === undefined ||
+						remBudgetMs > initialBudgetMs * 0.30;
 					const distressTripped =
-						enoughWallLeft &&
+						enoughBudgetLeft &&
 						(consecutiveUnrepairedRollbacks >= 2 || liveStalls >= 2 || liveConflicts >= 3);
 					if (!distressTripped) return;
 
@@ -667,7 +689,7 @@ export function adaptiveTopology(opts: AdaptiveTopologyOptions = {}): TopologyPl
 							state: [
 								`Goal: ${goal}`,
 								`Live Delegate In-Flight: ${plan.delegate}`,
-								`Live Distress Signals: consecutiveUnrepairedRollbacks=${consecutiveUnrepairedRollbacks}, stalls=${liveStalls}, mergeConflicts=${liveConflicts}, remainingWallMs=${remWall ?? "unbounded"}`,
+								`Live Distress Signals: consecutiveUnrepairedRollbacks=${consecutiveUnrepairedRollbacks}, stalls=${liveStalls}, mergeConflicts=${liveConflicts}, remainingBudgetMs=${remBudgetMs ?? "unbounded"}`,
 							].join("\n"),
 							questions: {
 								should_pivot_to_evolution: {
@@ -756,14 +778,14 @@ export function adaptiveTopology(opts: AdaptiveTopologyOptions = {}): TopologyPl
 				const stalls = events.filter((e) => e.type === "agent.stalled").length;
 				const findings = os.store.list("findings", { runId: os.runId });
 				const bestRawScore = findings.reduce((m, f) => Math.max(m, f.score ?? -Infinity), -Infinity);
-				const remWall = os.remainingWallMs?.();
+				const remBudgetMs = os.remainingActiveMs?.() ?? os.remainingWallMs?.();
 
 				try {
 					const morphRes = await os.decisionClient!.decide({
 						state: [
 							`Goal: ${goal}`,
 							`Initial Topology: ${plan.delegate} (finished without accepted verified deliverable)`,
-							`Live Telemetry: findings=${findings.length}, bestRawScore=${Number.isFinite(bestRawScore) ? bestRawScore.toFixed(4) : "none"}, mergeConflicts=${conflicts}, semanticRegressions=${semanticRegs}, stalledAgents=${stalls}, remainingWallMs=${remWall ?? "unbounded"}`,
+							`Live Telemetry: findings=${findings.length}, bestRawScore=${Number.isFinite(bestRawScore) ? bestRawScore.toFixed(4) : "none"}, mergeConflicts=${conflicts}, semanticRegressions=${semanticRegs}, stalledAgents=${stalls}, remainingBudgetMs=${remBudgetMs ?? "unbounded"}`,
 							`Initial Summary: ${firstOut.summary.slice(0, 500)}`,
 						].join("\n"),
 						questions: {
@@ -828,7 +850,7 @@ export function adaptiveTopology(opts: AdaptiveTopologyOptions = {}): TopologyPl
 						const morphedOut = await runDelegateTopology(
 							decision.target,
 							os,
-							{ ...opts, generations: decision.target === "evolution" ? 1 : opts.generations },
+							{ ...opts, generations: opts.generations ?? "unbounded" },
 							{ ...plan, delegate: decision.target },
 							{ goal, rubric, signal, closeoutSignal },
 						);

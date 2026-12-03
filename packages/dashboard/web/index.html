@@ -3,117 +3,3151 @@
 <head>
 	<meta charset="utf-8" />
 	<meta name="viewport" content="width=device-width, initial-scale=1" />
-	<title>one_piece v2 Dashboard</title>
+	<title>one_piece v2 · Swarm Telemetry Instrument</title>
 	<style>
-		:root { color-scheme: dark; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
-		body { margin: 0; background: #0b0e14; color: #e6edf3; }
-		header { padding: 14px 20px; border-bottom: 1px solid #1f2633; display: flex; justify-content: space-between; align-items: center; }
-		main { display: grid; grid-template-columns: 280px 1fr; min-height: calc(100vh - 54px); }
-		aside { border-right: 1px solid #1f2633; padding: 14px; overflow-y: auto; }
-		section { padding: 18px 22px; overflow-y: auto; }
-		.card { background: #121722; border: 1px solid #1f2633; border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
-		.run-btn { width: 100%; text-align: left; background: #121722; color: inherit; border: 1px solid #263042; border-radius: 6px; padding: 10px; margin-bottom: 8px; cursor: pointer; }
-		.run-btn.active { border-color: #58a6ff; background: #172033; }
-		.pill { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 99px; background: #222c3f; margin-right: 6px; }
-		pre { background: #0d1118; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; }
-		table { width: 100%; border-collapse: collapse; font-size: 13px; }
-		th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #1f2633; }
+		:root {
+			--paper: #f6f4ee;
+			--surface: #fbfaf6;
+			--vellum: #eeeadf;
+			--hairline: #dfd9ca;
+			--border: #c9c1af;
+			--ink: #1a1916;
+			--ink-2: #524e44;
+			--ink-3: #7a7467;
+			--accent: #1d4e78;
+			--accent-bg: #e6eef5;
+			--ok: #1f6b4a;
+			--ok-bg: #e3f0ea;
+			--done: #345c47;
+			--done-bg: #e8f0ec;
+			--warn: #945d0e;
+			--warn-bg: #f6ecd8;
+			--err: #a42828;
+			--err-bg: #f7e4e4;
+			--evo: #6a3d74;
+			--evo-bg: #f1e9f3;
+			--font-sans: "IBM Plex Sans", "Avenir Next", "Helvetica Neue", ui-sans-serif, system-ui, sans-serif;
+			--font-mono: "IBM Plex Mono", "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
+		}
+
+		* { box-sizing: border-box; }
+
+		html, body {
+			margin: 0;
+			padding: 0;
+			height: 100%;
+			background: var(--paper);
+			color: var(--ink);
+			font-family: var(--font-sans);
+			font-size: 13px;
+			line-height: 1.45;
+			-webkit-font-smoothing: antialiased;
+		}
+
+		button, input, select, textarea {
+			font-family: inherit;
+			font-size: 12.5px;
+			color: var(--ink);
+		}
+
+		.num {
+			font-family: var(--font-mono);
+			font-variant-numeric: tabular-nums;
+		}
+
+		.mono {
+			font-family: var(--font-mono);
+			font-size: 12px;
+		}
+
+		.muted { color: var(--ink-3); }
+		.sec { color: var(--ink-2); }
+
+		/* App Shell */
+		.app {
+			display: flex;
+			flex-direction: column;
+			height: 100vh;
+			overflow: hidden;
+		}
+
+		header.topbar {
+			height: 48px;
+			flex: 0 0 48px;
+			background: var(--surface);
+			border-bottom: 1px solid var(--hairline);
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			padding: 0 16px;
+			gap: 14px;
+		}
+
+		.brand {
+			display: flex;
+			align-items: center;
+			gap: 10px;
+			min-width: 0;
+		}
+
+		.brand-mark {
+			font-family: var(--font-mono);
+			font-weight: 600;
+			font-size: 13.5px;
+			letter-spacing: -0.02em;
+			color: var(--ink);
+			white-space: nowrap;
+		}
+
+		.brand-sep {
+			color: var(--border);
+		}
+
+		.run-title-bar {
+			font-weight: 500;
+			white-space: nowrap;
+			overflow: hidden;
+			text-overflow: ellipsis;
+			max-width: 420px;
+		}
+
+		.topbar-right {
+			display: flex;
+			align-items: center;
+			gap: 8px;
+			flex-shrink: 0;
+		}
+
+		.sse-indicator {
+			display: inline-flex;
+			align-items: center;
+			gap: 6px;
+			font-family: var(--font-mono);
+			font-size: 11.5px;
+			color: var(--ink-2);
+			padding: 3px 8px;
+			border: 1px solid var(--hairline);
+			border-radius: 4px;
+			background: var(--paper);
+		}
+
+		.sse-dot {
+			width: 7px;
+			height: 7px;
+			border-radius: 50%;
+			background: var(--ink-3);
+		}
+		.sse-dot.live { background: var(--ok); }
+		.sse-dot.warn { background: var(--warn); }
+		.sse-dot.err { background: var(--err); }
+
+		/* Buttons & Controls */
+		.btn {
+			display: inline-flex;
+			align-items: center;
+			gap: 5px;
+			padding: 4px 10px;
+			border-radius: 4px;
+			border: 1px solid var(--border);
+			background: var(--surface);
+			color: var(--ink);
+			cursor: pointer;
+			font-weight: 500;
+			line-height: 1.35;
+			text-decoration: none;
+			white-space: nowrap;
+		}
+		.btn:hover { background: var(--vellum); }
+		.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+		.btn-primary {
+			background: var(--accent);
+			border-color: var(--accent);
+			color: #fbfaf6;
+		}
+		.btn-primary:hover { background: #163d5f; }
+		.btn-danger {
+			border-color: #d6a4a4;
+			color: var(--err);
+			background: var(--err-bg);
+		}
+		.btn-danger:hover { background: #f1d4d4; }
+		.btn-sm { padding: 3px 8px; font-size: 12px; }
+
+		.input, .select {
+			background: var(--surface);
+			border: 1px solid var(--border);
+			border-radius: 4px;
+			padding: 4px 8px;
+			color: var(--ink);
+			outline: none;
+		}
+		.input:focus, .select:focus {
+			border-color: var(--accent);
+		}
+
+		/* Body Split */
+		.workspace {
+			flex: 1 1 auto;
+			display: flex;
+			min-height: 0;
+			overflow: hidden;
+		}
+
+		/* Left Sidebar */
+		aside.sidebar {
+			width: 248px;
+			flex: 0 0 248px;
+			background: var(--surface);
+			border-right: 1px solid var(--hairline);
+			display: flex;
+			flex-direction: column;
+			min-height: 0;
+			overflow: hidden;
+		}
+
+		.sidebar-section {
+			display: flex;
+			flex-direction: column;
+			min-height: 0;
+		}
+
+		.sidebar-section.runs-sec {
+			flex: 1 1 52%;
+			border-bottom: 1px solid var(--hairline);
+		}
+
+		.sidebar-section.families-sec {
+			flex: 1 1 48%;
+		}
+
+		.sidebar-head {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			padding: 9px 12px 7px;
+			font-weight: 600;
+			font-size: 12px;
+			color: var(--ink-2);
+			border-bottom: 1px solid var(--hairline);
+			background: var(--paper);
+		}
+
+		.sidebar-list {
+			flex: 1 1 auto;
+			overflow-y: auto;
+			padding: 6px;
+		}
+
+		.run-item, .family-item {
+			width: 100%;
+			text-align: left;
+			background: transparent;
+			border: 1px solid transparent;
+			border-radius: 4px;
+			padding: 7px 8px;
+			margin-bottom: 3px;
+			cursor: pointer;
+			display: block;
+		}
+		.run-item:hover, .family-item:hover {
+			background: var(--paper);
+			border-color: var(--hairline);
+		}
+		.run-item.active, .family-item.active {
+			background: var(--accent-bg);
+			border-color: #b7cde0;
+		}
+
+		.run-item-title {
+			font-weight: 500;
+			color: var(--ink);
+			white-space: nowrap;
+			overflow: hidden;
+			text-overflow: ellipsis;
+		}
+
+		.run-item-meta {
+			display: flex;
+			justify-content: space-between;
+			align-items: center;
+			gap: 6px;
+			margin-top: 3px;
+			font-size: 11.5px;
+			color: var(--ink-3);
+		}
+
+		/* Status Labels (flat, disciplined, not pills) */
+		.st {
+			display: inline-block;
+			font-family: var(--font-mono);
+			font-size: 11px;
+			font-weight: 500;
+			padding: 1px 6px;
+			border-radius: 3px;
+			border: 1px solid transparent;
+			white-space: nowrap;
+		}
+		.st-running, .st-active, .st-healthy, .st-accepted, .st-succeeded, .st-passed {
+			color: var(--ok);
+			background: var(--ok-bg);
+			border-color: #bdd9cb;
+		}
+		.st-done, .st-cached {
+			color: var(--done);
+			background: var(--done-bg);
+			border-color: #c2d4ca;
+		}
+		.st-parked, .st-pending, .st-pending_review, .st-cooldown, .st-queued, .st-leasing, .st-gated, .st-closing, .st-paused, .st-coalescing, .st-open, .st-claimed {
+			color: var(--warn);
+			background: var(--warn-bg);
+			border-color: #e4cfab;
+		}
+		.st-failed, .st-rejected, .st-drained, .st-stalled, .st-error, .st-blocked, .st-pruned, .st-needs_work, .st-stopped, .st-cancelled, .st-unreviewed {
+			color: var(--err);
+			background: var(--err-bg);
+			border-color: #e3bebe;
+		}
+		.st-evo, .st-neutral {
+			color: var(--ink-2);
+			background: var(--vellum);
+			border-color: var(--hairline);
+		}
+		.st-kind-discovery { color: var(--ok); background: var(--ok-bg); border-color: #bdd9cb; }
+		.st-kind-hypothesis { color: var(--accent); background: var(--accent-bg); border-color: #b7cde0; }
+		.st-kind-counterexample { color: var(--err); background: var(--err-bg); border-color: #e3bebe; }
+		.st-kind-dead_end { color: var(--ink-2); background: var(--vellum); border-color: var(--border); }
+		.st-kind-bound_estimate { color: var(--evo); background: var(--evo-bg); border-color: #d6c3db; }
+		.st-kind-update { color: var(--ink-2); background: var(--paper); border-color: var(--hairline); }
+
+		/* Main Content Column */
+		.main-col {
+			flex: 1 1 auto;
+			display: flex;
+			flex-direction: column;
+			min-width: 0;
+			min-height: 0;
+			overflow: hidden;
+		}
+
+		/* Summary Strip (instrument readout bar) */
+		.readout-strip {
+			display: flex;
+			flex-wrap: nowrap;
+			overflow-x: auto;
+			align-items: stretch;
+			background: var(--surface);
+			border-bottom: 1px solid var(--hairline);
+			flex: 0 0 auto;
+		}
+
+		.readout-cell {
+			padding: 7px 11px;
+			border-right: 1px solid var(--hairline);
+			display: flex;
+			flex-direction: column;
+			justify-content: center;
+			flex: 1 0 102px;
+			min-width: 102px;
+		}
+		.readout-cell:last-child { border-right: none; }
+		.readout-label {
+			font-size: 11px;
+			color: var(--ink-3);
+			margin-bottom: 1px;
+		}
+		.readout-value {
+			font-family: var(--font-mono);
+			font-variant-numeric: tabular-nums;
+			font-size: 14px;
+			font-weight: 600;
+			color: var(--ink);
+		}
+		.readout-sub {
+			font-family: var(--font-mono);
+			font-size: 11px;
+			color: var(--ink-3);
+		}
+
+		/* Tabs Bar */
+		nav.tabs {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			background: var(--surface);
+			border-bottom: 1px solid var(--hairline);
+			padding: 0 16px;
+			flex: 0 0 38px;
+			gap: 12px;
+		}
+
+		.tab-group {
+			display: flex;
+			align-items: stretch;
+			height: 100%;
+			gap: 4px;
+		}
+
+		.tab-btn {
+			background: transparent;
+			border: none;
+			border-bottom: 2px solid transparent;
+			padding: 0 12px;
+			cursor: pointer;
+			font-weight: 500;
+			color: var(--ink-2);
+			display: inline-flex;
+			align-items: center;
+			gap: 6px;
+		}
+		.tab-btn:hover { color: var(--ink); }
+		.tab-btn.active {
+			color: var(--accent);
+			border-bottom-color: var(--accent);
+		}
+		.tab-count {
+			font-family: var(--font-mono);
+			font-size: 11px;
+			color: var(--ink-3);
+		}
+
+		/* Steer Bar (collapsible) */
+		.steer-bar {
+			display: none;
+			align-items: center;
+			gap: 8px;
+			padding: 8px 16px;
+			background: var(--vellum);
+			border-bottom: 1px solid var(--border);
+			flex: 0 0 auto;
+		}
+		.steer-bar.open { display: flex; }
+		.steer-bar input { flex: 1; }
+
+		/* Scrollable Tab Viewport */
+		.tab-viewport {
+			flex: 1 1 auto;
+			overflow-y: auto;
+			padding: 16px 18px 28px;
+			min-height: 0;
+		}
+
+		.panel {
+			background: var(--surface);
+			border: 1px solid var(--hairline);
+			border-radius: 5px;
+			margin-bottom: 16px;
+		}
+
+		.panel-head {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			gap: 10px;
+			padding: 9px 14px;
+			border-bottom: 1px solid var(--hairline);
+			background: var(--paper);
+			border-radius: 5px 5px 0 0;
+		}
+
+		.panel-head h2 {
+			margin: 0;
+			font-size: 13px;
+			font-weight: 600;
+			color: var(--ink);
+		}
+
+		.panel-body {
+			padding: 12px 14px;
+		}
+
+		.panel-body.flush { padding: 0; }
+
+		/* Tables */
+		table.data-table {
+			width: 100%;
+			border-collapse: collapse;
+			font-size: 12.5px;
+		}
+		table.data-table th {
+			text-align: left;
+			font-weight: 600;
+			font-size: 11.5px;
+			color: var(--ink-2);
+			padding: 7px 10px;
+			border-bottom: 1px solid var(--hairline);
+			background: var(--paper);
+			white-space: nowrap;
+		}
+		table.data-table td {
+			padding: 7px 10px;
+			border-bottom: 1px solid var(--hairline);
+			vertical-align: top;
+		}
+		table.data-table tr:last-child td { border-bottom: none; }
+		table.data-table tbody tr.clickable { cursor: pointer; }
+		table.data-table tbody tr.clickable:hover { background: var(--paper); }
+		table.data-table tbody tr.selected { background: var(--accent-bg); }
+		th.r, td.r { text-align: right; }
+
+		.agent-link {
+			background: none;
+			border: none;
+			padding: 0;
+			color: var(--accent);
+			font-weight: 500;
+			cursor: pointer;
+			text-align: left;
+			font-family: var(--font-mono);
+			font-size: 12px;
+		}
+		.agent-link:hover { text-decoration: underline; }
+
+		/* Proportion Bars */
+		.bar-track {
+			height: 7px;
+			background: var(--vellum);
+			border-radius: 2px;
+			overflow: hidden;
+			display: flex;
+			width: 100%;
+		}
+		.bar-track.lg { height: 14px; border-radius: 3px; border: 1px solid var(--hairline); }
+		.bar-seg { height: 100%; }
+		.seg-input { background: #1d4e78; }
+		.seg-cached { background: #2c7a5b; }
+		.seg-cachewrite { background: #5a9685; }
+		.seg-output { background: #b56c1b; }
+		.seg-reasoning { background: #6a3d74; }
+
+		.legend-row {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 14px;
+			margin-top: 8px;
+			font-size: 12px;
+			color: var(--ink-2);
+		}
+		.legend-item {
+			display: inline-flex;
+			align-items: center;
+			gap: 6px;
+		}
+		.swatch {
+			width: 10px;
+			height: 10px;
+			border-radius: 2px;
+			display: inline-block;
+		}
+
+		/* Topology Canvas */
+		.topo-toolbar {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			justify-content: space-between;
+			gap: 10px;
+			padding: 8px 12px;
+			border-bottom: 1px solid var(--hairline);
+			background: var(--paper);
+		}
+		.topo-canvas-wrap {
+			position: relative;
+			width: 100%;
+			height: 460px;
+			background: var(--surface);
+			overflow: hidden;
+			cursor: grab;
+			user-select: none;
+		}
+		.topo-canvas-wrap.dragging { cursor: grabbing; }
+		.topo-svg {
+			width: 100%;
+			height: 100%;
+			display: block;
+		}
+		.topo-node { cursor: pointer; }
+		.topo-node:hover .node-halo { opacity: 1; }
+		.node-halo { opacity: 0; transition: opacity 120ms ease; }
+		@keyframes spinDash {
+			to { stroke-dashoffset: -24; }
+		}
+		.running-ring {
+			animation: spinDash 2.2s linear infinite;
+		}
+
+		/* Two-column grid helpers */
+		.grid-2 {
+			display: grid;
+			grid-template-columns: 1fr 1fr;
+			gap: 16px;
+		}
+		@media (max-width: 1100px) {
+			.grid-2 { grid-template-columns: 1fr; }
+		}
+
+		/* Message Board Visualizer */
+		.board-controls {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			gap: 8px;
+			margin-bottom: 12px;
+		}
+
+		.channel-strip {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 4px;
+			margin-bottom: 12px;
+			border-bottom: 1px solid var(--hairline);
+			padding-bottom: 8px;
+		}
+
+		.chan-btn {
+			background: var(--surface);
+			border: 1px solid var(--hairline);
+			border-radius: 4px;
+			padding: 4px 9px;
+			cursor: pointer;
+			font-family: var(--font-mono);
+			font-size: 11.5px;
+			color: var(--ink-2);
+		}
+		.chan-btn:hover { background: var(--vellum); }
+		.chan-btn.active {
+			background: var(--accent-bg);
+			border-color: var(--accent);
+			color: var(--accent);
+			font-weight: 600;
+		}
+
+		.thread-group {
+			background: var(--surface);
+			border: 1px solid var(--hairline);
+			border-radius: 5px;
+			margin-bottom: 12px;
+			overflow: hidden;
+		}
+
+		.post-card {
+			padding: 11px 14px;
+			border-bottom: 1px solid var(--hairline);
+		}
+		.post-card:last-child { border-bottom: none; }
+		.post-card.is-reply {
+			background: var(--paper);
+			border-left: 2px solid var(--border);
+		}
+		.post-card.is-outdated {
+			opacity: 0.65;
+		}
+		.post-card.highlight {
+			background: var(--accent-bg);
+		}
+
+		.post-header {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: baseline;
+			justify-content: space-between;
+			gap: 8px;
+			margin-bottom: 5px;
+		}
+
+		.post-meta-left {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			gap: 7px;
+		}
+
+		.post-summary {
+			font-weight: 600;
+			font-size: 13px;
+			color: var(--ink);
+			margin-bottom: 6px;
+		}
+
+		.post-body {
+			font-size: 12.5px;
+			color: var(--ink);
+			white-space: pre-wrap;
+			word-break: break-word;
+			background: var(--paper);
+			border: 1px solid var(--hairline);
+			border-radius: 4px;
+			padding: 8px 10px;
+			max-height: 260px;
+			overflow-y: auto;
+			font-family: var(--font-sans);
+		}
+		.post-body.expanded { max-height: none; }
+
+		.post-quote {
+			margin: 6px 0;
+			padding: 6px 10px;
+			border-left: 2px solid var(--accent);
+			background: var(--vellum);
+			font-size: 12px;
+			color: var(--ink-2);
+		}
+
+		.post-refs {
+			margin-top: 7px;
+			display: flex;
+			flex-wrap: wrap;
+			gap: 6px;
+			font-size: 11.5px;
+		}
+
+		.ref-link {
+			background: var(--vellum);
+			border: 1px solid var(--hairline);
+			border-radius: 3px;
+			padding: 2px 7px;
+			cursor: pointer;
+			color: var(--accent);
+			font-family: var(--font-mono);
+			font-size: 11px;
+		}
+		.ref-link:hover { background: var(--accent-bg); }
+
+		/* Live Telemetry Feed */
+		.telemetry-toolbar {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			gap: 8px;
+			margin-bottom: 10px;
+		}
+
+		.ev-type-strip {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 4px;
+			margin-bottom: 10px;
+		}
+
+		.ev-row-detail {
+			background: var(--paper);
+			border-top: 1px solid var(--hairline);
+			padding: 8px 12px;
+			font-family: var(--font-mono);
+			font-size: 11.5px;
+			white-space: pre-wrap;
+			word-break: break-word;
+			max-height: 280px;
+			overflow-y: auto;
+			margin: 0;
+		}
+
+		/* Right Agent Inspector Drawer */
+		aside.inspector {
+			width: 400px;
+			flex: 0 0 400px;
+			background: var(--surface);
+			border-left: 1px solid var(--hairline);
+			display: none;
+			flex-direction: column;
+			min-height: 0;
+			overflow: hidden;
+		}
+		aside.inspector.open { display: flex; }
+
+		.inspector-head {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			padding: 10px 14px;
+			border-bottom: 1px solid var(--hairline);
+			background: var(--paper);
+			gap: 8px;
+		}
+
+		.inspector-body {
+			flex: 1 1 auto;
+			overflow-y: auto;
+			padding: 12px 14px 24px;
+		}
+
+		.kv-grid {
+			display: grid;
+			grid-template-columns: 112px 1fr;
+			gap: 5px 10px;
+			font-size: 12px;
+			margin-bottom: 12px;
+		}
+		.kv-k { color: var(--ink-3); }
+		.kv-v { color: var(--ink); word-break: break-word; }
+
+		.section-title {
+			font-size: 12px;
+			font-weight: 600;
+			color: var(--ink-2);
+			margin: 14px 0 6px;
+			padding-bottom: 4px;
+			border-bottom: 1px solid var(--hairline);
+		}
+
+		.activity-item {
+			padding: 6px 0;
+			border-bottom: 1px solid var(--hairline);
+			font-size: 12px;
+		}
+		.activity-item:last-child { border-bottom: none; }
+
+		.empty-state {
+			padding: 28px 18px;
+			color: var(--ink-2);
+			text-align: left;
+		}
+
+		pre.code-block {
+			background: var(--paper);
+			border: 1px solid var(--hairline);
+			border-radius: 4px;
+			padding: 10px;
+			font-family: var(--font-mono);
+			font-size: 11.5px;
+			white-space: pre-wrap;
+			word-break: break-word;
+			overflow-x: auto;
+			margin: 6px 0 0;
+		}
 	</style>
 </head>
 <body>
-	<header>
-		<strong>one_piece v3 · Topology &amp; Multi-CLI Swarm OS</strong>
-		<div>
-			<a href="/evals" style="color:#58a6ff;text-decoration:none;font-size:12px;margin-right:12px">Eval Observatory →</a>
-			<span id="status-line" class="pill">loading…</span>
+	<div class="app">
+		<header class="topbar">
+			<div class="brand">
+				<span class="brand-mark">one_piece</span>
+				<span class="brand-sep">/</span>
+				<span id="top-run-title" class="run-title-bar muted">No run selected</span>
+				<span id="top-run-status"></span>
+			</div>
+			<div class="topbar-right">
+				<span id="sse-badge" class="sse-indicator"><span id="sse-dot" class="sse-dot"></span><span id="sse-label">idle</span></span>
+				<button id="btn-pause-resume" class="btn btn-sm" style="display:none">Pause</button>
+				<button id="btn-steer-toggle" class="btn btn-sm" style="display:none">Steer</button>
+				<button id="btn-coalesce" class="btn btn-sm btn-danger" style="display:none">Coalesce</button>
+				<a href="/evals" class="btn btn-sm">Eval Observatory</a>
+			</div>
+		</header>
+
+		<div id="steer-bar" class="steer-bar">
+			<input id="steer-input" class="input" type="text" placeholder="Guidance message to inject into the swarm…" />
+			<select id="steer-scope" class="select">
+				<option value="both">Live + next wave</option>
+				<option value="live_workers">Live workers</option>
+				<option value="next_wave">Next wave</option>
+			</select>
+			<button id="btn-steer-send" class="btn btn-primary btn-sm">Send guidance</button>
+			<button id="btn-steer-cancel" class="btn btn-sm">Close</button>
 		</div>
-	</header>
-	<main>
-		<aside>
-			<h3 style="margin-top:0">Runs</h3>
-			<div id="runs-list"></div>
-		</aside>
-		<section id="run-detail">
-			<div class="card">Select a run to inspect agents, tasks, findings, quotas, and live events.</div>
-		</section>
-	</main>
+
+		<div class="workspace">
+			<aside class="sidebar">
+				<div class="sidebar-section runs-sec">
+					<div class="sidebar-head">
+						<span>Runs</span>
+						<span id="runs-count" class="num muted">0</span>
+					</div>
+					<div id="runs-list" class="sidebar-list"></div>
+				</div>
+				<div class="sidebar-section families-sec">
+					<div class="sidebar-head">
+						<span>Families &amp; Subtrees</span>
+						<span id="families-count" class="num muted">0</span>
+					</div>
+					<div id="families-list" class="sidebar-list"></div>
+				</div>
+			</aside>
+
+			<div class="main-col">
+				<div id="readout-strip" class="readout-strip"></div>
+
+				<nav class="tabs">
+					<div class="tab-group" id="tab-group">
+						<button class="tab-btn active" data-tab="topology">Topology <span id="tc-topology" class="tab-count"></span></button>
+						<button class="tab-btn" data-tab="spend">Spend &amp; Quotas <span id="tc-spend" class="tab-count"></span></button>
+						<button class="tab-btn" data-tab="board">Message Board <span id="tc-board" class="tab-count"></span></button>
+						<button class="tab-btn" data-tab="telemetry">Live Telemetry <span id="tc-telemetry" class="tab-count"></span></button>
+						<button class="tab-btn" data-tab="work">Findings &amp; Work <span id="tc-work" class="tab-count"></span></button>
+					</div>
+					<div id="active-family-banner" style="display:none;align-items:center;gap:8px;font-size:12px;">
+						<span id="active-family-label" class="mono"></span>
+						<button id="btn-clear-family" class="btn btn-sm">All families</button>
+					</div>
+				</nav>
+
+				<div id="tab-viewport" class="tab-viewport">
+					<div class="empty-state">Select a run on the left to inspect its topology, token spend, quotas, message board, and live telemetry.</div>
+				</div>
+			</div>
+
+			<aside id="inspector" class="inspector">
+				<div class="inspector-head">
+					<div style="min-width:0">
+						<div id="inspector-title" class="mono" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Agent</div>
+						<div id="inspector-sub" class="muted" style="font-size:11.5px;"></div>
+					</div>
+					<button id="btn-close-inspector" class="btn btn-sm">Close</button>
+				</div>
+				<div id="inspector-body" class="inspector-body"></div>
+			</aside>
+		</div>
+	</div>
+
 	<script data-typecheck="v2-dashboard">
 		// @ts-check
-		/** @typedef {{ id: string; topology: string; status: string; goal: { title: string }; nominatedFindingId?: string }} RunSummary */
-		/** @typedef {{ seq: number; ts: number; type: string; nodeId?: string; data: Record<string, unknown> }} RunEvent */
 
-		/** @type {string | null} */
-		let selectedRunId = null;
+		/**
+		 * @typedef {{ title: string; text: string; rubric?: string }} Goal
+		 * @typedef {{ id: string; topology: string; status: string; statusReason?: string; goal: Goal; budget?: Record<string, number>; spent?: Record<string, number>; nominatedFindingId?: string; nominatedRevision?: number; createdAt: number; updatedAt: number; config?: Record<string, unknown> }} RunRecord
+		 * @typedef {{ id: string; runId: string; handle: string; role: string; driverId: string; model?: string; parentAgentId?: string; subtreeId?: string; boardChannel?: string; depth?: number; taskId?: string; workspace?: string; branch?: string; turns: number; spent?: Record<string, number>; summary?: string; status: string; statusReason?: string; createdAt: number; updatedAt: number }} AgentRecord
+		 * @typedef {{ id: string; title: string; description: string; role?: string; status: string; dependsOn: string[]; leaseOwner?: string; completedBy?: string; ownedPaths?: string[]; result?: string; findingId?: string; createdAt: number; updatedAt: number }} TaskRecord
+		 * @typedef {{ postId: string; reason: string }} BoardReference
+		 * @typedef {{ id: string; board?: string; channel?: string; topic: string; kind?: string; subtreeId?: string; visibility?: string; authorAgentId: string; authorHandle?: string; toAgentIds?: string[]; mentions?: string[]; isDm?: boolean; summary: string; body: string; references?: BoardReference[]; parentPostId?: string; replyToId?: string; quotedPostId?: string; threadId?: string; labels?: Record<string, string>; supersedes?: string; supersededBy?: string; outdated?: boolean; outdatedReason?: string; createdAt: number }} BoardPost
+		 * @typedef {{ checker: string; status: string; message: string; score?: number; durationMs?: number }} CheckReceipt
+		 * @typedef {{ revision: number; claim: string; summary: string; score?: number; treeSha?: string; checks: CheckReceipt[]; at: number }} FindingSubmission
+		 * @typedef {{ round: number; revision: number; reviewerAgentId: string; reviewerDriverId?: string; lens?: string; verdict: string; message: string; confidence?: number; at: number }} ReviewRound
+		 * @typedef {{ id: string; authorAgentId: string; authorDriverId?: string; taskId?: string; claim: string; summary: string; evidence: string[]; level: string; score?: number; status: string; confidence?: number; submissions: FindingSubmission[]; rounds: ReviewRound[]; buildsOn: string[]; createdAt: number; updatedAt: number }} FindingRecord
+		 * @typedef {{ id: string; nodeId: string; taskId?: string; spec: { pool: string; command: string; label?: string }; status: string; exitCode?: number; unitsUsed?: number; queuedAt: number; startedAt?: number; finishedAt?: number; failureDetail?: string; receipt?: { durationMs?: number } }} JobRecord
+		 * @typedef {{ id: string; driverId: string; state: string; cooldownUntil?: number; reason?: string; consecutiveErrors: number; updatedAt: number }} QuotaRecord
+		 * @typedef {{ id: string; kind: string; title: string; markdown: string; nominatedFindingId?: string; createdAt: number }} ReportRecord
+		 * @typedef {{ seq: number; ts: number; runId?: string; type: string; nodeId?: string; data: Record<string, unknown> }} RunEvent
+		 * @typedef {{ driverId: string; models: string[]; agents: number; turns: number; tokens: number; inputTokens: number; outputTokens: number; cachedTokens: number; cacheWriteTokens: number; reasoningTokens: number; usd: number; execMs: number; providerWaitMs: number; errors: number; retries: number; cooldowns: number; drained: number; quotaState: string; cooldownUntil?: number; quotaReason?: string }} ProviderRow
+		 * @typedef {{ role: string; agents: number; running: number; turns: number; tokens: number; usd: number; execMs: number }} RoleRow
+		 * @typedef {{ agentId: string; turns: number; tokens: number; inputTokens: number; outputTokens: number; cachedTokens: number; cacheWriteTokens: number; reasoningTokens: number; cacheHitRate: number | null; usd: number; execMs: number; providerWaitMs: number; parkedWaitMs: number; toolCalls: number; mcpCalls: number; toolErrors: number; lastTool?: string; lastToolAt?: number; lastActivityAt?: number; lastTurnStatus?: string; lastDiffSha?: string; handoffs: number; compactions: number; stalls: number; escalations: number }} AgentTelemetry
+		 * @typedef {{ id: string; parentFamilyId?: string; directorAgentId?: string; name: string; hypothesis?: string; nicheTag?: string; channel: string; depth: number; status: string; pruneReason?: string; bestScore: number | null; agentIds: string[]; runningAgents: number; turns: number; tokens: number; usd: number; postCount: number; findingCount: number; acceptedFindings: number; launchedAt?: number }} FamilyRow
+		 * @typedef {{ crossoverId: string; parentA: string; parentB: string; branchA: string; branchB: string; mode: string; completed: boolean; beatBothParents?: boolean; childScore?: number; parentMaxScore?: number; findingId?: string; ts: number }} CrossoverEdge
+		 * @typedef {{ parentAgentId: string; topology: string; subtreeId: string; depth: number; goalPreview: string; status: string; bestScore?: number; branch?: string; startedAt: number; completedAt?: number }} SubtopologySpan
+		 * @typedef {{ seq: number; ts: number; cumTokens: number; cumInputTokens: number; cumCachedTokens: number; cumOutputTokens: number; cumReasoningTokens: number; cumUsd: number; deltaTokens: number; deltaUsd: number; activeAgents: number; agentId?: string; driverId?: string; familyId?: string }} SpendPoint
+		 * @typedef {{ seq: number; ts: number; type: string; driverId?: string; detail: string; data: Record<string, unknown> }} QuotaEvent
+		 * @typedef {{ seq: number; ts: number; type: string; nodeId?: string; summary: string; data: Record<string, unknown> }} MilestoneEvent
+		 * @typedef {{ totalEvents: number; lastSeq: number; firstEventTs: number | null; lastEventTs: number | null; eventCounts: Record<string, number>; tokens: { total: number; input: number; output: number; cached: number; cacheWrite: number; reasoning: number; usd: number; cacheHitRate: number | null; turns: number }; timing: { wallMs: number; activeMs: number; workerComputeMs: number; execMs: number; providerWaitMs: number; parkedWaitMs: number; waitedMs: number }; toolStats: { totalCalls: number; mcpCalls: number; errors: number; topTools: Array<{ tool: string; calls: number; errors: number; avgDurationMs: number | null }> }; byProvider: ProviderRow[]; byRole: RoleRow[]; byAgent: Record<string, AgentTelemetry>; families: FamilyRow[]; crossovers: CrossoverEdge[]; subtopologies: SubtopologySpan[]; spendSeries: SpendPoint[]; quotaEvents: QuotaEvent[]; milestones: MilestoneEvent[]; boundsHistory: Array<{ seq: number; ts: number; data: Record<string, unknown> }> }} RunTelemetry
+		 * @typedef {{ run: RunRecord; controlState: string; controlCommands: Array<{ id: string; issuedBy: string; createdAt: number; payload: Record<string, unknown> }>; latestBound: Record<string, unknown> | null; agents: AgentRecord[]; tasks: TaskRecord[]; posts: BoardPost[]; findings: FindingRecord[]; jobs: JobRecord[]; quotas: QuotaRecord[]; reports: ReportRecord[]; telemetry: RunTelemetry }} RunDetail
+		 * @typedef {{ agent: AgentRecord; totalEvents: number; events: RunEvent[]; tasks: TaskRecord[]; findings: FindingRecord[]; posts: BoardPost[]; jobs: JobRecord[] }} AgentDetailPayload
+		 * @typedef {{ name: string; path: string; markdown: string }} CheckpointBrief
+		 */
+
+		const state = {
+			/** @type {RunRecord[]} */
+			runs: [],
+			/** @type {string | null} */
+			selectedRunId: null,
+			/** @type {RunDetail | null} */
+			detail: null,
+			/** @type {CheckpointBrief[]} */
+			briefs: [],
+			/** @type {"topology" | "spend" | "board" | "telemetry" | "work"} */
+			activeTab: "topology",
+			/** @type {string | null} */
+			selectedFamilyId: null,
+			/** @type {string | null} */
+			selectedAgentId: null,
+			/** @type {AgentDetailPayload | null} */
+			agentDetail: null,
+			/** @type {RunEvent[]} */
+			liveEvents: [],
+			sseConnected: false,
+			ssePaused: false,
+			/** @type {EventSource | null} */
+			eventSource: null,
+			lastEventSeq: 0,
+			// Topology viewport pan/zoom
+			topoScale: 1,
+			topoTx: 0,
+			topoTy: 0,
+			topoInitializedForRun: "",
+			// Message board filters
+			boardChannel: "all",
+			boardKind: "all",
+			boardAuthor: "all",
+			boardSearch: "",
+			boardShowOutdated: true,
+			/** @type {Set<string>} */
+			expandedPosts: new Set(),
+			/** @type {string | null} */
+			highlightedPostId: null,
+			// Live telemetry filters
+			evCategory: "all",
+			evTypeFilter: "",
+			evAgentFilter: "all",
+			evSearch: "",
+			/** @type {Set<number>} */
+			expandedEventSeqs: new Set(),
+			/** @type {number | null} */
+			refreshTimer: null,
+		};
+
+		// --- Formatting utilities ---
+
+		/** @param {unknown} v */
+		function esc(v) {
+			return String(v ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch] || ch));
+		}
 
 		/** @param {string} text */
-		function escapeHtml(text) {
-			return text.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch] || ch));
+		function renderLightMarkdown(text) {
+			const safe = esc(text);
+			return safe
+				.replace(/^### (.+)$/gm, "<strong style=\"display:block;margin-top:6px;\">$1</strong>")
+				.replace(/^## (.+)$/gm, "<strong style=\"display:block;font-size:13.5px;margin-top:6px;\">$1</strong>")
+				.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+				.replace(/`([^`\n]+)`/g, "<code class=\"mono\" style=\"background:var(--vellum);padding:1px 4px;border-radius:3px;\">$1</code>");
 		}
 
-		async function refreshRuns() {
-			const res = await fetch("/api/runs");
-			/** @type {{ runs: RunSummary[] }} */
-			const data = await res.json();
-			const container = document.getElementById("runs-list");
-			const status = document.getElementById("status-line");
-			if (status) status.textContent = `${data.runs.length} runs`;
-			if (!container) return;
-			container.innerHTML = data.runs.map((r) => `
-				<button class="run-btn ${r.id === selectedRunId ? "active" : ""}" data-run-id="${escapeHtml(r.id)}">
-					<div><strong>${escapeHtml(r.goal.title.slice(0, 48))}</strong></div>
-					<div style="margin-top:4px"><span class="pill">${escapeHtml(r.topology)}</span><span class="pill">${escapeHtml(r.status)}</span></div>
-				</button>
-			`).join("") || "<p>No runs recorded yet.</p>";
-			for (const btn of container.querySelectorAll("button[data-run-id]")) {
-				btn.addEventListener("click", () => {
-					const id = btn.getAttribute("data-run-id");
-					if (id) void selectRun(id);
-				});
+		/** @param {number} n */
+		function fmtTokens(n) {
+			if (!Number.isFinite(n) || n === 0) return "0";
+			if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
+			if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+			if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+			return String(Math.round(n));
+		}
+
+		/** @param {number} n */
+		function fmtUsd(n) {
+			if (!Number.isFinite(n) || n === 0) return "$0.00";
+			if (n < 0.01) return `$${n.toFixed(4)}`;
+			return `$${n.toFixed(2)}`;
+		}
+
+		/** @param {number} ms */
+		function fmtDuration(ms) {
+			if (!Number.isFinite(ms) || ms <= 0) return "0s";
+			if (ms < 1000) return `${Math.round(ms)}ms`;
+			const sec = Math.round(ms / 1000);
+			if (sec < 60) return `${sec}s`;
+			const min = Math.floor(sec / 60);
+			const remS = sec % 60;
+			if (min < 60) return `${min}m ${remS}s`;
+			const hr = Math.floor(min / 60);
+			const remM = min % 60;
+			return `${hr}h ${remM}m`;
+		}
+
+		/** @param {number | null | undefined} rate */
+		function fmtPct(rate) {
+			if (rate === null || rate === undefined || !Number.isFinite(rate)) return "—";
+			return `${(rate * 100).toFixed(1)}%`;
+		}
+
+		/** @param {number | undefined} ts */
+		function fmtTime(ts) {
+			if (!ts) return "—";
+			const d = new Date(ts);
+			return d.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+		}
+
+		/** @param {number | undefined} ts */
+		function fmtRelOffset(ts) {
+			const start = state.detail?.run.createdAt || state.detail?.telemetry.firstEventTs;
+			if (!ts || !start) return fmtTime(ts);
+			const diff = ts - start;
+			if (diff < 0) return fmtTime(ts);
+			return `+${fmtDuration(diff)}`;
+		}
+
+		/** @param {string} status */
+		function statusBadge(status) {
+			const safe = status || "unknown";
+			return `<span class="st st-${esc(safe)}">${esc(safe)}</span>`;
+		}
+
+		/** @param {string | undefined} agentId */
+		function agentHandle(agentId) {
+			if (!agentId) return "system";
+			const a = state.detail?.agents.find((x) => x.id === agentId);
+			return a ? a.handle : agentId;
+		}
+
+		/** @param {string | undefined} agentId */
+		function agentButton(agentId) {
+			if (!agentId) return `<span class="muted">system</span>`;
+			return `<button class="agent-link" data-open-agent="${esc(agentId)}">${esc(agentHandle(agentId))}</button>`;
+		}
+
+		/** @param {string} type */
+		function eventCategory(type) {
+			if (type.startsWith("driver.tool") || type.startsWith("mcp.tool") || type === "codemode.executed") return "tools";
+			if (type === "agent.turn" || type === "budget.charged" || type === "agent.spawned" || type === "agent.status") return "turns";
+			if (type.startsWith("board.")) return "board";
+			if (type.startsWith("finding.") || type === "run.nominated") return "findings";
+			if (type.startsWith("evolution.") || type.startsWith("topology.") || type.startsWith("bound.") || type.startsWith("adaptive.") || type === "phase.changed") return "evolution";
+			if (type.startsWith("quota.") || type.startsWith("governor.")) return "quotas";
+			if (type.startsWith("run.") || type.includes("error") || type.includes("stalled") || type.includes("handoff") || type.includes("compacted") || type.includes("escalated") || type.startsWith("researcher.")) return "control";
+			return "other";
+		}
+
+		/** @param {RunEvent} ev */
+		function summarizeEvent(ev) {
+			const d = ev.data || {};
+			switch (ev.type) {
+				case "driver.tool_call":
+				case "mcp.tool_call": {
+					const preview = typeof d.argsPreview === "string" ? d.argsPreview.slice(0, 110) : "";
+					return `${String(d.tool || "tool")} ${preview}`;
+				}
+				case "driver.tool_result":
+				case "mcp.tool_result": {
+					const dur = typeof d.durationMs === "number" ? ` · ${fmtDuration(d.durationMs)}` : "";
+					const err = d.isError ? " [ERROR]" : "";
+					const out = typeof d.outputPreview === "string" ? ` · ${d.outputPreview.slice(0, 90)}` : "";
+					return `${String(d.tool || "tool")}${err}${dur}${out}`;
+				}
+				case "agent.turn": {
+					const tok = typeof d.totalTokens === "number" ? fmtTokens(d.totalTokens) : "0";
+					const dur = typeof d.durationMs === "number" ? fmtDuration(d.durationMs) : "";
+					const cache = typeof d.cacheHitRate === "number" ? ` · cache ${fmtPct(d.cacheHitRate)}` : "";
+					const err = typeof d.error === "string" ? ` · ERR: ${d.error.slice(0, 70)}` : "";
+					return `turn #${String(d.turn ?? "?")} · ${String(d.driverId || "")}${d.model ? `/${String(d.model)}` : ""} · ${tok} tok · ${dur}${cache}${err}`;
+				}
+				case "budget.charged": {
+					const tok = typeof d.tokens === "number" ? fmtTokens(d.tokens) : "0";
+					const usd = typeof d.usd === "number" && d.usd > 0 ? ` · ${fmtUsd(d.usd)}` : "";
+					const cached = typeof d.cachedTokens === "number" && d.cachedTokens > 0 ? ` (cached ${fmtTokens(d.cachedTokens)})` : "";
+					return `${String(d.driverId || "")} +${tok} tok${cached}${usd}`;
+				}
+				case "agent.spawned":
+					return `spawned ${String(d.role || "")} on ${String(d.driverId || "")}${d.model ? `/${String(d.model)}` : ""}`;
+				case "agent.status":
+					return `status → ${String(d.status || "")}${d.reason ? ` (${String(d.reason).slice(0, 80)})` : ""}`;
+				case "board.posted":
+					return `[${String(d.channel || "swarm")}] #${String(d.topic || "")} by ${String(d.authorHandle || d.authorAgentId || "")}`;
+				case "board.delivered":
+					return `delivered ${String(d.postId || "")} → ${agentHandle(String(d.recipientAgentId || ""))} via ${String(d.via || "")}`;
+				case "finding.reported":
+					return `rev ${String(d.revision ?? 1)} [${String(d.level || "")}] ${String(d.claim || "").slice(0, 100)}`;
+				case "finding.verification":
+					return `${String(d.scope || "check")} ${String(d.status || "")}${typeof d.score === "number" ? ` score=${d.score}` : ""} · ${String(d.message || "").slice(0, 80)}`;
+				case "finding.verdict":
+					return `verdict ${String(d.verdict || "")}${typeof d.confidence === "number" ? ` (${(d.confidence * 100).toFixed(0)}%)` : ""}`;
+				case "evolution.family_launched":
+					return `family ${String(d.name || d.familyId || "")} [${String(d.nicheTag || "")}]`;
+				case "evolution.family_pruned":
+					return `pruned ${String(d.familyId || "")}: ${String(d.reason || "")}`;
+				case "quota.retry":
+					return `${String(d.driverId || "")} retry #${String(d.attempt ?? 1)} wait ${String(d.waitMs ?? 0)}ms · ${String(d.reason || "")}`;
+				case "quota.cooldown":
+				case "quota.drained":
+					return `${String(d.driverId || "")} ${ev.type.split(".")[1]} · ${String(d.reason || "")}`;
+				case "governor.scaled":
+					return `${String(d.driverId || "")} window ${String(d.prevWindow)} → ${String(d.nextWindow)} (free ${Math.round(Number(d.freeMemMb || 0))}MB)`;
+				case "bound.estimated":
+					return `${String(d.metricName || "score")}: hard=${String(d.hardCeiling ?? "—")} paradigm=${String(d.paradigmCeiling ?? d.estimatedCeiling ?? "—")}`;
+				case "phase.changed":
+					return `${d.from ? `${String(d.from)} → ` : ""}${String(d.to || "")}${d.reason ? ` · ${String(d.reason)}` : ""}`;
+				case "adaptive.morphed":
+					return `${String(d.from || "")} → ${String(d.to || "")}: ${String(d.reason || "")}`;
+				case "agent.handoff":
+					return `${String(d.fromDriver || "")} → ${String(d.toDriver || "")} (${String(d.reasonKind || "handoff")})`;
+				case "agent.compacted":
+					return `${String(d.strategy || "")} ${fmtTokens(Number(d.beforeTokens || 0))} → ${fmtTokens(Number(d.afterTokens || 0))} tok`;
+				default:
+					return JSON.stringify(d).slice(0, 120);
 			}
-			if (!selectedRunId && data.runs[0]) void selectRun(data.runs[0].id);
 		}
 
-		/** @param {string} runId */
-		async function selectRun(runId) {
-			selectedRunId = runId;
-			const [detailRes, evRes] = await Promise.all([
+		// --- Data Fetching & Live SSE ---
+
+		async function fetchRuns() {
+			const res = await fetch("/api/runs");
+			/** @type {{ runs: RunRecord[] }} */
+			const data = await res.json();
+			state.runs = data.runs || [];
+			renderRunsList();
+			if (!state.selectedRunId && state.runs[0]) {
+				await selectRun(state.runs[0].id);
+			}
+		}
+
+		/** @param {string} runId @param {boolean} [isRefresh] */
+		async function selectRun(runId, isRefresh = false) {
+			const changedRun = state.selectedRunId !== runId;
+			state.selectedRunId = runId;
+			if (changedRun) {
+				state.selectedFamilyId = null;
+				state.selectedAgentId = null;
+				state.agentDetail = null;
+				state.boardChannel = "all";
+				state.boardKind = "all";
+				state.boardAuthor = "all";
+				state.evTypeFilter = "";
+				state.evAgentFilter = "all";
+				state.liveEvents = [];
+				state.lastEventSeq = 0;
+				closeInspector();
+			}
+
+			const [detailRes, evRes, briefRes] = await Promise.all([
 				fetch(`/api/runs/${encodeURIComponent(runId)}`),
-				fetch(`/api/runs/${encodeURIComponent(runId)}/events?limit=60`),
+				changedRun ? fetch(`/api/runs/${encodeURIComponent(runId)}/events?tail=1&limit=350`) : Promise.resolve(null),
+				fetch(`/api/runs/${encodeURIComponent(runId)}/briefs`),
 			]);
-			const detail = await detailRes.json();
-			/** @type {{ events: RunEvent[] }} */
-			const evData = await evRes.json();
-			const root = document.getElementById("run-detail");
-			if (!root) return;
-			root.innerHTML = `
-				<div class="card">
-					<h2 style="margin:0 0 8px 0">${escapeHtml(String(detail.run.goal.title))}</h2>
-					<span class="pill">topology: ${escapeHtml(String(detail.run.topology))}</span>
-					<span class="pill">status: ${escapeHtml(String(detail.run.status))}</span>
-					<span class="pill">nominated: ${escapeHtml(String(detail.run.nominatedFindingId || "none"))}</span>
+			if (!detailRes.ok) return;
+			/** @type {RunDetail} */
+			state.detail = await detailRes.json();
+
+			if (evRes && evRes.ok) {
+				/** @type {{ events: RunEvent[] }} */
+				const evData = await evRes.json();
+				state.liveEvents = evData.events || [];
+				const tailEv = state.liveEvents[state.liveEvents.length - 1];
+				state.lastEventSeq = tailEv ? tailEv.seq : (state.detail?.telemetry.lastSeq ?? 0);
+			}
+			if (briefRes.ok) {
+				/** @type {{ briefs: CheckpointBrief[] }} */
+				const bData = await briefRes.json();
+				state.briefs = bData.briefs || [];
+			}
+
+			if (changedRun) {
+				connectSse(runId, state.lastEventSeq);
+			}
+
+			renderAll();
+			if (!isRefresh && state.selectedAgentId) {
+				void loadAgentDetail(state.selectedAgentId);
+			}
+		}
+
+		/** @param {string} runId @param {number} afterSeq */
+		function connectSse(runId, afterSeq) {
+			if (state.eventSource) {
+				state.eventSource.close();
+				state.eventSource = null;
+			}
+			state.sseConnected = false;
+			updateSseBadge();
+			const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/stream?afterSeq=${afterSeq}`);
+			state.eventSource = es;
+
+			es.onopen = () => {
+				state.sseConnected = true;
+				updateSseBadge();
+			};
+			es.onerror = () => {
+				state.sseConnected = false;
+				updateSseBadge();
+			};
+			es.onmessage = (msg) => {
+				if (state.ssePaused) return;
+				try {
+					/** @type {RunEvent} */
+					const ev = JSON.parse(msg.data);
+					if (ev.seq > state.lastEventSeq) {
+						state.lastEventSeq = ev.seq;
+						state.liveEvents.push(ev);
+						if (state.liveEvents.length > 600) {
+							state.liveEvents.splice(0, state.liveEvents.length - 600);
+						}
+						updateSseBadge();
+						scheduleSoftRefresh();
+						if (state.activeTab === "telemetry") {
+							renderActiveTab();
+						}
+					}
+				} catch {
+					// Ignore malformed SSE payload
+				}
+			};
+		}
+
+		function scheduleSoftRefresh() {
+			if (state.refreshTimer !== null) return;
+			state.refreshTimer = window.setTimeout(() => {
+				state.refreshTimer = null;
+				if (state.selectedRunId) {
+					void selectRun(state.selectedRunId, true);
+					if (state.selectedAgentId) void loadAgentDetail(state.selectedAgentId);
+				}
+			}, 1200);
+		}
+
+		function updateSseBadge() {
+			const dot = document.getElementById("sse-dot");
+			const label = document.getElementById("sse-label");
+			if (!dot || !label) return;
+			if (!state.selectedRunId) {
+				dot.className = "sse-dot";
+				label.textContent = "idle";
+				return;
+			}
+			if (state.ssePaused) {
+				dot.className = "sse-dot warn";
+				label.textContent = `paused · #${state.lastEventSeq}`;
+				return;
+			}
+			if (state.sseConnected) {
+				const isRunning = state.detail?.run.status === "running";
+				dot.className = isRunning ? "sse-dot live" : "sse-dot";
+				label.textContent = `${isRunning ? "live" : "synced"} · #${state.lastEventSeq}`;
+			} else {
+				dot.className = "sse-dot warn";
+				label.textContent = `reconnecting · #${state.lastEventSeq}`;
+			}
+		}
+
+		/** @param {string} agentId */
+		async function openAgentInspector(agentId) {
+			if (!state.selectedRunId) return;
+			state.selectedAgentId = agentId;
+			const drawer = document.getElementById("inspector");
+			if (drawer) drawer.classList.add("open");
+			renderInspector();
+			await loadAgentDetail(agentId);
+			if (state.activeTab === "topology") renderActiveTab();
+		}
+
+		/** @param {string} agentId */
+		async function loadAgentDetail(agentId) {
+			if (!state.selectedRunId) return;
+			const res = await fetch(`/api/runs/${encodeURIComponent(state.selectedRunId)}/agents/${encodeURIComponent(agentId)}?limit=250`);
+			if (!res.ok) return;
+			state.agentDetail = await res.json();
+			if (state.selectedAgentId === agentId) renderInspector();
+		}
+
+		function closeInspector() {
+			state.selectedAgentId = null;
+			state.agentDetail = null;
+			const drawer = document.getElementById("inspector");
+			if (drawer) drawer.classList.remove("open");
+			if (state.activeTab === "topology") renderActiveTab();
+		}
+
+		/** @param {Record<string, unknown>} payload */
+		async function sendControlCommand(payload) {
+			if (!state.selectedRunId) return;
+			const res = await fetch(`/api/runs/${encodeURIComponent(state.selectedRunId)}/control`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(payload),
+			});
+			if (res.ok) {
+				await selectRun(state.selectedRunId, true);
+			}
+		}
+
+		// --- Top Chrome & Sidebar Renderers ---
+
+		function renderAll() {
+			renderRunsList();
+			renderTopBar();
+			renderFamiliesList();
+			renderReadoutStrip();
+			renderTabCounts();
+			renderActiveTab();
+			if (state.selectedAgentId) renderInspector();
+			updateSseBadge();
+		}
+
+		function renderTopBar() {
+			const titleEl = document.getElementById("top-run-title");
+			const statusEl = document.getElementById("top-run-status");
+			const btnPause = document.getElementById("btn-pause-resume");
+			const btnSteer = document.getElementById("btn-steer-toggle");
+			const btnCoalesce = document.getElementById("btn-coalesce");
+			const d = state.detail;
+			if (!d) {
+				if (titleEl) titleEl.textContent = "No run selected";
+				if (statusEl) statusEl.innerHTML = "";
+				if (btnPause) btnPause.style.display = "none";
+				if (btnSteer) btnSteer.style.display = "none";
+				if (btnCoalesce) btnCoalesce.style.display = "none";
+				return;
+			}
+			if (titleEl) {
+				titleEl.textContent = d.run.goal.title || d.run.id;
+				titleEl.classList.remove("muted");
+			}
+			if (statusEl) {
+				const ctl = d.controlState && d.controlState !== "running" ? ` ${statusBadge(d.controlState)}` : "";
+				statusEl.innerHTML = `${statusBadge(d.run.status)} <span class="st st-neutral">${esc(d.run.topology)}</span>${ctl}`;
+			}
+			const live = d.run.status === "running" || d.run.status === "closing";
+			if (btnPause) {
+				btnPause.style.display = live ? "inline-flex" : "none";
+				btnPause.textContent = d.controlState === "paused" ? "Resume" : "Pause";
+			}
+			if (btnSteer) btnSteer.style.display = live ? "inline-flex" : "none";
+			if (btnCoalesce) btnCoalesce.style.display = live ? "inline-flex" : "none";
+		}
+
+		function renderRunsList() {
+			const list = document.getElementById("runs-list");
+			const count = document.getElementById("runs-count");
+			if (count) count.textContent = String(state.runs.length);
+			if (!list) return;
+			if (!state.runs.length) {
+				list.innerHTML = `<div class="empty-state" style="padding:12px 8px;font-size:12px;">No runs recorded in this store yet. Launch a run or pass <code>--db &lt;trace.db&gt;</code>.</div>`;
+				return;
+			}
+			list.innerHTML = state.runs
+				.map((r) => {
+					const tok = Number(r.spent?.tokens || 0);
+					return `
+						<button class="run-item ${r.id === state.selectedRunId ? "active" : ""}" data-run-id="${esc(r.id)}">
+							<div class="run-item-title" title="${esc(r.goal?.title || r.id)}">${esc(r.goal?.title || r.id)}</div>
+							<div class="run-item-meta">
+								<span>${statusBadge(r.status)} <span class="mono">${esc(r.topology)}</span></span>
+								<span class="num">${tok > 0 ? fmtTokens(tok) : ""}</span>
+							</div>
+						</button>
+					`;
+				})
+				.join("");
+		}
+
+		function renderFamiliesList() {
+			const list = document.getElementById("families-list");
+			const count = document.getElementById("families-count");
+			const banner = document.getElementById("active-family-banner");
+			const bannerLabel = document.getElementById("active-family-label");
+			const fams = state.detail?.telemetry.families || [];
+			if (count) count.textContent = String(fams.length);
+			if (banner && bannerLabel) {
+				if (state.selectedFamilyId) {
+					const f = fams.find((x) => x.id === state.selectedFamilyId);
+					banner.style.display = "inline-flex";
+					bannerLabel.textContent = `Family: ${f ? f.name : state.selectedFamilyId}`;
+				} else {
+					banner.style.display = "none";
+				}
+			}
+			if (!list) return;
+			if (!fams.length) {
+				list.innerHTML = `<div class="muted" style="padding:10px 8px;font-size:12px;">No subtrees or families yet.</div>`;
+				return;
+			}
+			const allBtn = `
+				<button class="family-item ${state.selectedFamilyId === null ? "active" : ""}" data-family-id="">
+					<div class="run-item-title">All families</div>
+					<div class="run-item-meta">
+						<span>${state.detail?.agents.length || 0} agents</span>
+						<span class="num">${fmtTokens(state.detail?.telemetry.tokens.total || 0)}</span>
+					</div>
+				</button>
+			`;
+			const rows = fams
+				.map((f) => {
+					const scoreTxt = f.bestScore !== null ? ` · ${f.bestScore.toFixed(2)}` : "";
+					return `
+						<button class="family-item ${state.selectedFamilyId === f.id ? "active" : ""}" data-family-id="${esc(f.id)}">
+							<div class="run-item-title">${esc(f.name)}</div>
+							<div class="run-item-meta">
+								<span>${statusBadge(f.status)} <span class="num">${f.agentIds.length}a${scoreTxt}</span></span>
+								<span class="num">${fmtTokens(f.tokens)}</span>
+							</div>
+						</button>
+					`;
+				})
+				.join("");
+			list.innerHTML = allBtn + rows;
+		}
+
+		function renderReadoutStrip() {
+			const el = document.getElementById("readout-strip");
+			const d = state.detail;
+			if (!el) return;
+			if (!d) {
+				el.innerHTML = "";
+				return;
+			}
+			const t = d.telemetry;
+			const runningCount = d.agents.filter((a) => a.status === "running").length;
+			const budgetTok = Number(d.run.budget?.tokens || 0);
+			const budgetStr = budgetTok > 0 ? `/ ${fmtTokens(budgetTok)} (${((t.tokens.total / budgetTok) * 100).toFixed(0)}%)` : "uncapped";
+			const bestFinding = d.findings.find((f) => f.id === d.run.nominatedFindingId) ||
+				[...d.findings].sort((a, b) => (b.score ?? -Infinity) - (a.score ?? -Infinity))[0];
+			const bestScore = bestFinding?.score ?? bestFinding?.submissions?.at(-1)?.score;
+			const parFactor = t.timing.activeMs > 0 ? t.timing.workerComputeMs / t.timing.activeMs : 0;
+			const healthyQuotas = d.quotas.filter((q) => q.state === "healthy").length;
+			const degradedQuotas = d.quotas.filter((q) => q.state !== "healthy").length;
+
+			el.innerHTML = `
+				<div class="readout-cell">
+					<span class="readout-label">Agents</span>
+					<span class="readout-value">${runningCount} / ${d.agents.length}</span>
+					<span class="readout-sub">${t.tokens.turns} turns · ${t.families.length} fam</span>
 				</div>
-				<div class="card">
-					<h3 style="margin-top:0">Agents (${detail.agents.length})</h3>
-					<table><thead><tr><th>ID</th><th>Role</th><th>Driver</th><th>Status</th><th>Turns</th></tr></thead>
-					<tbody>${detail.agents.map((/** @type {any} */ a) => `<tr><td>${escapeHtml(a.handle)}</td><td>${escapeHtml(a.role)}</td><td>${escapeHtml(a.driverId)}</td><td>${escapeHtml(a.status)}</td><td>${a.turns}</td></tr>`).join("")}</tbody></table>
+				<div class="readout-cell">
+					<span class="readout-label">Total Tokens</span>
+					<span class="readout-value">${fmtTokens(t.tokens.total)}</span>
+					<span class="readout-sub">${esc(budgetStr)} · cache ${fmtPct(t.tokens.cacheHitRate)}</span>
 				</div>
-				<div class="card">
-					<h3 style="margin-top:0">Findings (${detail.findings.length})</h3>
-					<table><thead><tr><th>ID</th><th>Status</th><th>Author</th><th>Claim</th></tr></thead>
-					<tbody>${detail.findings.map((/** @type {any} */ f) => `<tr><td>${escapeHtml(f.id)}</td><td>${escapeHtml(f.status)}</td><td>${escapeHtml(f.authorDriverId || f.authorAgentId)}</td><td>${escapeHtml(f.claim)}</td></tr>`).join("")}</tbody></table>
+				<div class="readout-cell">
+					<span class="readout-label">Spend (USD)</span>
+					<span class="readout-value">${fmtUsd(t.tokens.usd)}</span>
+					<span class="readout-sub">${t.byProvider.length} driver${t.byProvider.length === 1 ? "" : "s"}</span>
 				</div>
-				<div class="card">
-					<h3 style="margin-top:0">Recent Events (${evData.events.length})</h3>
-					<pre>${escapeHtml(evData.events.slice(-30).map((e) => `#${e.seq} ${e.type} ${e.nodeId || ""} ${JSON.stringify(e.data)}`).join("\n"))}</pre>
+				<div class="readout-cell">
+					<span class="readout-label">Wall / Compute</span>
+					<span class="readout-value">${fmtDuration(t.timing.activeMs)}</span>
+					<span class="readout-sub">${fmtDuration(t.timing.workerComputeMs)}${parFactor >= 1.05 ? ` (${parFactor.toFixed(1)}x)` : ""}</span>
+				</div>
+				<div class="readout-cell">
+					<span class="readout-label">Quotas</span>
+					<span class="readout-value">${d.quotas.length ? `${healthyQuotas}/${d.quotas.length} ok` : "—"}</span>
+					<span class="readout-sub">${degradedQuotas > 0 ? `${degradedQuotas} degraded` : `${t.quotaEvents.length} events`}</span>
+				</div>
+				<div class="readout-cell">
+					<span class="readout-label">Best / Findings</span>
+					<span class="readout-value">${typeof bestScore === "number" ? bestScore.toFixed(3) : `${d.findings.filter((f) => f.status === "accepted").length}/${d.findings.length}`}</span>
+					<span class="readout-sub">${d.run.nominatedFindingId ? `nom ${d.run.nominatedFindingId.slice(-6)}` : `${d.posts.length} posts`}</span>
+				</div>
+				<div class="readout-cell">
+					<span class="readout-label">Telemetry</span>
+					<span class="readout-value">${t.totalEvents.toLocaleString()}</span>
+					<span class="readout-sub">${t.toolStats.totalCalls} tools (${t.toolStats.errors} err)</span>
 				</div>
 			`;
 		}
 
-		void refreshRuns();
-		setInterval(() => {
-			void refreshRuns();
-			if (selectedRunId) void selectRun(selectedRunId);
-		}, 3000);
+		function renderTabCounts() {
+			const d = state.detail;
+			const set = (/** @type {string} */ id, /** @type {string} */ txt) => {
+				const el = document.getElementById(id);
+				if (el) el.textContent = txt;
+			};
+			if (!d) {
+				set("tc-topology", "");
+				set("tc-spend", "");
+				set("tc-board", "");
+				set("tc-telemetry", "");
+				set("tc-work", "");
+				return;
+			}
+			set("tc-topology", String(d.agents.length));
+			set("tc-spend", fmtTokens(d.telemetry.tokens.total));
+			set("tc-board", String(d.posts.length));
+			set("tc-telemetry", String(d.telemetry.totalEvents));
+			set("tc-work", String(d.findings.length + d.tasks.length + d.jobs.length));
+		}
+
+		function renderActiveTab() {
+			const vp = document.getElementById("tab-viewport");
+			if (!vp) return;
+			if (!state.detail) {
+				vp.innerHTML = `<div class="empty-state">Select a run on the left to inspect its topology, token spend, quotas, message board, and live telemetry.</div>`;
+				return;
+			}
+			switch (state.activeTab) {
+				case "topology":
+					renderTopologyTab(vp, state.detail);
+					break;
+				case "spend":
+					renderSpendTab(vp, state.detail);
+					break;
+				case "board":
+					renderBoardTab(vp, state.detail);
+					break;
+				case "telemetry":
+					renderTelemetryTab(vp, state.detail);
+					break;
+				case "work":
+					renderWorkTab(vp, state.detail);
+					break;
+			}
+		}
+
+		// =========================================================================
+		// TAB 1: TOPOLOGY VISUALIZER (Circular nodes in tree graph + Family bands)
+		// =========================================================================
+
+		/** @param {string} status */
+		function nodeStatusColors(status) {
+			switch (status) {
+				case "running": return { fill: "#e3f0ea", stroke: "#1f6b4a", ink: "#144931" };
+				case "done": return { fill: "#edf3ef", stroke: "#345c47", ink: "#244232" };
+				case "parked":
+				case "pending": return { fill: "#f6ecd8", stroke: "#945d0e", ink: "#6c4308" };
+				case "stalled":
+				case "failed":
+				case "stopped": return { fill: "#f7e4e4", stroke: "#a42828", ink: "#7c1d1d" };
+				default: return { fill: "#eeeadf", stroke: "#7a7467", ink: "#1a1916" };
+			}
+		}
+
+		/** @param {string} role */
+		function roleGlyph(role) {
+			switch (role) {
+				case "root": return "R";
+				case "planner": return "P";
+				case "explorer": return "E";
+				case "worker":
+				case "leaf": return "W";
+				case "integrator": return "I";
+				case "reviewer": return "V";
+				default: return role.slice(0, 1).toUpperCase();
+			}
+		}
+
+		/**
+		 * @param {HTMLElement} container
+		 * @param {RunDetail} detail
+		 */
+		function renderTopologyTab(container, detail) {
+			const agents = detail.agents;
+			const t = detail.telemetry;
+
+			// Build tree layout coordinates
+			/** @type {Map<string, AgentRecord>} */
+			const byId = new Map();
+			for (const a of agents) byId.set(a.id, a);
+
+			/** @type {Map<string, AgentRecord[]>} */
+			const childrenMap = new Map();
+			/** @type {AgentRecord[]} */
+			const roots = [];
+			for (const a of agents) {
+				if (a.parentAgentId && byId.has(a.parentAgentId)) {
+					const arr = childrenMap.get(a.parentAgentId) || [];
+					arr.push(a);
+					childrenMap.set(a.parentAgentId, arr);
+				} else {
+					roots.push(a);
+				}
+			}
+
+			// Sort children cleanly by family/subtree then createdAt
+			for (const arr of childrenMap.values()) {
+				arr.sort((a, b) => (a.subtreeId || "").localeCompare(b.subtreeId || "") || a.createdAt - b.createdAt);
+			}
+			roots.sort((a, b) => (a.depth ?? 0) - (b.depth ?? 0) || a.createdAt - b.createdAt);
+
+			/** @type {Map<string, { x: number; y: number; depth: number; r: number; hasChildren: boolean; agent: AgentRecord }>} */
+			const pos = new Map();
+			const X_GAP = 188;
+			const Y_GAP = 152;
+			let nextLeafX = 0;
+			let prevLeafFamily = "";
+
+			const maxAgentTokens = Math.max(1, ...agents.map((a) => t.byAgent[a.id]?.tokens || Number(a.spent?.tokens || 0)));
+
+			/**
+			 * @param {AgentRecord} node
+			 * @param {number} depth
+			 * @param {Set<string>} visited
+			 * @returns {number}
+			 */
+			function layoutSubtree(node, depth, visited) {
+				if (visited.has(node.id)) return nextLeafX * X_GAP;
+				visited.add(node.id);
+				const kids = childrenMap.get(node.id) || [];
+				let cx = 0;
+				if (kids.length === 0) {
+					const fam = node.subtreeId || "";
+					if (prevLeafFamily && fam !== prevLeafFamily) nextLeafX += 0.25;
+					cx = nextLeafX * X_GAP;
+					nextLeafX += 1;
+					prevLeafFamily = fam;
+				} else {
+					const xs = kids.map((k) => layoutSubtree(k, depth + 1, visited));
+					cx = (xs[0] + xs[xs.length - 1]) / 2;
+				}
+				const tok = t.byAgent[node.id]?.tokens || Number(node.spent?.tokens || 0);
+				const ratio = Math.sqrt(Math.max(0, tok) / maxAgentTokens);
+				const r = Math.round(18 + ratio * 9);
+				pos.set(node.id, { x: cx, y: depth * Y_GAP, depth, r, hasChildren: kids.length > 0, agent: node });
+				return cx;
+			}
+
+			const visited = new Set();
+			for (const root of roots) {
+				layoutSubtree(root, 0, visited);
+				nextLeafX += 0.5;
+			}
+			// Catch any disconnected cycle nodes
+			for (const a of agents) {
+				if (!visited.has(a.id)) layoutSubtree(a, a.depth ?? 0, visited);
+			}
+
+			// Compute bounding box (expanded below for family boxes and crossover arcs)
+			let minX = Infinity;
+			let maxX = -Infinity;
+			let minY = Infinity;
+			let maxY = -Infinity;
+			for (const p of pos.values()) {
+				minX = Math.min(minX, p.x - 86);
+				maxX = Math.max(maxX, p.x + 86);
+				minY = Math.min(minY, p.y - (p.hasChildren ? 64 : 46));
+				maxY = Math.max(maxY, p.y + (p.hasChildren ? 46 : 64));
+			}
+
+			// Compute family background bounding boxes (excluding "root")
+			/** @type {string[]} */
+			const familyBoxesSvg = [];
+			for (const fam of t.families) {
+				if (fam.id === "root" || fam.agentIds.length === 0) continue;
+				let fx1 = Infinity;
+				let fx2 = -Infinity;
+				let fy1 = Infinity;
+				let fy2 = -Infinity;
+				for (const aid of fam.agentIds) {
+					const p = pos.get(aid);
+					if (!p) continue;
+					fx1 = Math.min(fx1, p.x - 72);
+					fx2 = Math.max(fx2, p.x + 72);
+					fy1 = Math.min(fy1, p.y - (p.hasChildren ? 58 : 44));
+					fy2 = Math.max(fy2, p.y + (p.hasChildren ? 38 : 54));
+				}
+				if (!Number.isFinite(fx1)) continue;
+				const scoreTxt = fam.bestScore !== null ? ` · ${fam.bestScore.toFixed(2)}` : "";
+				const maxNameChars = fam.agentIds.length === 1 ? 16 : 24;
+				const shortName = fam.name.length > maxNameChars ? `${fam.name.slice(0, maxNameChars - 1)}…` : fam.name;
+				const boxTitle = `${shortName}${scoreTxt}`;
+				const minLabelW = Math.ceil(boxTitle.length * 6.8 + 20);
+				if (fx2 - fx1 < minLabelW) {
+					const extra = (minLabelW - (fx2 - fx1)) / 2;
+					fx1 -= extra;
+					fx2 += extra;
+				}
+				minX = Math.min(minX, fx1 - 22);
+				maxX = Math.max(maxX, fx2 + 22);
+				minY = Math.min(minY, fy1 - 18);
+				maxY = Math.max(maxY, fy2 + 18);
+
+				const isSel = state.selectedFamilyId === fam.id;
+				const isDim = state.selectedFamilyId !== null && !isSel;
+				const stroke = isSel ? "#1d4e78" : fam.status === "pruned" ? "#d5c7c7" : "#d8d1c2";
+				const fill = isSel ? "#edf3f8" : fam.status === "pruned" ? "#f5efef" : "#f3f0e7";
+				familyBoxesSvg.push(`
+					<g data-family-box="${esc(fam.id)}" style="cursor:pointer;opacity:${isDim ? 0.38 : 1}">
+						<rect x="${fx1}" y="${fy1}" width="${fx2 - fx1}" height="${fy2 - fy1}" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="${isSel ? 1.5 : 1}" stroke-dasharray="${fam.status === "pruned" ? "4 3" : ""}" />
+						<text x="${fx1 + 8}" y="${fy1 + 14}" fill="${isSel ? "#1d4e78" : "#524e44"}" font-size="10.5" font-weight="600" font-family="IBM Plex Mono, monospace">${esc(boxTitle)}</text>
+					</g>
+				`);
+			}
+
+			// Parent -> Child edges
+			/** @type {string[]} */
+			const edgesSvg = [];
+			for (const a of agents) {
+				if (!a.parentAgentId) continue;
+				const p1 = pos.get(a.parentAgentId);
+				const p2 = pos.get(a.id);
+				if (!p1 || !p2) continue;
+				const inSelectedFam =
+					!state.selectedFamilyId ||
+					a.subtreeId === state.selectedFamilyId ||
+					byId.get(a.parentAgentId)?.subtreeId === state.selectedFamilyId;
+				const startY = p1.y + p1.r;
+				const endY = p2.y - (p2.hasChildren ? p2.r + 32 : p2.r);
+				const midY = (startY + endY) / 2;
+				edgesSvg.push(
+					`<path d="M ${p1.x} ${startY} C ${p1.x} ${midY}, ${p2.x} ${midY}, ${p2.x} ${endY}" fill="none" stroke="${inSelectedFam ? "#9f9786" : "#dfd9ca"}" stroke-width="1.3" />`,
+				);
+			}
+
+			// Crossover arcs routed cleanly below leaf labels
+			/** @type {string[]} */
+			const crossoverSvg = [];
+			for (const xo of t.crossovers) {
+				const fA = detail.findings.find((f) => f.id === xo.parentA);
+				const fB = detail.findings.find((f) => f.id === xo.parentB);
+				const pA = fA ? pos.get(fA.authorAgentId) : undefined;
+				const pB = fB ? pos.get(fB.authorAgentId) : undefined;
+				if (pA && pB && pA !== pB) {
+					const sYA = pA.y + pA.r + (pA.hasChildren ? 10 : 38);
+					const sYB = pB.y + pB.r + (pB.hasChildren ? 10 : 38);
+					const mx = (pA.x + pB.x) / 2;
+					const my = Math.max(sYA, sYB) + 38;
+					maxY = Math.max(maxY, my + 16);
+					crossoverSvg.push(
+						`<path d="M ${pA.x} ${sYA} Q ${mx} ${my} ${pB.x} ${sYB}" fill="none" stroke="#6a3d74" stroke-width="1.4" stroke-dasharray="5 3" />`,
+					);
+				}
+			}
+
+			if (!Number.isFinite(minX)) {
+				minX = -200;
+				maxX = 200;
+				minY = -60;
+				maxY = 200;
+			}
+			const padGraph = 28;
+			minX -= padGraph;
+			maxX += padGraph;
+			minY -= padGraph;
+			maxY += padGraph;
+			const graphW = Math.max(420, maxX - minX);
+			const graphH = Math.max(260, maxY - minY);
+
+			if (state.topoInitializedForRun !== detail.run.id) {
+				state.topoInitializedForRun = detail.run.id;
+				state.topoScale = 1;
+				state.topoTx = 0;
+				state.topoTy = 0;
+			}
+
+			// Circular Nodes (parent labels sit cleanly above circle so outgoing edges never cross text)
+			/** @type {string[]} */
+			const nodesSvg = [];
+			for (const p of pos.values()) {
+				const a = p.agent;
+				const sum = t.byAgent[a.id];
+				const colors = nodeStatusColors(a.status);
+				const isSelected = state.selectedAgentId === a.id;
+				const isDim = state.selectedFamilyId !== null && (a.subtreeId || "root") !== state.selectedFamilyId;
+				const hasAccepted = detail.findings.some((f) => f.authorAgentId === a.id && f.status === "accepted");
+				const hasErr = (sum?.toolErrors || 0) > 0 || a.status === "failed" || a.status === "stalled";
+				const tok = sum?.tokens || Number(a.spent?.tokens || 0);
+				const label = a.handle.length > 18 ? `${a.handle.slice(0, 17)}…` : a.handle;
+				const subLabel = `${a.driverId}${tok > 0 ? ` · ${fmtTokens(tok)}` : ""}`;
+				const nameY = p.hasChildren ? -p.r - 20 : p.r + 15;
+				const subY = p.hasChildren ? -p.r - 8 : p.r + 28;
+
+				nodesSvg.push(`
+					<g class="topo-node" data-open-agent="${esc(a.id)}" transform="translate(${p.x}, ${p.y})" style="opacity:${isDim ? 0.3 : 1}">
+						<circle class="node-halo" r="${p.r + 6}" fill="none" stroke="#1d4e78" stroke-width="1.5" stroke-opacity="0.45" />
+						${isSelected ? `<circle r="${p.r + 5}" fill="none" stroke="#1d4e78" stroke-width="2" />` : ""}
+						${a.status === "running" ? `<circle class="running-ring" r="${p.r + 3.5}" fill="none" stroke="#1f6b4a" stroke-width="1.5" stroke-dasharray="4 4" />` : ""}
+						<circle r="${p.r}" fill="${colors.fill}" stroke="${colors.stroke}" stroke-width="${isSelected ? 2.2 : 1.7}" />
+						<text y="4" text-anchor="middle" fill="${colors.ink}" font-size="11.5" font-weight="600" font-family="IBM Plex Mono, monospace">${esc(roleGlyph(a.role))}</text>
+						${hasAccepted ? `<circle cx="${p.r - 2}" cy="${-p.r + 2}" r="4.5" fill="#1f6b4a" stroke="#fbfaf6" stroke-width="1.5" />` : ""}
+						${hasErr && !hasAccepted ? `<circle cx="${p.r - 2}" cy="${-p.r + 2}" r="4.5" fill="#a42828" stroke="#fbfaf6" stroke-width="1.5" />` : ""}
+						<text y="${nameY}" text-anchor="middle" fill="#1a1916" font-size="11.5" font-weight="500" style="paint-order:stroke;stroke:#fbfaf6;stroke-width:3px;stroke-linejoin:round;">${esc(label)}</text>
+						<text y="${subY}" text-anchor="middle" fill="#7a7467" font-size="10" font-family="IBM Plex Mono, monospace" style="paint-order:stroke;stroke:#fbfaf6;stroke-width:3px;stroke-linejoin:round;">${esc(subLabel)}</text>
+					</g>
+				`);
+			}
+
+			// Goal + Status Context
+			const goalBlock = `
+				<div class="panel">
+					<div class="panel-head">
+						<h2>Topology Graph · ${esc(detail.run.topology)}</h2>
+						<div style="display:flex;align-items:center;gap:6px;">
+							<button class="btn btn-sm" id="topo-zoom-out">−</button>
+							<button class="btn btn-sm" id="topo-zoom-reset">Fit</button>
+							<button class="btn btn-sm" id="topo-zoom-in">+</button>
+						</div>
+					</div>
+					<div class="topo-toolbar">
+						<div style="display:flex;flex-wrap:wrap;gap:12px;font-size:11.5px;color:var(--ink-2);">
+							<span class="legend-item"><span class="swatch" style="background:#1f6b4a;border-radius:50%"></span>running</span>
+							<span class="legend-item"><span class="swatch" style="background:#345c47;border-radius:50%"></span>done</span>
+							<span class="legend-item"><span class="swatch" style="background:#945d0e;border-radius:50%"></span>parked</span>
+							<span class="legend-item"><span class="swatch" style="background:#a42828;border-radius:50%"></span>stalled/failed</span>
+							<span class="legend-item"><span class="mono">R</span> root · <span class="mono">P</span> planner · <span class="mono">W</span> worker · <span class="mono">V</span> reviewer</span>
+							<span class="muted">Click any node to inspect · drag to pan</span>
+						</div>
+						<span class="mono muted" style="font-size:11.5px;">Node size = token share</span>
+					</div>
+					<div id="topo-canvas-wrap" class="topo-canvas-wrap">
+						${
+							agents.length === 0
+								? `<div class="empty-state">No agents spawned in this run yet.</div>`
+								: `<svg id="topo-svg" class="topo-svg" viewBox="${minX} ${minY} ${graphW} ${graphH}" preserveAspectRatio="xMidYMid meet">
+										<g id="topo-viewport-g" transform="translate(${state.topoTx}, ${state.topoTy}) scale(${state.topoScale})">
+											${familyBoxesSvg.join("")}
+											${edgesSvg.join("")}
+											${crossoverSvg.join("")}
+											${nodesSvg.join("")}
+										</g>
+									</svg>`
+						}
+					</div>
+				</div>
+			`;
+
+			// Selected Family Summary or Goal Summary + Milestones
+			const activeFamily = state.selectedFamilyId ? t.families.find((f) => f.id === state.selectedFamilyId) : null;
+			const contextPanel = activeFamily
+				? `
+					<div class="panel">
+						<div class="panel-head">
+							<h2>Family: ${esc(activeFamily.name)} ${activeFamily.nicheTag ? `<span class="mono muted">[${esc(activeFamily.nicheTag)}]</span>` : ""}</h2>
+							${statusBadge(activeFamily.status)}
+						</div>
+						<div class="panel-body">
+							${activeFamily.hypothesis ? `<div style="margin-bottom:8px;">${esc(activeFamily.hypothesis)}</div>` : ""}
+							${activeFamily.pruneReason ? `<div style="color:var(--err);margin-bottom:8px;">Pruned: ${esc(activeFamily.pruneReason)}</div>` : ""}
+							<div class="mono muted" style="font-size:12px;">
+								Channel: <strong>${esc(activeFamily.channel)}</strong> ·
+								Agents: <strong>${activeFamily.agentIds.length}</strong> ·
+								Tokens: <strong>${fmtTokens(activeFamily.tokens)}</strong> ·
+								Findings: <strong>${activeFamily.acceptedFindings}/${activeFamily.findingCount}</strong> ·
+								Best score: <strong>${activeFamily.bestScore !== null ? activeFamily.bestScore.toFixed(4) : "—"}</strong>
+							</div>
+						</div>
+					</div>
+				`
+				: `
+					<div class="panel">
+						<div class="panel-head">
+							<h2>Goal &amp; Run Summary</h2>
+							<span class="mono muted">${esc(detail.run.id)}</span>
+						</div>
+						<div class="panel-body">
+							<div style="white-space:pre-wrap;margin-bottom:6px;">${esc(detail.run.goal.text || detail.run.goal.title)}</div>
+							${detail.run.goal.rubric ? `<div class="sec" style="font-size:12px;margin-top:6px;"><strong>Rubric:</strong> ${esc(detail.run.goal.rubric)}</div>` : ""}
+							${detail.run.statusReason ? `<div class="sec" style="font-size:12px;margin-top:6px;"><strong>Outcome:</strong> ${esc(detail.run.statusReason)}</div>` : ""}
+						</div>
+					</div>
+				`;
+
+			// Milestones / Phases / Crossovers / Handoffs
+			const milestones = [...t.milestones].reverse().slice(0, 25);
+			const milestonePanel = `
+				<div class="panel">
+					<div class="panel-head">
+						<h2>Run Milestones, Phases &amp; Handoffs</h2>
+						<span class="num muted">${t.milestones.length} recorded</span>
+					</div>
+					<div class="panel-body flush">
+						${
+							milestones.length === 0
+								? `<div class="empty-state" style="padding:14px;">No phase changes, family launches, handoffs, or checkpoints recorded yet.</div>`
+								: `<table class="data-table">
+									<thead><tr><th>Seq</th><th>Offset</th><th>Type</th><th>Agent</th><th>Summary</th></tr></thead>
+									<tbody>
+										${milestones
+											.map(
+												(m) => `<tr>
+													<td class="num muted">#${m.seq}</td>
+													<td class="num muted">${esc(fmtRelOffset(m.ts))}</td>
+													<td class="mono">${esc(m.type)}</td>
+													<td>${agentButton(m.nodeId)}</td>
+													<td>${esc(m.summary)}</td>
+												</tr>`,
+											)
+											.join("")}
+									</tbody>
+								</table>`
+						}
+					</div>
+				</div>
+			`;
+
+			container.innerHTML = goalBlock + contextPanel + milestonePanel;
+			wireTopologyInteractions();
+		}
+
+		/** @type {{ active: boolean; startX: number; startY: number; origTx: number; origTy: number }} */
+		const topoDrag = { active: false, startX: 0, startY: 0, origTx: 0, origTy: 0 };
+
+		function applyTopoTransform() {
+			const g = document.getElementById("topo-viewport-g");
+			if (g) g.setAttribute("transform", `translate(${state.topoTx}, ${state.topoTy}) scale(${state.topoScale})`);
+		}
+
+		window.addEventListener("mousemove", (e) => {
+			if (!topoDrag.active) return;
+			state.topoTx = topoDrag.origTx + (e.clientX - topoDrag.startX);
+			state.topoTy = topoDrag.origTy + (e.clientY - topoDrag.startY);
+			applyTopoTransform();
+		});
+		window.addEventListener("mouseup", () => {
+			if (!topoDrag.active) return;
+			topoDrag.active = false;
+			document.getElementById("topo-canvas-wrap")?.classList.remove("dragging");
+		});
+
+		function wireTopologyInteractions() {
+			const wrap = document.getElementById("topo-canvas-wrap");
+			document.getElementById("topo-zoom-in")?.addEventListener("click", () => {
+				state.topoScale = Math.min(3.5, state.topoScale * 1.2);
+				applyTopoTransform();
+			});
+			document.getElementById("topo-zoom-out")?.addEventListener("click", () => {
+				state.topoScale = Math.max(0.35, state.topoScale / 1.2);
+				applyTopoTransform();
+			});
+			document.getElementById("topo-zoom-reset")?.addEventListener("click", () => {
+				state.topoScale = 1;
+				state.topoTx = 0;
+				state.topoTy = 0;
+				applyTopoTransform();
+			});
+			if (wrap) {
+				wrap.addEventListener("mousedown", (e) => {
+					const target = /** @type {HTMLElement | null} */ (e.target);
+					if (target && target.closest(".topo-node")) return;
+					topoDrag.active = true;
+					topoDrag.startX = e.clientX;
+					topoDrag.startY = e.clientY;
+					topoDrag.origTx = state.topoTx;
+					topoDrag.origTy = state.topoTy;
+					wrap.classList.add("dragging");
+				});
+				wrap.addEventListener(
+					"wheel",
+					(e) => {
+						e.preventDefault();
+						const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+						state.topoScale = Math.min(3.5, Math.max(0.35, state.topoScale * factor));
+						applyTopoTransform();
+					},
+					{ passive: false },
+				);
+			}
+			for (const box of document.querySelectorAll("[data-family-box]")) {
+				box.addEventListener("click", () => {
+					const fid = box.getAttribute("data-family-box");
+					state.selectedFamilyId = state.selectedFamilyId === fid ? null : fid;
+					renderAll();
+				});
+			}
+		}
+
+		// =========================================================================
+		// TAB 2: SPEND, TOKENS, TIMING, QUOTAS & ROOFLINE BOUNDS
+		// =========================================================================
+
+		/** @param {SpendPoint[]} series */
+		function renderSpendChartSvg(series) {
+			if (series.length < 2) {
+				return `<div class="muted" style="padding:16px 4px;font-size:12px;">Need at least 2 budget/turn checkpoints to plot spend trajectory (${series.length} recorded).</div>`;
+			}
+			const W = 820;
+			const H = 220;
+			const padL = 62;
+			const padR = 36;
+			const padT = 16;
+			const padB = 34;
+			const plotW = W - padL - padR;
+			const plotH = H - padT - padB;
+
+			const t0 = series[0].ts;
+			const t1 = Math.max(t0 + 1, series[series.length - 1].ts);
+			const maxTok = Math.max(1, series[series.length - 1].cumTokens);
+
+			const xOf = (/** @type {number} */ ts) => padL + ((ts - t0) / (t1 - t0)) * plotW;
+			const yOf = (/** @type {number} */ tok) => padT + plotH - (tok / maxTok) * plotH;
+
+			const totalPts = series.map((p) => `${xOf(p.ts).toFixed(1)},${yOf(p.cumTokens).toFixed(1)}`).join(" ");
+			const cachedPts = series.map((p) => `${xOf(p.ts).toFixed(1)},${yOf(p.cumCachedTokens).toFixed(1)}`).join(" ");
+			const areaTotal = `M ${padL},${padT + plotH} L ${totalPts} L ${xOf(series[series.length - 1].ts).toFixed(1)},${padT + plotH} Z`;
+			const areaCached = `M ${padL},${padT + plotH} L ${cachedPts} L ${xOf(series[series.length - 1].ts).toFixed(1)},${padT + plotH} Z`;
+
+			const yTicks = [0, 0.25, 0.5, 0.75, 1];
+			const gridSvg = yTicks
+				.map((f) => {
+					const y = padT + plotH - f * plotH;
+					return `
+						<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#e6e1d4" stroke-width="1" />
+						<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#7a7467" font-size="10.5" font-family="IBM Plex Mono, monospace">${esc(fmtTokens(maxTok * f))}</text>
+					`;
+				})
+				.join("");
+
+			const xTicks = [0, 0.25, 0.5, 0.75, 1];
+			const xAxisSvg = xTicks
+				.map((f) => {
+					const ts = t0 + f * (t1 - t0);
+					const x = xOf(ts);
+					const anchor = f === 0 ? "start" : f === 1 ? "end" : "middle";
+					return `<text x="${x.toFixed(1)}" y="${H - 10}" text-anchor="${anchor}" fill="#7a7467" font-size="10.5" font-family="IBM Plex Mono, monospace">${esc(fmtDuration(ts - t0))}</text>`;
+				})
+				.join("");
+
+			const dots = series
+				.map((p) => {
+					const title = `#${p.seq} (${fmtDuration(p.ts - t0)}) · ${agentHandle(p.agentId)} (${p.driverId || ""}) · +${fmtTokens(p.deltaTokens)} → ${fmtTokens(p.cumTokens)} tok${p.cumUsd > 0 ? ` · ${fmtUsd(p.cumUsd)}` : ""}`;
+					return `<circle cx="${xOf(p.ts).toFixed(1)}" cy="${yOf(p.cumTokens).toFixed(1)}" r="3" fill="#1d4e78"><title>${esc(title)}</title></circle>`;
+				})
+				.join("");
+
+			return `
+				<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;">
+					${gridSvg}
+					<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#c9c1af" stroke-width="1" />
+					<line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#c9c1af" stroke-width="1" />
+					<path d="${areaTotal}" fill="#1d4e78" fill-opacity="0.10" />
+					<path d="${areaCached}" fill="#2c7a5b" fill-opacity="0.18" />
+					<polyline points="${totalPts}" fill="none" stroke="#1d4e78" stroke-width="2" />
+					<polyline points="${cachedPts}" fill="none" stroke="#2c7a5b" stroke-width="1.5" stroke-dasharray="4 3" />
+					${dots}
+					${xAxisSvg}
+				</svg>
+				<div class="legend-row">
+					<span class="legend-item"><span class="swatch seg-input"></span>Cumulative total tokens (${fmtTokens(maxTok)})</span>
+					<span class="legend-item"><span class="swatch seg-cached"></span>Cumulative cached reads (${fmtTokens(series[series.length - 1].cumCachedTokens)})</span>
+					<span class="muted">Hover points for per-turn breakdown</span>
+				</div>
+			`;
+		}
+
+		/**
+		 * @param {HTMLElement} container
+		 * @param {RunDetail} detail
+		 */
+		function renderSpendTab(container, detail) {
+			const t = detail.telemetry;
+			const tok = t.tokens;
+			const sumParts = Math.max(1, tok.input + tok.cached + tok.cacheWrite + tok.output + tok.reasoning);
+			const pct = (/** @type {number} */ v) => ((v / sumParts) * 100).toFixed(2);
+			const budgetTok = Number(detail.run.budget?.tokens || 0);
+			const budgetUsd = Number(detail.run.budget?.usd || 0);
+
+			// Filter agents by selected family if active
+			const filteredAgents = state.selectedFamilyId
+				? detail.agents.filter((a) => (a.subtreeId || "root") === state.selectedFamilyId)
+				: detail.agents;
+
+			const compositionHtml = `
+				<div class="panel">
+					<div class="panel-head">
+						<h2>Token Composition &amp; Budget</h2>
+						<span class="num sec">Total ${fmtTokens(tok.total)} tok · ${fmtUsd(tok.usd)} · Cache hit ${fmtPct(tok.cacheHitRate)}</span>
+					</div>
+					<div class="panel-body">
+						<div class="bar-track lg">
+							<div class="bar-seg seg-input" style="width:${pct(tok.input)}%" title="Uncached input: ${fmtTokens(tok.input)}"></div>
+							<div class="bar-seg seg-cached" style="width:${pct(tok.cached)}%" title="Cached read: ${fmtTokens(tok.cached)}"></div>
+							<div class="bar-seg seg-cachewrite" style="width:${pct(tok.cacheWrite)}%" title="Cache write: ${fmtTokens(tok.cacheWrite)}"></div>
+							<div class="bar-seg seg-output" style="width:${pct(tok.output)}%" title="Output: ${fmtTokens(tok.output)}"></div>
+							<div class="bar-seg seg-reasoning" style="width:${pct(tok.reasoning)}%" title="Reasoning: ${fmtTokens(tok.reasoning)}"></div>
+						</div>
+						<div class="legend-row">
+							<span class="legend-item"><span class="swatch seg-input"></span>Input <strong class="num">${fmtTokens(tok.input)}</strong></span>
+							<span class="legend-item"><span class="swatch seg-cached"></span>Cached read <strong class="num">${fmtTokens(tok.cached)}</strong></span>
+							<span class="legend-item"><span class="swatch seg-cachewrite"></span>Cache write <strong class="num">${fmtTokens(tok.cacheWrite)}</strong></span>
+							<span class="legend-item"><span class="swatch seg-output"></span>Output <strong class="num">${fmtTokens(tok.output)}</strong></span>
+							<span class="legend-item"><span class="swatch seg-reasoning"></span>Reasoning <strong class="num">${fmtTokens(tok.reasoning)}</strong></span>
+							${budgetTok > 0 ? `<span class="legend-item">Token cap <strong class="num">${fmtTokens(tok.total)} / ${fmtTokens(budgetTok)}</strong></span>` : ""}
+							${budgetUsd > 0 ? `<span class="legend-item">USD cap <strong class="num">${fmtUsd(tok.usd)} / ${fmtUsd(budgetUsd)}</strong></span>` : ""}
+						</div>
+					</div>
+				</div>
+			`;
+
+			const chartAndTimingHtml = `
+				<div class="grid-2">
+					<div class="panel">
+						<div class="panel-head">
+							<h2>Cumulative Token Trajectory</h2>
+							<span class="num muted">${t.spendSeries.length} checkpoints</span>
+						</div>
+						<div class="panel-body">${renderSpendChartSvg(t.spendSeries)}</div>
+					</div>
+					<div class="panel">
+						<div class="panel-head">
+							<h2>Timing &amp; Concurrency</h2>
+							<span class="num muted">Wall ${fmtDuration(t.timing.wallMs)}</span>
+						</div>
+						<div class="panel-body flush">
+							<table class="data-table">
+								<tbody>
+									<tr><td>Active run clock</td><td class="r num">${fmtDuration(t.timing.activeMs)}</td></tr>
+									<tr><td>Total worker compute</td><td class="r num">${fmtDuration(t.timing.workerComputeMs)}</td></tr>
+									<tr><td>Effective parallelism</td><td class="r num">${t.timing.activeMs > 0 ? `${(t.timing.workerComputeMs / t.timing.activeMs).toFixed(2)}x` : "—"}</td></tr>
+									<tr><td>Provider / quota wait</td><td class="r num">${fmtDuration(t.timing.providerWaitMs)}</td></tr>
+									<tr><td>Parked wait (directors/parents)</td><td class="r num">${fmtDuration(t.timing.parkedWaitMs)}</td></tr>
+									<tr><td>Tool calls / MCP / Errors</td><td class="r num">${t.toolStats.totalCalls} / ${t.toolStats.mcpCalls} / ${t.toolStats.errors}</td></tr>
+								</tbody>
+							</table>
+						</div>
+					</div>
+				</div>
+			`;
+
+			// Provider & Quota Table
+			const maxProvTok = Math.max(1, ...t.byProvider.map((p) => p.tokens));
+			const now = Date.now();
+			const providersHtml = `
+				<div class="panel">
+					<div class="panel-head">
+						<h2>Providers, Spend &amp; Live Quota Health</h2>
+						<span class="num muted">${t.byProvider.length} providers</span>
+					</div>
+					<div class="panel-body flush">
+						<table class="data-table">
+							<thead>
+								<tr>
+									<th>Driver</th>
+									<th>Models</th>
+									<th>Quota State</th>
+									<th class="r">Agents</th>
+									<th class="r">Turns</th>
+									<th class="r">Total Tok</th>
+									<th style="width:110px">Share</th>
+									<th class="r">Cached</th>
+									<th class="r">Output</th>
+									<th class="r">USD</th>
+									<th class="r">Exec</th>
+									<th class="r">Retry / Err</th>
+								</tr>
+							</thead>
+							<tbody>
+								${
+									t.byProvider.length === 0
+										? `<tr><td colspan="12" class="muted">No provider usage recorded yet.</td></tr>`
+										: t.byProvider
+												.map((p) => {
+													const coolRem = p.cooldownUntil && p.cooldownUntil > now ? ` (${fmtDuration(p.cooldownUntil - now)})` : "";
+													const share = Math.min(100, (p.tokens / maxProvTok) * 100);
+													return `<tr>
+														<td class="mono" style="font-weight:600">${esc(p.driverId)}</td>
+														<td class="mono muted" style="font-size:11.5px">${esc(p.models.join(", ") || "—")}</td>
+														<td>${statusBadge(p.quotaState)}${coolRem ? `<span class="num muted">${esc(coolRem)}</span>` : ""}${p.quotaReason ? `<div class="muted" style="font-size:11px">${esc(p.quotaReason.slice(0, 60))}</div>` : ""}</td>
+														<td class="r num">${p.agents}</td>
+														<td class="r num">${p.turns}</td>
+														<td class="r num" style="font-weight:600">${fmtTokens(p.tokens)}</td>
+														<td><div class="bar-track"><div class="bar-seg seg-input" style="width:${share.toFixed(1)}%"></div></div></td>
+														<td class="r num">${fmtTokens(p.cachedTokens)}</td>
+														<td class="r num">${fmtTokens(p.outputTokens)}</td>
+														<td class="r num">${fmtUsd(p.usd)}</td>
+														<td class="r num">${fmtDuration(p.execMs)}</td>
+														<td class="r num">${p.retries}r / ${p.cooldowns}c / ${p.errors}e</td>
+													</tr>`;
+												})
+												.join("")
+								}
+							</tbody>
+						</table>
+					</div>
+				</div>
+			`;
+
+			// Families + Roles side-by-side
+			const maxFamTok = Math.max(1, ...t.families.map((f) => f.tokens));
+			const famAndRoleHtml = `
+				<div class="grid-2">
+					<div class="panel">
+						<div class="panel-head">
+							<h2>Spend by Family / Branch</h2>
+							<span class="muted" style="font-size:11.5px">Click a row to filter</span>
+						</div>
+						<div class="panel-body flush">
+							<table class="data-table">
+								<thead><tr><th>Family</th><th>Status</th><th class="r">Agents</th><th class="r">Tokens</th><th style="width:76px">Share</th><th class="r">Best</th></tr></thead>
+								<tbody>
+									${t.families
+										.map((f) => {
+											const share = Math.min(100, (f.tokens / maxFamTok) * 100);
+											return `<tr class="clickable ${state.selectedFamilyId === f.id ? "selected" : ""}" data-select-family="${esc(f.id)}">
+												<td><strong>${esc(f.name)}</strong>${f.nicheTag ? `<div class="mono muted" style="font-size:11px">${esc(f.nicheTag)}</div>` : ""}</td>
+												<td>${statusBadge(f.status)}</td>
+												<td class="r num">${f.agentIds.length}</td>
+												<td class="r num">${fmtTokens(f.tokens)}</td>
+												<td><div class="bar-track"><div class="bar-seg seg-cached" style="width:${share.toFixed(1)}%"></div></div></td>
+												<td class="r num">${f.bestScore !== null ? f.bestScore.toFixed(3) : "—"}</td>
+											</tr>`;
+										})
+										.join("")}
+								</tbody>
+							</table>
+						</div>
+					</div>
+					<div class="panel">
+						<div class="panel-head">
+							<h2>Spend by Role</h2>
+							<span class="num muted">${t.byRole.length} roles</span>
+						</div>
+						<div class="panel-body flush">
+							<table class="data-table">
+								<thead><tr><th>Role</th><th class="r">Agents</th><th class="r">Turns</th><th class="r">Tokens</th><th class="r">USD</th><th class="r">Exec</th></tr></thead>
+								<tbody>
+									${t.byRole
+										.map(
+											(r) => `<tr>
+												<td class="mono" style="font-weight:500">${esc(r.role)}</td>
+												<td class="r num">${r.running > 0 ? `${r.running}/${r.agents}` : r.agents}</td>
+												<td class="r num">${r.turns}</td>
+												<td class="r num">${fmtTokens(r.tokens)}</td>
+												<td class="r num">${fmtUsd(r.usd)}</td>
+												<td class="r num">${fmtDuration(r.execMs)}</td>
+											</tr>`,
+										)
+										.join("")}
+								</tbody>
+							</table>
+						</div>
+					</div>
+				</div>
+			`;
+
+			// Per-Agent Spend Table
+			const sortedAgents = [...filteredAgents].sort(
+				(a, b) => (t.byAgent[b.id]?.tokens || 0) - (t.byAgent[a.id]?.tokens || 0),
+			);
+			const agentsTableHtml = `
+				<div class="panel">
+					<div class="panel-head">
+						<h2>Per-Agent Usage &amp; Efficiency</h2>
+						<span class="muted" style="font-size:11.5px">Click any agent to open inspector</span>
+					</div>
+					<div class="panel-body flush">
+						<table class="data-table">
+							<thead>
+								<tr>
+									<th>Agent</th>
+									<th>Role</th>
+									<th>Driver / Model</th>
+									<th>Status</th>
+									<th class="r">Turns</th>
+									<th class="r">Tokens</th>
+									<th class="r">Cache %</th>
+									<th class="r">USD</th>
+									<th class="r">Exec</th>
+									<th class="r">Tools (Err)</th>
+								</tr>
+							</thead>
+							<tbody>
+								${sortedAgents
+									.map((a) => {
+										const s = t.byAgent[a.id];
+										return `<tr class="clickable ${state.selectedAgentId === a.id ? "selected" : ""}" data-open-agent="${esc(a.id)}">
+											<td class="mono" style="font-weight:500;color:var(--accent)">${esc(a.handle)}</td>
+											<td class="mono">${esc(a.role)}</td>
+											<td class="mono muted">${esc(a.driverId)}${a.model ? ` / ${esc(a.model)}` : ""}</td>
+											<td>${statusBadge(a.status)}</td>
+											<td class="r num">${s?.turns ?? a.turns}</td>
+											<td class="r num" style="font-weight:600">${fmtTokens(s?.tokens || 0)}</td>
+											<td class="r num">${fmtPct(s?.cacheHitRate)}</td>
+											<td class="r num">${fmtUsd(s?.usd || 0)}</td>
+											<td class="r num">${fmtDuration(s?.execMs || 0)}</td>
+											<td class="r num">${s?.toolCalls || 0}${s?.toolErrors ? ` (${s.toolErrors})` : ""}</td>
+										</tr>`;
+									})
+									.join("")}
+							</tbody>
+						</table>
+					</div>
+				</div>
+			`;
+
+			// Roofline Bounds + Quota/Governor events
+			const b = detail.latestBound;
+			const boundHtml = b
+				? `
+					<div class="panel">
+						<div class="panel-head">
+							<h2>Roofline Bound Estimate</h2>
+							<span class="mono muted">${esc(String(b.metricName || "metric"))}</span>
+						</div>
+						<div class="panel-body">
+							<div class="kv-grid">
+								<span class="kv-k">Hard ceiling</span><span class="kv-v num">${esc(String(b.hardCeiling ?? "—"))} ${b.isProvenHard ? "(proven)" : ""}</span>
+								<span class="kv-k">Paradigm ceiling</span><span class="kv-v num">${esc(String(b.paradigmCeiling ?? b.estimatedCeiling ?? "—"))}</span>
+								<span class="kv-k">Bottleneck</span><span class="kv-v">${esc(String(b.activeBottleneck || "—"))}</span>
+								<span class="kv-k">Confidence</span><span class="kv-v num">${typeof b.confidence === "number" ? fmtPct(b.confidence) : "—"}</span>
+							</div>
+						</div>
+					</div>
+				`
+				: "";
+
+			const quotaEventsHtml = `
+				<div class="panel">
+					<div class="panel-head">
+						<h2>Quota Retries, Cooldowns &amp; Physics Governor Log</h2>
+						<span class="num muted">${t.quotaEvents.length} events</span>
+					</div>
+					<div class="panel-body flush">
+						${
+							t.quotaEvents.length === 0
+								? `<div class="empty-state" style="padding:14px;">No quota retries, cooldowns, or governor scaling events in this run.</div>`
+								: `<table class="data-table">
+									<thead><tr><th>Seq</th><th>Offset</th><th>Type</th><th>Driver</th><th>Detail</th></tr></thead>
+									<tbody>
+										${[...t.quotaEvents]
+											.reverse()
+											.slice(0, 40)
+											.map(
+												(q) => `<tr>
+													<td class="num muted">#${q.seq}</td>
+													<td class="num muted">${esc(fmtRelOffset(q.ts))}</td>
+													<td class="mono">${esc(q.type)}</td>
+													<td class="mono">${esc(q.driverId || "—")}</td>
+													<td>${esc(q.detail)}</td>
+												</tr>`,
+											)
+											.join("")}
+									</tbody>
+								</table>`
+						}
+					</div>
+				</div>
+			`;
+
+			container.innerHTML = compositionHtml + chartAndTimingHtml + providersHtml + famAndRoleHtml + agentsTableHtml + boundHtml + quotaEventsHtml;
+
+			for (const row of container.querySelectorAll("[data-select-family]")) {
+				row.addEventListener("click", () => {
+					const fid = row.getAttribute("data-select-family");
+					state.selectedFamilyId = state.selectedFamilyId === fid ? null : fid;
+					renderAll();
+				});
+			}
+		}
+
+		// =========================================================================
+		// TAB 3: MESSAGE BOARD & THREAD VISUALIZER
+		// =========================================================================
+
+		/**
+		 * @param {HTMLElement} container
+		 * @param {RunDetail} detail
+		 */
+		function renderBoardTab(container, detail) {
+			const allPosts = detail.posts;
+			/** @type {Map<string, BoardPost>} */
+			const postById = new Map();
+			/** @type {Map<string, BoardPost[]>} */
+			const backlinks = new Map();
+			/** @type {Map<string, number>} */
+			const channelCounts = new Map();
+			let dmCount = 0;
+
+			for (const p of allPosts) {
+				postById.set(p.id, p);
+				const ch = p.isDm ? "__dm__" : (p.channel || p.board || "swarm");
+				if (p.isDm) dmCount += 1;
+				channelCounts.set(ch, (channelCounts.get(ch) || 0) + 1);
+				if (p.references) {
+					for (const ref of p.references) {
+						const arr = backlinks.get(ref.postId) || [];
+						arr.push(p);
+						backlinks.set(ref.postId, arr);
+					}
+				}
+			}
+
+			// If a family is selected in the sidebar, narrow to its channel unless user explicitly picked another channel
+			const selectedFam = state.selectedFamilyId
+				? detail.telemetry.families.find((f) => f.id === state.selectedFamilyId)
+				: null;
+
+			const searchQ = state.boardSearch.trim().toLowerCase();
+			const filtered = allPosts.filter((p) => {
+				if (!state.boardShowOutdated && p.outdated) return false;
+				if (state.boardChannel === "__dm__") {
+					if (!p.isDm) return false;
+				} else if (state.boardChannel !== "all") {
+					const ch = p.channel || p.board || "swarm";
+					if (ch !== state.boardChannel || p.isDm) return false;
+				} else if (selectedFam && selectedFam.id !== "root") {
+					const ch = p.channel || p.board || "swarm";
+					if (p.subtreeId !== selectedFam.id && ch !== selectedFam.channel) return false;
+				}
+				if (state.boardKind !== "all" && (p.kind || "update") !== state.boardKind) return false;
+				if (state.boardAuthor !== "all" && p.authorAgentId !== state.boardAuthor) return false;
+				if (searchQ) {
+					const hay = `${p.topic} ${p.summary} ${p.body} ${p.authorHandle || ""} ${p.channel || ""}`.toLowerCase();
+					if (!hay.includes(searchQ)) return false;
+				}
+				return true;
+			});
+
+			// Reconstruct threads: group by replyToId / parentPostId / threadId
+			/** @type {Map<string, BoardPost[]>} */
+			const repliesByParent = new Map();
+			/** @type {BoardPost[]} */
+			const threadRoots = [];
+			const filteredIds = new Set(filtered.map((p) => p.id));
+
+			for (const p of filtered) {
+				const directParent = p.replyToId || p.parentPostId || (p.threadId && p.threadId !== p.id ? p.threadId : undefined);
+				if (directParent && filteredIds.has(directParent)) {
+					const arr = repliesByParent.get(directParent) || [];
+					arr.push(p);
+					repliesByParent.set(directParent, arr);
+				} else {
+					threadRoots.push(p);
+				}
+			}
+			threadRoots.sort((a, b) => b.createdAt - a.createdAt);
+
+			/**
+			 * Render a post and recursively its replies
+			 * @param {BoardPost} p
+			 * @param {number} depth
+			 * @returns {string}
+			 */
+			function renderPostTree(p, depth) {
+				const ch = p.isDm ? "DM" : (p.channel || p.board || "swarm");
+				const kind = p.kind || "";
+				const isExpanded = state.expandedPosts.has(p.id);
+				const isLong = p.body.length > 520 || p.body.split("\n").length > 10;
+				const citedBy = backlinks.get(p.id) || [];
+				const quoted = p.quotedPostId ? postById.get(p.quotedPostId) : undefined;
+				const labelsHtml = p.labels
+					? Object.entries(p.labels)
+							.map(([k, v]) => `<span class="st st-neutral">${esc(k)}=${esc(v)}</span>`)
+							.join(" ")
+					: "";
+				const toHtml = p.toAgentIds?.length
+					? `<span class="muted">→ ${p.toAgentIds.map((id) => agentButton(id)).join(", ")}</span>`
+					: "";
+				const mentionsHtml = p.mentions?.length
+					? `<span class="muted">@ ${p.mentions.map((id) => agentButton(id)).join(", ")}</span>`
+					: "";
+				const refsHtml =
+					(p.references && p.references.length) || citedBy.length
+						? `<div class="post-refs">
+							${(p.references || [])
+								.map(
+									(r) =>
+										`<button class="ref-link" data-jump-post="${esc(r.postId)}" title="${esc(r.reason)}">cites ${esc(r.postId.slice(-8))}${r.reason ? ` · ${esc(r.reason.slice(0, 42))}` : ""}</button>`,
+								)
+								.join("")}
+							${citedBy
+								.map(
+									(c) =>
+										`<button class="ref-link" data-jump-post="${esc(c.id)}">cited by ${esc(c.authorHandle || agentHandle(c.authorAgentId))}</button>`,
+								)
+								.join("")}
+						</div>`
+						: "";
+
+				const marginLeft = Math.min(depth, 4) * 20;
+				const card = `
+					<div id="post-${esc(p.id)}" class="post-card ${depth > 0 ? "is-reply" : ""} ${p.outdated ? "is-outdated" : ""} ${state.highlightedPostId === p.id ? "highlight" : ""}" style="${marginLeft > 0 ? `margin-left:${marginLeft}px` : ""}">
+						<div class="post-header">
+							<div class="post-meta-left">
+								${agentButton(p.authorAgentId)}
+								<span class="st st-neutral">${esc(ch)}</span>
+								<span class="mono" style="font-weight:600;color:var(--ink-2)">#${esc(p.topic)}</span>
+								${kind ? `<span class="st st-kind-${esc(kind)}">${esc(kind)}</span>` : ""}
+								${p.outdated ? `<span class="st st-failed">outdated${p.outdatedReason ? `: ${esc(p.outdatedReason.slice(0, 40))}` : ""}</span>` : ""}
+								${labelsHtml}
+								${toHtml}
+								${mentionsHtml}
+							</div>
+							<div class="num muted" style="font-size:11.5px;">
+								${esc(fmtRelOffset(p.createdAt))} · ${esc(fmtTime(p.createdAt))} · <span title="${esc(p.id)}">${esc(p.id.slice(-8))}</span>
+							</div>
+						</div>
+						${p.summary ? `<div class="post-summary">${esc(p.summary)}</div>` : ""}
+						${
+							quoted
+								? `<div class="post-quote"><strong>Quoted ${esc(quoted.authorHandle || agentHandle(quoted.authorAgentId))}</strong> (#${esc(quoted.topic)}): ${esc((quoted.summary || quoted.body).slice(0, 180))} <button class="ref-link" data-jump-post="${esc(quoted.id)}">jump</button></div>`
+								: ""
+						}
+						<div class="post-body ${isExpanded ? "expanded" : ""}">${renderLightMarkdown(p.body)}</div>
+						${isLong ? `<div style="margin-top:5px;"><button class="btn btn-sm" data-toggle-post="${esc(p.id)}">${isExpanded ? "Collapse" : "Expand full message"}</button></div>` : ""}
+						${refsHtml}
+					</div>
+				`;
+
+				const kids = (repliesByParent.get(p.id) || []).sort((a, b) => a.createdAt - b.createdAt);
+				return card + kids.map((k) => renderPostTree(k, depth + 1)).join("");
+			}
+
+			// Channel tabs
+			const channels = [...channelCounts.keys()].filter((c) => c !== "__dm__").sort((a, b) => (a === "swarm" ? -1 : b === "swarm" ? 1 : a.localeCompare(b)));
+			const chanStrip = `
+				<div class="channel-strip">
+					<button class="chan-btn ${state.boardChannel === "all" ? "active" : ""}" data-board-chan="all">All (${allPosts.length})</button>
+					${channels
+						.map(
+							(ch) =>
+								`<button class="chan-btn ${state.boardChannel === ch ? "active" : ""}" data-board-chan="${esc(ch)}">${esc(ch)} (${channelCounts.get(ch) || 0})</button>`,
+						)
+						.join("")}
+					${dmCount > 0 ? `<button class="chan-btn ${state.boardChannel === "__dm__" ? "active" : ""}" data-board-chan="__dm__">Direct Messages (${dmCount})</button>` : ""}
+				</div>
+			`;
+
+			const controls = `
+				<div class="board-controls">
+					<input id="board-search" class="input" type="search" style="min-width:220px;flex:1" placeholder="Search messages, topics, or bodies…" value="${esc(state.boardSearch)}" />
+					<select id="board-kind" class="select">
+						<option value="all" ${state.boardKind === "all" ? "selected" : ""}>All kinds</option>
+						<option value="discovery" ${state.boardKind === "discovery" ? "selected" : ""}>discovery</option>
+						<option value="hypothesis" ${state.boardKind === "hypothesis" ? "selected" : ""}>hypothesis</option>
+						<option value="counterexample" ${state.boardKind === "counterexample" ? "selected" : ""}>counterexample</option>
+						<option value="dead_end" ${state.boardKind === "dead_end" ? "selected" : ""}>dead_end</option>
+						<option value="bound_estimate" ${state.boardKind === "bound_estimate" ? "selected" : ""}>bound_estimate</option>
+						<option value="update" ${state.boardKind === "update" ? "selected" : ""}>update</option>
+					</select>
+					<select id="board-author" class="select">
+						<option value="all">All authors</option>
+						${detail.agents
+							.map(
+								(a) =>
+									`<option value="${esc(a.id)}" ${state.boardAuthor === a.id ? "selected" : ""}>${esc(a.handle)}</option>`,
+							)
+							.join("")}
+					</select>
+					<label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--ink-2);cursor:pointer;">
+						<input id="board-outdated" type="checkbox" ${state.boardShowOutdated ? "checked" : ""} /> Show outdated
+					</label>
+					<span class="num muted" style="font-size:12px;">${filtered.length} messages · ${threadRoots.length} threads</span>
+				</div>
+			`;
+
+			const threadsHtml =
+				threadRoots.length === 0
+					? `<div class="panel"><div class="empty-state">No board messages match the current filters.</div></div>`
+					: threadRoots.map((root) => `<div class="thread-group">${renderPostTree(root, 0)}</div>`).join("");
+
+			container.innerHTML = chanStrip + controls + threadsHtml;
+
+			for (const btn of container.querySelectorAll("[data-board-chan]")) {
+				btn.addEventListener("click", () => {
+					state.boardChannel = btn.getAttribute("data-board-chan") || "all";
+					renderActiveTab();
+				});
+			}
+			const searchEl = /** @type {HTMLInputElement | null} */ (document.getElementById("board-search"));
+			searchEl?.addEventListener("input", () => {
+				state.boardSearch = searchEl.value;
+				renderActiveTab();
+			});
+			const kindEl = /** @type {HTMLSelectElement | null} */ (document.getElementById("board-kind"));
+			kindEl?.addEventListener("change", () => {
+				state.boardKind = kindEl.value;
+				renderActiveTab();
+			});
+			const authorEl = /** @type {HTMLSelectElement | null} */ (document.getElementById("board-author"));
+			authorEl?.addEventListener("change", () => {
+				state.boardAuthor = authorEl.value;
+				renderActiveTab();
+			});
+			const outdatedEl = /** @type {HTMLInputElement | null} */ (document.getElementById("board-outdated"));
+			outdatedEl?.addEventListener("change", () => {
+				state.boardShowOutdated = outdatedEl.checked;
+				renderActiveTab();
+			});
+			for (const btn of container.querySelectorAll("[data-toggle-post]")) {
+				btn.addEventListener("click", () => {
+					const pid = btn.getAttribute("data-toggle-post") || "";
+					if (state.expandedPosts.has(pid)) state.expandedPosts.delete(pid);
+					else state.expandedPosts.add(pid);
+					renderActiveTab();
+				});
+			}
+			for (const btn of container.querySelectorAll("[data-jump-post]")) {
+				btn.addEventListener("click", () => {
+					const pid = btn.getAttribute("data-jump-post") || "";
+					state.boardChannel = "all";
+					state.boardKind = "all";
+					state.boardAuthor = "all";
+					state.boardSearch = "";
+					state.highlightedPostId = pid;
+					renderActiveTab();
+					const target = document.getElementById(`post-${pid}`);
+					target?.scrollIntoView({ behavior: "smooth", block: "center" });
+				});
+			}
+		}
+
+		// =========================================================================
+		// TAB 4: LIVE TELEMETRY STREAM & TOOL STATS
+		// =========================================================================
+
+		/**
+		 * @param {HTMLElement} container
+		 * @param {RunDetail} detail
+		 */
+		function renderTelemetryTab(container, detail) {
+			const t = detail.telemetry;
+			const searchQ = state.evSearch.trim().toLowerCase();
+
+			const filtered = state.liveEvents.filter((ev) => {
+				if (state.evCategory !== "all" && eventCategory(ev.type) !== state.evCategory) return false;
+				if (state.evTypeFilter && ev.type !== state.evTypeFilter) return false;
+				if (state.evAgentFilter !== "all" && ev.nodeId !== state.evAgentFilter) return false;
+				if (state.selectedFamilyId) {
+					const fam = t.families.find((f) => f.id === state.selectedFamilyId);
+					if (fam && ev.nodeId && !fam.agentIds.includes(ev.nodeId)) return false;
+				}
+				if (searchQ) {
+					const s = `${ev.type} ${agentHandle(ev.nodeId)} ${summarizeEvent(ev)}`.toLowerCase();
+					if (!s.includes(searchQ)) return false;
+				}
+				return true;
+			});
+
+			const ordered = [...filtered].reverse().slice(0, 250);
+
+			const topEventTypes = Object.entries(t.eventCounts)
+				.sort((a, b) => b[1] - a[1])
+				.slice(0, 14);
+
+			const toolbar = `
+				<div class="telemetry-toolbar">
+					<button id="btn-sse-pause" class="btn btn-sm">${state.ssePaused ? "Resume stream" : "Pause stream"}</button>
+					<select id="ev-cat" class="select">
+						<option value="all" ${state.evCategory === "all" ? "selected" : ""}>All categories</option>
+						<option value="tools" ${state.evCategory === "tools" ? "selected" : ""}>Tools &amp; MCP</option>
+						<option value="turns" ${state.evCategory === "turns" ? "selected" : ""}>Turns &amp; Budget</option>
+						<option value="board" ${state.evCategory === "board" ? "selected" : ""}>Board</option>
+						<option value="findings" ${state.evCategory === "findings" ? "selected" : ""}>Findings &amp; Verdicts</option>
+						<option value="evolution" ${state.evCategory === "evolution" ? "selected" : ""}>Evolution &amp; Bounds</option>
+						<option value="quotas" ${state.evCategory === "quotas" ? "selected" : ""}>Quotas &amp; Governor</option>
+						<option value="control" ${state.evCategory === "control" ? "selected" : ""}>Control, Handoffs &amp; Errors</option>
+					</select>
+					<select id="ev-agent" class="select">
+						<option value="all">All agents</option>
+						${detail.agents
+							.map((a) => `<option value="${esc(a.id)}" ${state.evAgentFilter === a.id ? "selected" : ""}>${esc(a.handle)}</option>`)
+							.join("")}
+					</select>
+					<input id="ev-search" class="input" type="search" style="flex:1;min-width:200px" placeholder="Filter live events by type, tool, or payload…" value="${esc(state.evSearch)}" />
+					<span class="num muted" style="font-size:12px;">Showing ${ordered.length} of ${state.liveEvents.length} buffered (${t.totalEvents} total)</span>
+				</div>
+				<div class="ev-type-strip">
+					<button class="chan-btn ${state.evTypeFilter === "" ? "active" : ""}" data-ev-type="">All types</button>
+					${topEventTypes
+						.map(
+							([typ, cnt]) =>
+								`<button class="chan-btn ${state.evTypeFilter === typ ? "active" : ""}" data-ev-type="${esc(typ)}">${esc(typ)} (${cnt})</button>`,
+						)
+						.join("")}
+				</div>
+			`;
+
+			const streamPanel = `
+				<div class="panel">
+					<div class="panel-head">
+						<h2>Event Stream (newest first · click row for raw JSON)</h2>
+						<span class="mono muted">Last seq #${state.lastEventSeq}</span>
+					</div>
+					<div class="panel-body flush">
+						${
+							ordered.length === 0
+								? `<div class="empty-state" style="padding:14px;">No events match the current filter.</div>`
+								: `<table class="data-table">
+									<thead><tr><th style="width:68px">Seq</th><th style="width:82px">Offset</th><th style="width:170px">Type</th><th style="width:150px">Agent</th><th>Summary</th></tr></thead>
+									<tbody>
+										${ordered
+											.map((ev) => {
+												const expanded = state.expandedEventSeqs.has(ev.seq);
+												const isErr = ev.type.includes("error") || ev.type.includes("failed") || Boolean(ev.data?.isError);
+												return `
+													<tr class="clickable" data-toggle-ev="${ev.seq}" style="${isErr ? "background:var(--err-bg)" : ""}">
+														<td class="num muted">#${ev.seq}</td>
+														<td class="num muted" title="${esc(fmtTime(ev.ts))}">${esc(fmtRelOffset(ev.ts))}</td>
+														<td class="mono" style="font-weight:500">${esc(ev.type)}</td>
+														<td>${agentButton(ev.nodeId)}</td>
+														<td class="mono" style="font-size:11.5px;word-break:break-word">${esc(summarizeEvent(ev))}</td>
+													</tr>
+													${
+														expanded
+															? `<tr><td colspan="5" style="padding:0"><pre class="ev-row-detail">${esc(JSON.stringify(ev.data, null, 2))}</pre></td></tr>`
+															: ""
+													}
+												`;
+											})
+											.join("")}
+									</tbody>
+								</table>`
+						}
+					</div>
+				</div>
+			`;
+
+			const toolsPanel = `
+				<div class="panel">
+					<div class="panel-head">
+						<h2>Tool Call Telemetry</h2>
+						<span class="num muted">${t.toolStats.totalCalls} calls · ${t.toolStats.mcpCalls} MCP · ${t.toolStats.errors} errors</span>
+					</div>
+					<div class="panel-body flush">
+						${
+							t.toolStats.topTools.length === 0
+								? `<div class="empty-state" style="padding:14px;">No tool calls recorded yet.</div>`
+								: `<table class="data-table">
+									<thead><tr><th>Tool</th><th class="r">Calls</th><th class="r">Errors</th><th class="r">Error %</th><th class="r">Avg Latency</th></tr></thead>
+									<tbody>
+										${t.toolStats.topTools
+											.map(
+												(tool) => `<tr>
+													<td class="mono">${esc(tool.tool)}</td>
+													<td class="r num">${tool.calls}</td>
+													<td class="r num" style="${tool.errors > 0 ? "color:var(--err);font-weight:600" : ""}">${tool.errors}</td>
+													<td class="r num">${fmtPct(tool.calls > 0 ? tool.errors / tool.calls : 0)}</td>
+													<td class="r num">${tool.avgDurationMs !== null ? fmtDuration(tool.avgDurationMs) : "—"}</td>
+												</tr>`,
+											)
+											.join("")}
+									</tbody>
+								</table>`
+						}
+					</div>
+				</div>
+			`;
+
+			container.innerHTML = toolbar + streamPanel + toolsPanel;
+
+			document.getElementById("btn-sse-pause")?.addEventListener("click", () => {
+				state.ssePaused = !state.ssePaused;
+				updateSseBadge();
+				renderActiveTab();
+			});
+			const catEl = /** @type {HTMLSelectElement | null} */ (document.getElementById("ev-cat"));
+			catEl?.addEventListener("change", () => {
+				state.evCategory = catEl.value;
+				renderActiveTab();
+			});
+			const agEl = /** @type {HTMLSelectElement | null} */ (document.getElementById("ev-agent"));
+			agEl?.addEventListener("change", () => {
+				state.evAgentFilter = agEl.value;
+				renderActiveTab();
+			});
+			const searchEl = /** @type {HTMLInputElement | null} */ (document.getElementById("ev-search"));
+			searchEl?.addEventListener("input", () => {
+				state.evSearch = searchEl.value;
+				renderActiveTab();
+			});
+			for (const btn of container.querySelectorAll("[data-ev-type]")) {
+				btn.addEventListener("click", () => {
+					state.evTypeFilter = btn.getAttribute("data-ev-type") || "";
+					renderActiveTab();
+				});
+			}
+			for (const row of container.querySelectorAll("[data-toggle-ev]")) {
+				row.addEventListener("click", (e) => {
+					const target = /** @type {HTMLElement | null} */ (e.target);
+					if (target && target.closest("[data-open-agent]")) return;
+					const seq = Number(row.getAttribute("data-toggle-ev"));
+					if (state.expandedEventSeqs.has(seq)) state.expandedEventSeqs.delete(seq);
+					else state.expandedEventSeqs.add(seq);
+					renderActiveTab();
+				});
+			}
+		}
+
+		// =========================================================================
+		// TAB 5: FINDINGS, TASKS, JOBS & REPORTS
+		// =========================================================================
+
+		/**
+		 * @param {HTMLElement} container
+		 * @param {RunDetail} detail
+		 */
+		function renderWorkTab(container, detail) {
+			const findingsHtml = `
+				<div class="panel">
+					<div class="panel-head">
+						<h2>Findings &amp; Trust Reviews</h2>
+						<span class="num muted">${detail.findings.length} findings</span>
+					</div>
+					<div class="panel-body flush">
+						${
+							detail.findings.length === 0
+								? `<div class="empty-state" style="padding:14px;">No findings reported yet.</div>`
+								: `<table class="data-table">
+									<thead><tr><th>Finding</th><th>Status</th><th class="r">Score</th><th>Author</th><th>Level</th><th>Claim &amp; Reviews</th></tr></thead>
+									<tbody>
+										${detail.findings
+											.map((f) => {
+												const isNom = f.id === detail.run.nominatedFindingId;
+												const score = typeof f.score === "number" ? f.score : f.submissions?.at(-1)?.score;
+												const rounds = (f.rounds || [])
+													.map(
+														(r) =>
+															`<div class="muted" style="font-size:11.5px;margin-top:4px;">r${r.round} ${statusBadge(r.verdict)} ${esc(r.reviewerDriverId || r.reviewerAgentId)}${r.lens ? ` (${esc(r.lens)})` : ""}: ${esc(r.message.slice(0, 140))}</div>`,
+													)
+													.join("");
+												return `<tr>
+													<td class="mono">${esc(f.id.slice(-10))}${isNom ? `<div><span class="st st-accepted">nominated</span></div>` : ""}</td>
+													<td>${statusBadge(f.status)}</td>
+													<td class="r num" style="font-weight:600">${typeof score === "number" ? score.toFixed(4) : "—"}</td>
+													<td>${agentButton(f.authorAgentId)}</td>
+													<td class="mono muted">${esc(f.level)}</td>
+													<td>
+														<div style="font-weight:500">${esc(f.claim)}</div>
+														${f.summary ? `<div class="sec" style="font-size:12px;margin-top:2px;">${esc(f.summary.slice(0, 220))}</div>` : ""}
+														${rounds}
+													</td>
+												</tr>`;
+											})
+											.join("")}
+									</tbody>
+								</table>`
+						}
+					</div>
+				</div>
+			`;
+
+			const tasksHtml = `
+				<div class="panel">
+					<div class="panel-head">
+						<h2>Tasks &amp; Leases</h2>
+						<span class="num muted">${detail.tasks.length} tasks</span>
+					</div>
+					<div class="panel-body flush">
+						${
+							detail.tasks.length === 0
+								? `<div class="empty-state" style="padding:14px;">No tasks created in this run.</div>`
+								: `<table class="data-table">
+									<thead><tr><th>Task</th><th>Status</th><th>Owner</th><th>Depends On</th><th>Title &amp; Result</th></tr></thead>
+									<tbody>
+										${detail.tasks
+											.map(
+												(tk) => `<tr>
+													<td class="mono muted">${esc(tk.id.slice(-8))}</td>
+													<td>${statusBadge(tk.status)}</td>
+													<td>${agentButton(tk.leaseOwner || tk.completedBy)}</td>
+													<td class="mono muted">${esc(tk.dependsOn.join(", ") || "—")}</td>
+													<td><strong>${esc(tk.title)}</strong>${tk.result ? `<div class="sec" style="font-size:12px">${esc(tk.result.slice(0, 180))}</div>` : ""}</td>
+												</tr>`,
+											)
+											.join("")}
+									</tbody>
+								</table>`
+						}
+					</div>
+				</div>
+			`;
+
+			const jobsHtml = `
+				<div class="panel">
+					<div class="panel-head">
+						<h2>Scheduler Jobs</h2>
+						<span class="num muted">${detail.jobs.length} jobs</span>
+					</div>
+					<div class="panel-body flush">
+						${
+							detail.jobs.length === 0
+								? `<div class="empty-state" style="padding:14px;">No scheduler jobs submitted in this run.</div>`
+								: `<table class="data-table">
+									<thead><tr><th>Job</th><th>Pool</th><th>Status</th><th>Agent</th><th class="r">Duration</th><th>Command / Label</th></tr></thead>
+									<tbody>
+										${detail.jobs
+											.map(
+												(j) => `<tr>
+													<td class="mono muted">${esc(j.id.slice(-8))}</td>
+													<td class="mono">${esc(j.spec.pool)}</td>
+													<td>${statusBadge(j.status)}</td>
+													<td>${agentButton(j.nodeId)}</td>
+													<td class="r num">${j.receipt?.durationMs ? fmtDuration(j.receipt.durationMs) : j.finishedAt && j.startedAt ? fmtDuration(j.finishedAt - j.startedAt) : "—"}</td>
+													<td class="mono" style="font-size:11.5px">${esc(j.spec.label || j.spec.command.slice(0, 100))}</td>
+												</tr>`,
+											)
+											.join("")}
+									</tbody>
+								</table>`
+						}
+					</div>
+				</div>
+			`;
+
+			const reportsAndBriefs = [
+				...detail.reports.map((r) => ({ title: `${r.title} (${r.kind})`, meta: fmtTime(r.createdAt), markdown: r.markdown })),
+				...state.briefs.map((b) => ({ title: `Checkpoint Brief: ${b.name}`, meta: b.path, markdown: b.markdown })),
+			];
+
+			const reportsHtml = `
+				<div class="panel">
+					<div class="panel-head">
+						<h2>Reports &amp; Checkpoint Briefs</h2>
+						<span class="num muted">${reportsAndBriefs.length} documents</span>
+					</div>
+					<div class="panel-body">
+						${
+							reportsAndBriefs.length === 0
+								? `<div class="muted">No reports or checkpoint briefs written yet.</div>`
+								: reportsAndBriefs
+										.map(
+											(doc) => `
+												<div style="margin-bottom:14px;">
+													<div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px;">
+														<strong>${esc(doc.title)}</strong>
+														<span class="mono muted" style="font-size:11px">${esc(doc.meta)}</span>
+													</div>
+													<pre class="code-block" style="max-height:360px;overflow-y:auto;">${esc(doc.markdown)}</pre>
+												</div>
+											`,
+										)
+										.join("")
+						}
+					</div>
+				</div>
+			`;
+
+			container.innerHTML = findingsHtml + tasksHtml + jobsHtml + reportsHtml;
+		}
+
+		// =========================================================================
+		// RIGHT AGENT INSPECTOR SIDE PANEL
+		// =========================================================================
+
+		function renderInspector() {
+			const titleEl = document.getElementById("inspector-title");
+			const subEl = document.getElementById("inspector-sub");
+			const bodyEl = document.getElementById("inspector-body");
+			if (!bodyEl || !state.detail || !state.selectedAgentId) return;
+
+			const agent = state.detail.agents.find((a) => a.id === state.selectedAgentId);
+			if (!agent) {
+				bodyEl.innerHTML = `<div class="muted">Agent not found in current run.</div>`;
+				return;
+			}
+			const sum = state.detail.telemetry.byAgent[agent.id];
+			const ad = state.agentDetail && state.agentDetail.agent.id === agent.id ? state.agentDetail : null;
+
+			if (titleEl) titleEl.textContent = agent.handle;
+			if (subEl) subEl.innerHTML = `${statusBadge(agent.status)} <span class="mono">${esc(agent.role)} · ${esc(agent.driverId)}${agent.model ? `/${esc(agent.model)}` : ""}</span>`;
+
+			const liveSteer =
+				state.detail.run.status === "running"
+					? `
+						<div style="display:flex;gap:6px;margin-bottom:12px;">
+							<input id="agent-steer-input" class="input" style="flex:1" type="text" placeholder="Steer ${esc(agent.handle)}…" />
+							<button id="btn-agent-steer" class="btn btn-primary btn-sm">Send</button>
+						</div>
+					`
+					: "";
+
+			const recentEvents = ad ? [...ad.events].reverse().slice(0, 60) : [];
+
+			bodyEl.innerHTML = `
+				${liveSteer}
+				<div class="kv-grid">
+					<span class="kv-k">Agent ID</span><span class="kv-v mono">${esc(agent.id)}</span>
+					<span class="kv-k">Parent</span><span class="kv-v">${agent.parentAgentId ? agentButton(agent.parentAgentId) : `<span class="muted">none (root)</span>`}</span>
+					<span class="kv-k">Family / Subtree</span><span class="kv-v mono">${esc(agent.subtreeId || "root")}</span>
+					<span class="kv-k">Board Channel</span><span class="kv-v mono">${esc(agent.boardChannel || "swarm")}</span>
+					<span class="kv-k">Branch</span><span class="kv-v mono">${esc(agent.branch || "—")}</span>
+					${agent.statusReason ? `<span class="kv-k">Status reason</span><span class="kv-v">${esc(agent.statusReason)}</span>` : ""}
+					<span class="kv-k">Tokens</span><span class="kv-v num">${fmtTokens(sum?.tokens || 0)} (in ${fmtTokens(sum?.inputTokens || 0)} · cache ${fmtTokens(sum?.cachedTokens || 0)} · out ${fmtTokens(sum?.outputTokens || 0)} · reas ${fmtTokens(sum?.reasoningTokens || 0)})</span>
+					<span class="kv-k">Cache / Spend</span><span class="kv-v num">${fmtPct(sum?.cacheHitRate)} · ${fmtUsd(sum?.usd || 0)} · ${sum?.turns ?? agent.turns} turns</span>
+					<span class="kv-k">Timing</span><span class="kv-v num">exec ${fmtDuration(sum?.execMs || 0)} · wait ${fmtDuration(sum?.providerWaitMs || 0)} · parked ${fmtDuration(sum?.parkedWaitMs || 0)}</span>
+					<span class="kv-k">Tools / Health</span><span class="kv-v num">${sum?.toolCalls || 0} calls (${sum?.toolErrors || 0} err) · ${sum?.compactions || 0} compact · ${sum?.handoffs || 0} handoff</span>
+				</div>
+				${agent.summary ? `<div class="section-title">Latest Summary</div><div style="white-space:pre-wrap;font-size:12px;">${esc(agent.summary)}</div>` : ""}
+				<div class="section-title">Findings (${ad ? ad.findings.length : "…"})</div>
+				${
+					!ad
+						? `<div class="muted" style="font-size:12px;">Loading agent telemetry…</div>`
+						: ad.findings.length === 0
+							? `<div class="muted" style="font-size:12px;">None submitted.</div>`
+							: ad.findings
+									.map(
+										(f) => `<div class="activity-item">${statusBadge(f.status)} <span class="num">${typeof f.score === "number" ? f.score.toFixed(3) : ""}</span> ${esc(f.claim)}</div>`,
+									)
+									.join("")
+				}
+				<div class="section-title">Board Posts (${ad ? ad.posts.length : "…"})</div>
+				${
+					!ad
+						? `<div class="muted" style="font-size:12px;">Loading…</div>`
+						: ad.posts.length === 0
+							? `<div class="muted" style="font-size:12px;">No messages authored or received.</div>`
+							: ad.posts
+									.slice(-10)
+									.reverse()
+									.map(
+										(p) => `<div class="activity-item">
+											<div class="mono muted" style="font-size:11px">[${esc(p.channel || "swarm")}] #${esc(p.topic)} · ${esc(fmtRelOffset(p.createdAt))}</div>
+											<div>${esc((p.summary || p.body).slice(0, 140))}</div>
+										</div>`,
+									)
+									.join("")
+				}
+				<div class="section-title">Recent Activity (${ad ? `${recentEvents.length} of ${ad.totalEvents}` : "…"})</div>
+				${
+					!ad
+						? `<div class="muted" style="font-size:12px;">Loading event log…</div>`
+						: recentEvents.length === 0
+							? `<div class="muted" style="font-size:12px;">No agent events recorded.</div>`
+							: recentEvents
+									.map(
+										(ev) => `<div class="activity-item">
+											<div style="display:flex;justify-content:space-between;gap:6px;">
+												<span class="mono" style="font-weight:500">${esc(ev.type)}</span>
+												<span class="num muted" style="font-size:11px">#${ev.seq} · ${esc(fmtRelOffset(ev.ts))}</span>
+											</div>
+											<div class="mono sec" style="font-size:11.5px;word-break:break-word;margin-top:2px;">${esc(summarizeEvent(ev))}</div>
+										</div>`,
+									)
+									.join("")
+				}
+			`;
+
+			document.getElementById("btn-agent-steer")?.addEventListener("click", () => {
+				const inp = /** @type {HTMLInputElement | null} */ (document.getElementById("agent-steer-input"));
+				const text = inp?.value.trim() || "";
+				if (!text) return;
+				void sendControlCommand({ type: "steer", message: text, targetAgentId: agent.id, scope: "live_workers" });
+				if (inp) inp.value = "";
+			});
+		}
+
+		// =========================================================================
+		// GLOBAL EVENT DELEGATION & BOOTSTRAP
+		// =========================================================================
+
+		document.addEventListener("click", (e) => {
+			const target = /** @type {HTMLElement | null} */ (e.target);
+			if (!target) return;
+
+			const runBtn = target.closest("[data-run-id]");
+			if (runBtn) {
+				const id = runBtn.getAttribute("data-run-id");
+				if (id) void selectRun(id);
+				return;
+			}
+
+			const famBtn = target.closest("[data-family-id]");
+			if (famBtn) {
+				const fid = famBtn.getAttribute("data-family-id");
+				state.selectedFamilyId = fid ? fid : null;
+				renderAll();
+				return;
+			}
+
+			const agentEl = target.closest("[data-open-agent]");
+			if (agentEl) {
+				const aid = agentEl.getAttribute("data-open-agent");
+				if (aid) void openAgentInspector(aid);
+				return;
+			}
+
+			const tabBtn = target.closest("[data-tab]");
+			if (tabBtn) {
+				const tab = tabBtn.getAttribute("data-tab");
+				if (tab === "topology" || tab === "spend" || tab === "board" || tab === "telemetry" || tab === "work") {
+					state.activeTab = tab;
+					for (const b of document.querySelectorAll(".tab-btn")) {
+						b.classList.toggle("active", b.getAttribute("data-tab") === tab);
+					}
+					const vp = document.getElementById("tab-viewport");
+					if (vp) vp.scrollTop = 0;
+					renderActiveTab();
+				}
+			}
+		});
+
+		document.getElementById("btn-close-inspector")?.addEventListener("click", () => closeInspector());
+		document.getElementById("btn-clear-family")?.addEventListener("click", () => {
+			state.selectedFamilyId = null;
+			renderAll();
+		});
+
+		document.getElementById("btn-pause-resume")?.addEventListener("click", () => {
+			const isPaused = state.detail?.controlState === "paused";
+			void sendControlCommand(isPaused ? { type: "resume" } : { type: "pause", reason: "Paused from dashboard" });
+		});
+		document.getElementById("btn-steer-toggle")?.addEventListener("click", () => {
+			document.getElementById("steer-bar")?.classList.toggle("open");
+			document.getElementById("steer-input")?.focus();
+		});
+		document.getElementById("btn-steer-cancel")?.addEventListener("click", () => {
+			document.getElementById("steer-bar")?.classList.remove("open");
+		});
+		document.getElementById("btn-steer-send")?.addEventListener("click", () => {
+			const inp = /** @type {HTMLInputElement | null} */ (document.getElementById("steer-input"));
+			const scopeEl = /** @type {HTMLSelectElement | null} */ (document.getElementById("steer-scope"));
+			const msg = inp?.value.trim() || "";
+			if (!msg) return;
+			void sendControlCommand({ type: "steer", message: msg, scope: scopeEl?.value || "both" });
+			if (inp) inp.value = "";
+			document.getElementById("steer-bar")?.classList.remove("open");
+		});
+		document.getElementById("btn-coalesce")?.addEventListener("click", () => {
+			if (window.confirm("Coalesce this run and ship the best verified deliverable?")) {
+				void sendControlCommand({ type: "coalesce", reason: "Coalesced from dashboard" });
+			}
+		});
+
+		void fetchRuns();
+		window.setInterval(() => {
+			void fetchRuns();
+			if (state.selectedRunId && state.detail?.run.status === "running") {
+				void selectRun(state.selectedRunId, true);
+			}
+		}, 5000);
 	</script>
 </body>
 </html>

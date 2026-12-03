@@ -285,6 +285,7 @@ export class TrustLayer implements TrustService {
 						: undefined;
 					const reviewer = await this.spawnReviewer({
 						role: "reviewer",
+						allowDuringCloseout: true,
 						avoidDrivers: usedDrivers.size ? [...usedDrivers] : undefined,
 						workspace: submission.snapshotDir,
 						readOnly: true,
@@ -422,7 +423,8 @@ export class TrustLayer implements TrustService {
 			const scoreA = a.score ?? a.confidence ?? 0;
 			const scoreB = b.score ?? b.confidence ?? 0;
 			if (scoreB !== scoreA) return scoreB - scoreA;
-			return b.updatedAt - a.updatedAt;
+			// Incumbent preservation: earliest verified candidate wins ties.
+			return a.createdAt - b.createdAt;
 		});
 		const best = accepted[0]!;
 		return { finding: best, revision: best.submissions.at(-1)!.revision };
@@ -441,6 +443,7 @@ export class TrustLayer implements TrustService {
 				if (f.submissions.length === 0) return false;
 				const latestSub = f.submissions.at(-1)!;
 				if (!latestSub.artifactSha256 || !latestSub.snapshotDir) return false;
+				if (!latestSub.checks.some((c) => c.kind === "suite" && c.status !== "error")) return false;
 				const score = f.score ?? latestSub.score;
 				return typeof score === "number" && Number.isFinite(score) && score > 0;
 			});
@@ -449,7 +452,8 @@ export class TrustLayer implements TrustService {
 			const scoreA = a.score ?? a.submissions.at(-1)?.score ?? 0;
 			const scoreB = b.score ?? b.submissions.at(-1)?.score ?? 0;
 			if (scoreB !== scoreA) return scoreB - scoreA;
-			return b.updatedAt - a.updatedAt;
+			// Incumbent preservation: earliest verified partial snapshot wins ties.
+			return a.createdAt - b.createdAt;
 		});
 		const best = partials[0]!;
 		const latestSub = best.submissions.at(-1)!;

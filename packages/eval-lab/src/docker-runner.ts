@@ -1,7 +1,7 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 export class DockerUnavailableError extends Error {
@@ -29,8 +29,11 @@ export interface DockerRunOptions {
 	/** Hard offline isolation (`--network=none`, default true). */
 	readonly networkDisabled?: boolean;
 	readonly memoryLimit?: string;
+	readonly memorySwap?: string;
 	readonly cpus?: string;
 	readonly pidsLimit?: number;
+	readonly hostname?: string;
+	readonly addHosts?: readonly string[];
 	readonly platform?: string;
 	readonly timeoutMs?: number;
 	readonly maxOutputBytes?: number;
@@ -53,6 +56,16 @@ type DockerContainerLifecycle =
 	| { readonly phase: "timing_out" }
 	| { readonly phase: "aborted" }
 	| { readonly phase: "settled" };
+
+/**
+ * Create a temporary directory guaranteed to be bind-mountable by Docker on macOS (Colima/Lima/Docker Desktop
+ * share `$HOME` via VirtioFS, whereas macOS `os.tmpdir()` under `/var/folders/...` is NOT mounted into Colima).
+ */
+export function makeDockerMountableTempDir(prefix: string): string {
+	const base = process.platform === "darwin" ? join(homedir(), ".cache", "onepiece-docker-tmp") : tmpdir();
+	mkdirSync(base, { recursive: true });
+	return mkdtempSync(join(base, prefix));
+}
 
 export function checkDockerDaemon(): { available: true; serverVersion: string } | { available: false; reason: string } {
 	const res = spawnSync("docker", ["info", "--format", "{{.ServerVersion}}"], {
@@ -101,12 +114,82 @@ export function ensureDockerImage(image: string, opts: { pullIfMissing?: boolean
 	const args = ["pull"];
 	if (opts.platform) args.push("--platform", opts.platform);
 	args.push(image);
-	const res = spawnSync("docker", args, {
+	let res = spawnSync("docker", args, {
 		encoding: "utf8",
 		timeout: 15 * 60_000,
 	});
+	// macOS Colima/OrbStack fallback: if `~/.docker/config.json` points to a stale `credsStore`
+	// (e.g. `docker-credential-desktop` after uninstalling Docker Desktop), retry public anonymous pull
+	// using the resolved DOCKER_HOST endpoint and an isolated empty DOCKER_CONFIG.
+	const errOut = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
+	if (res.status !== 0 && /error getting credentials|docker-credential-/i.test(errOut)) {
+		const hostRes = spawnSync("docker", ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], {
+			encoding: "utf8",
+			timeout: 5_000,
+		});
+		const endpoint = hostRes.status === 0 ? hostRes.stdout.trim() : process.env.DOCKER_HOST;
+		const cleanCfg = mkdtempSync(join(tmpdir(), "onepiece-docker-cfg-"));
+		try {
+			res = spawnSync("docker", args, {
+				encoding: "utf8",
+				timeout: 15 * 60_000,
+				env: {
+					...process.env,
+					DOCKER_CONFIG: cleanCfg,
+					...(endpoint ? { DOCKER_HOST: endpoint } : {}),
+				},
+			});
+		} finally {
+			rmSync(cleanCfg, { recursive: true, force: true });
+		}
+	}
 	if (res.status !== 0) {
 		throw new Error(`Failed to pull Docker image "${image}": ${(res.stderr || res.stdout).slice(0, 400)}`);
+	}
+}
+
+/**
+ * Build a local Docker image from `<contextDir>/Dockerfile` if `tag` is not already present locally.
+ * Automatically falls back to a clean isolated DOCKER_CONFIG if host `~/.docker/config.json` references
+ * a missing credential helper (e.g., `docker-credential-desktop` under Colima).
+ */
+export function ensureBuiltDockerImage(
+	tag: string,
+	contextDir: string,
+	opts: { dockerfile?: string; platform?: string; timeoutMs?: number } = {},
+): void {
+	assertDockerDaemon();
+	if (hasLocalDockerImage(tag)) return;
+	const args = ["build", "-t", tag];
+	if (opts.platform) args.push("--platform", opts.platform);
+	if (opts.dockerfile) args.push("-f", resolve(opts.dockerfile));
+	args.push(resolve(contextDir));
+	const timeout = opts.timeoutMs ?? 15 * 60_000;
+	let res = spawnSync("docker", args, { encoding: "utf8", timeout });
+	const errOut = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
+	if (res.status !== 0 && /error getting credentials|docker-credential-/i.test(errOut)) {
+		const hostRes = spawnSync("docker", ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], {
+			encoding: "utf8",
+			timeout: 5_000,
+		});
+		const endpoint = hostRes.status === 0 ? hostRes.stdout.trim() : process.env.DOCKER_HOST;
+		const cleanCfg = mkdtempSync(join(tmpdir(), "onepiece-docker-cfg-"));
+		try {
+			res = spawnSync("docker", args, {
+				encoding: "utf8",
+				timeout,
+				env: {
+					...process.env,
+					DOCKER_CONFIG: cleanCfg,
+					...(endpoint ? { DOCKER_HOST: endpoint } : {}),
+				},
+			});
+		} finally {
+			rmSync(cleanCfg, { recursive: true, force: true });
+		}
+	}
+	if (res.status !== 0) {
+		throw new Error(`Failed to build Docker image "${tag}" from ${contextDir}: ${(res.stderr || res.stdout).slice(-600)}`);
 	}
 }
 
@@ -144,7 +227,12 @@ export function buildDockerRunArgs(opts: DockerRunOptions, containerName: string
 	const args: string[] = ["run", "--rm", "--name", containerName];
 	if (opts.networkDisabled !== false) args.push("--network=none");
 	if (opts.platform) args.push("--platform", opts.platform);
+	if (opts.hostname) args.push("--hostname", opts.hostname);
+	for (const h of opts.addHosts ?? []) {
+		args.push("--add-host", h);
+	}
 	if (opts.memoryLimit) args.push("--memory", opts.memoryLimit);
+	if (opts.memorySwap) args.push("--memory-swap", opts.memorySwap);
 	if (opts.cpus) args.push("--cpus", opts.cpus);
 	args.push("--pids-limit", String(opts.pidsLimit ?? 512));
 	if (opts.workdir) args.push("-w", opts.workdir);
@@ -157,6 +245,14 @@ export function buildDockerRunArgs(opts: DockerRunOptions, containerName: string
 	}
 	args.push(opts.image, ...opts.command);
 	return args;
+}
+
+export function removeDockerImage(image: string): boolean {
+	const res = spawnSync("docker", ["rmi", "-f", image], {
+		encoding: "utf8",
+		timeout: 60_000,
+	});
+	return res.status === 0;
 }
 
 /**
@@ -243,9 +339,46 @@ export function copyFromDockerImage(image: string, containerSrcPath: string, hos
 	const created = execFileSync("docker", createArgs, { encoding: "utf8", timeout: 30_000 }).trim();
 	try {
 		execFileSync("docker", ["cp", `${created}:${containerSrcPath}/.`, resolve(hostDestDir)], {
+			timeout: 600_000,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+	} finally {
+		spawnSync("docker", ["rm", "-f", created], { timeout: 10_000, stdio: "ignore" });
+	}
+}
+
+/**
+ * Copy either a file OR a directory out of a Docker image (`docker create` -> `docker cp` -> `docker rm`).
+ * Returns `"file"` or `"dir"` depending on what existed at `containerSrcPath`.
+ */
+export function copyPathFromDockerImage(
+	image: string,
+	containerSrcPath: string,
+	hostDestPath: string,
+	platform?: string,
+): "file" | "dir" {
+	assertDockerDaemon();
+	const createArgs = ["create"];
+	if (platform) createArgs.push("--platform", platform);
+	createArgs.push(image, "true");
+	const created = execFileSync("docker", createArgs, { encoding: "utf8", timeout: 30_000 }).trim();
+	const absDest = resolve(hostDestPath);
+	try {
+		// Try directory copy first (append `/.`)
+		mkdirSync(absDest, { recursive: true });
+		const dirRes = spawnSync("docker", ["cp", `${created}:${containerSrcPath}/.`, absDest], {
+			timeout: 120_000,
+			encoding: "utf8",
+		});
+		if (dirRes.status === 0) return "dir";
+		// Fall back to single-file copy (remove empty dir we pre-created)
+		rmSync(absDest, { recursive: true, force: true });
+		mkdirSync(dirname(absDest), { recursive: true });
+		execFileSync("docker", ["cp", `${created}:${containerSrcPath}`, absDest], {
 			timeout: 120_000,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
+		return "file";
 	} finally {
 		spawnSync("docker", ["rm", "-f", created], { timeout: 10_000, stdio: "ignore" });
 	}
@@ -267,9 +400,10 @@ export function scrubGitRepoHistory(repoDir: string, baseCommit?: string): void 
 	// Completely destroy original .git object database so no future commit objects exist on disk!
 	rmSync(join(absDir, ".git"), { recursive: true, force: true });
 	execFileSync("git", ["init", "-q"], { cwd: absDir, stdio: "ignore" });
+	execFileSync("git", ["config", "core.filemode", "false"], { cwd: absDir, stdio: "ignore" });
 	execFileSync("git", ["config", "user.email", "eval-base@onepiece.dev"], { cwd: absDir, stdio: "ignore" });
 	execFileSync("git", ["config", "user.name", "EvalBase"], { cwd: absDir, stdio: "ignore" });
-	execFileSync("git", ["add", "-A"], { cwd: absDir, stdio: "ignore" });
+	execFileSync("git", ["-c", "core.filemode=false", "add", "-A"], { cwd: absDir, stdio: "ignore" });
 	execFileSync("git", ["commit", "-q", "-m", `Base snapshot${baseCommit ? ` (${baseCommit.slice(0, 12)})` : ""}`], {
 		cwd: absDir,
 		stdio: "ignore",
@@ -295,8 +429,33 @@ export function ensureScrubbedDockerRepoCache(opts: {
 	const tmpDir = `${absCache}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
 	mkdirSync(tmpDir, { recursive: true });
 	try {
-		copyFromDockerImage(opts.image, opts.containerSrcPath, tmpDir, opts.platform);
-		scrubGitRepoHistory(tmpDir, opts.baseCommit);
+		let extractedViaArchive = false;
+		if (opts.baseCommit) {
+			// Fast anti-cheat extraction: `git archive <baseCommit>` exports ONLY tracked files at baseCommit
+			// with zero git history and zero multi-GB untracked build caches (node_modules, target/, build/).
+			const archiveArgs = ["run", "--rm", "--network=none"];
+			if (opts.platform) archiveArgs.push("--platform", opts.platform);
+			archiveArgs.push(opts.image, "git", "-c", "safe.directory=*", "-C", opts.containerSrcPath, "archive", opts.baseCommit);
+			const archiveRes = spawnSync("docker", archiveArgs, {
+				timeout: 300_000,
+				maxBuffer: 512 * 1024 * 1024,
+			});
+			if (archiveRes.status === 0 && archiveRes.stdout && archiveRes.stdout.length > 0) {
+				const untarRes = spawnSync("tar", ["-xf", "-", "-C", tmpDir], {
+					input: archiveRes.stdout,
+					timeout: 300_000,
+				});
+				if (untarRes.status === 0) {
+					extractedViaArchive = true;
+				}
+			}
+		}
+		if (extractedViaArchive) {
+			scrubGitRepoHistory(tmpDir, undefined);
+		} else {
+			copyFromDockerImage(opts.image, opts.containerSrcPath, tmpDir, opts.platform);
+			scrubGitRepoHistory(tmpDir, opts.baseCommit);
+		}
 		if (!existsSync(join(absCache, ".git", "HEAD"))) {
 			renameSync(tmpDir, absCache);
 		} else {
@@ -328,6 +487,7 @@ export function extractFullGitPatch(
 		".onepiece-eval.patch",
 		".onepiece-snapshot.json",
 	],
+	opts: { binary?: boolean } = {},
 ): string {
 	const abs = resolve(repoDir);
 	if (!existsSync(join(abs, ".git"))) {
@@ -348,20 +508,28 @@ export function extractFullGitPatch(
 	const env = { ...process.env, GIT_INDEX_FILE: tmpIndex };
 	const excludeSpecs = excludePaths.map((p) => `:(exclude)${p}`);
 	try {
-		execFileSync("git", ["read-tree", "HEAD"], { cwd: abs, env, timeout: 15_000, stdio: "ignore" });
-		execFileSync("git", ["add", "-A", "--", "."], { cwd: abs, env, timeout: 30_000, stdio: "ignore" });
-		return execFileSync(
-			"git",
-			["diff", "--cached", baseSha, "--", ".", ...excludeSpecs],
-			{
-				cwd: abs,
-				env,
-				encoding: "utf8",
-				timeout: 20_000,
-				maxBuffer: 32 * 1024 * 1024,
-				stdio: ["ignore", "pipe", "pipe"],
-			},
-		);
+		execFileSync("git", ["-c", "core.filemode=false", "read-tree", "HEAD"], { cwd: abs, env, timeout: 15_000, stdio: "ignore" });
+		execFileSync("git", ["-c", "core.filemode=false", "add", "-A", "--", "."], { cwd: abs, env, timeout: 30_000, stdio: "ignore" });
+		const diffArgs = [
+			"-c",
+			"core.filemode=false",
+			"diff",
+			"--cached",
+			"--ignore-submodules=dirty",
+			...(opts.binary ? ["--binary"] : []),
+			baseSha,
+			"--",
+			".",
+			...excludeSpecs,
+		];
+		return execFileSync("git", diffArgs, {
+			cwd: abs,
+			env,
+			encoding: "utf8",
+			timeout: 20_000,
+			maxBuffer: 32 * 1024 * 1024,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
 	} finally {
 		rmSync(tmpIndex, { force: true });
 	}

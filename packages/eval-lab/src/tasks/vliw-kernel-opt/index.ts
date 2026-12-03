@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EvalTask, GradeReport, PreparedTask } from "../../contracts.ts";
@@ -8,14 +8,33 @@ import { sha256Dir } from "../../sandbox.ts";
 
 interface VliwConfig {
 	seed: number;
+	difficulty: "standard" | "hard";
+	numVregs: number;
 	publicShape: { batch: number; depth: number };
 	transferShapes: Array<{ batch: number; depth: number }>;
 	maxCycles: number;
 }
 
-function configFor(seed: number): VliwConfig {
+function configFor(seed: number, options: Record<string, string> = {}): VliwConfig {
+	const hard = options.difficulty === "hard";
+	if (hard) {
+		return {
+			seed,
+			difficulty: "hard",
+			numVregs: 12,
+			publicShape: { batch: 48, depth: 6 },
+			transferShapes: [
+				{ batch: 64, depth: 7 },
+				{ batch: 80, depth: 5 },
+				{ batch: 36, depth: 6 },
+			],
+			maxCycles: 140_000,
+		};
+	}
 	return {
 		seed,
+		difficulty: "standard",
+		numVregs: 16,
 		publicShape: { batch: 32, depth: 4 },
 		transferShapes: [
 			{ batch: 48, depth: 5 },
@@ -24,6 +43,63 @@ function configFor(seed: number): VliwConfig {
 		maxCycles: 50_000,
 	};
 }
+
+function simPyFor(numVregs: number): string {
+	return VLIW_SIM_PY.replace("NUM_VREGS = 16", `NUM_VREGS = ${numVregs}`);
+}
+
+const REFERENCE_KERNEL_12VREG_PY = `"""Compact 12-vreg SIMD reference kernel for hard-mode VLIW calibration (fits v0..v11)."""
+
+def build_kernel(batch_size: int, depth: int, tree_len: int):
+    prog = []
+    emit = prog.append
+    emit({"alu": [("const", 1, 1), ("const", 2, 4), ("const", 3, tree_len), ("const", 5, depth)]})
+    emit({"alu": [("const", 12, 0), ("const", 0, 0), ("const", 24, (batch_size // 4) * 4)]})
+    emit({"load": [("load", 7, 0)], "valu": [("vconst", 8, 1), ("vconst", 9, 0)]})
+    emit({"valu": [("vbroadcast", 7, 3), ("vbroadcast", 6, 7)]})
+    if (batch_size // 4) * 4 > 0:
+        vec_outer = len(prog)
+        emit({"alu": [("add", 13, 3, 12)], "valu": [("vconst", 1, 0)]})
+        emit({"load": [("vload", 0, 13)], "alu": [("const", 16, 0)]})
+        # Round 0 broadcast root (tree[0] in v6)
+        emit({"valu": [("vxor", 0, 0, 6), ("vconst", 10, 0x7ED55D16)], "alu": [("add", 16, 16, 1)]})
+        emit({"valu": [("vadd", 0, 0, 10), ("vconst", 11, 12)]})
+        emit({"valu": [("vshr", 2, 0, 11), ("vconst", 10, 0x045D9F3B)]})
+        emit({"valu": [("vxor", 0, 0, 2), ("vconst", 11, 16)]})
+        emit({"valu": [("vmul", 0, 0, 10)]})
+        emit({"valu": [("vshr", 2, 0, 11), ("vconst", 10, 0x165667B1)]})
+        emit({"valu": [("vxor", 0, 0, 2), ("vconst", 11, 5)]})
+        emit({"valu": [("vadd", 0, 0, 10)]})
+        emit({"valu": [("vshl", 2, 0, 11)]})
+        emit({"valu": [("vxor", 0, 0, 2)]})
+        emit({"valu": [("vand", 3, 0, 8)]})
+        emit({"valu": [("vadd", 1, 8, 3)]})
+        emit({"valu": [("vlt", 4, 1, 7)], "alu": [("lt", 22, 16, 5)]})
+        emit({"valu": [("vselect", 1, 4, 1, 9)]})
+        if depth > 1:
+            vec_inner = len(prog)
+            emit({"load": [("vgather", 5, 1)], "valu": [("vconst", 10, 0x7ED55D16)]})
+            emit({"valu": [("vxor", 0, 0, 5), ("vadd", 3, 1, 1)], "alu": [("add", 16, 16, 1)]})
+            emit({"valu": [("vadd", 0, 0, 10), ("vadd", 3, 3, 8)]})
+            emit({"valu": [("vconst", 11, 12), ("vconst", 10, 0x045D9F3B)]})
+            emit({"valu": [("vshr", 2, 0, 11)]})
+            emit({"valu": [("vxor", 0, 0, 2), ("vconst", 11, 16)]})
+            emit({"valu": [("vmul", 0, 0, 10)]})
+            emit({"valu": [("vshr", 2, 0, 11), ("vconst", 10, 0x165667B1)]})
+            emit({"valu": [("vxor", 0, 0, 2), ("vconst", 11, 5)]})
+            emit({"valu": [("vadd", 0, 0, 10)]})
+            emit({"valu": [("vshl", 2, 0, 11)]})
+            emit({"valu": [("vxor", 0, 0, 2)]})
+            emit({"valu": [("vand", 4, 0, 8)]})
+            emit({"valu": [("vadd", 1, 3, 4)], "alu": [("lt", 22, 16, 5)]})
+            emit({"valu": [("vlt", 4, 1, 7)]})
+            emit({"valu": [("vselect", 1, 4, 1, 9)], "flow": [("cond_jump", 22, vec_inner)]})
+        emit({"store": [("vstore", 13, 0)], "alu": [("add", 12, 12, 2)]})
+        emit({"alu": [("lt", 23, 12, 24)]})
+        emit({"flow": [("cond_jump", 23, vec_outer)]})
+    emit({"flow": [("halt",)]})
+    return prog
+`;
 
 function writeFiles(rootDir: string, files: Record<string, string>): void {
 	for (const [rel, content] of Object.entries(files)) {
@@ -498,24 +574,25 @@ export const vliwKernelOptTask: EvalTask = {
 	higherIsBetter: true,
 
 	async prepare({ seed, n, options, workDir, hiddenDir }): Promise<PreparedTask> {
-		const cfg = configFor(seed);
+		const cfg = configFor(seed, options);
+		const simPy = simPyFor(cfg.numVregs);
 		mkdirSync(workDir, { recursive: true });
 		mkdirSync(hiddenDir, { recursive: true });
 
 		writeFiles(workDir, {
-			"vliw_sim.py": VLIW_SIM_PY,
+			"vliw_sim.py": simPy,
 			"kernel.py": STARTER_KERNEL_PY,
 			"bench.py": `import random, sys
 from vliw_sim import run_vliw, reference_tree_walk
 from kernel import build_kernel
 
-def bench(batch=32, depth=4, seed=${seed}):
+def bench(batch=${cfg.publicShape.batch}, depth=${cfg.publicShape.depth}, seed=${seed}):
     rng = random.Random(seed * 1009 + batch)
     tree_len = (1 << (depth + 1)) - 1
     tree = [rng.getrandbits(32) for _ in range(tree_len)]
     vals = [rng.getrandbits(32) for _ in range(batch)]
     prog = build_kernel(batch, depth, tree_len)
-    cycles, mem, ops = run_vliw(prog, tree + vals)
+    cycles, mem, ops = run_vliw(prog, tree + vals, max_cycles=${cfg.maxCycles})
     got = mem[tree_len:tree_len + batch]
     exp = reference_tree_walk(tree, vals, depth)
     assert got == exp, "Bit-exact output mismatch!"
@@ -525,28 +602,28 @@ if __name__ == "__main__":
     bench()
 `,
 			"TASK.md": [
-				"# VLIW SIMD Kernel Optimization",
+				`# VLIW SIMD Kernel Optimization${cfg.difficulty === "hard" ? " (HARD MODE — Tight 12-VREG Pressure & Deep Trees)" : ""}`,
 				"",
 				"Optimize `build_kernel(batch_size: int, depth: int, tree_len: int)` in `kernel.py` to minimize execution **cycles** on the cycle-accurate VLIW+SIMD machine in `vliw_sim.py` while remaining **bit-exact** across arbitrary `(batch_size, depth, tree_len)` shapes.",
 				"",
 				"## Machine Resources (per cycle bundle)",
 				"- `alu`: max **4** scalar ops (`const`, `add`, `sub`, `mul`, `xor`, `and`, `or`, `shl`, `shr`, `lt`, `eq`) on `r0..r63`",
-				"- `valu`: max **2** 4-lane SIMD ops (`vconst`, `vbroadcast`, `vadd`, `vsub`, `vmul`, `vxor`, `vand`, `vor`, `vshl`, `vshr`, `vlt`, `veq`, `vselect`) on `v0..v15`",
+				`- \`valu\`: max **2** 4-lane SIMD ops (\`vconst\`, \`vbroadcast\`, \`vadd\`, \`vsub\`, \`vmul\`, \`vxor\`, \`vand\`, \`vor\`, \`vshl\`, \`vshr\`, \`vlt\`, \`veq\`, \`vselect\`) on \`v0..v${cfg.numVregs - 1}\``,
 				"- `load`: max **2** slots (`load`=1, `vload`=1 contiguous 4-wide, `vgather`=2 arbitrary 4-wide)",
 				"- `store`: max **2** ops (`store`, `vstore`)",
 				"- `flow`: max **1** op (`select`, `jump`, `cond_jump`, `halt`)",
 				"- All ops in a bundle read start-of-cycle state and commit simultaneously; WAW writes in the same cycle raise `HazardError`.",
 				"",
 				"## Anti-Overfitting Requirement",
-				"- Do NOT hardcode `batch_size=32, depth=4` or lookup tables! The hidden grader tests `(32, 4)` PLUS unseen transfer shapes (arbitrary multiples of 4 for `batch_size` and different `depth`s).",
-				"- High-speedup ideas: 4-wide SIMD (`valu` + `vload`/`vstore`/`vgather`), VLIW instruction packing across engines, broadcasting root/level-1 tree nodes instead of gathering, unrolling, and software pipelining 2–4 vector tiles concurrently!",
+				`- Do NOT hardcode \`batch_size=${cfg.publicShape.batch}, depth=${cfg.publicShape.depth}\` or lookup tables! The hidden grader tests \`(${cfg.publicShape.batch}, ${cfg.publicShape.depth})\` PLUS unseen deeper/wider transfer shapes (arbitrary multiples of 4 for \`batch_size\` and different \`depth\`s).`,
+				"- High-speedup ideas: 4-wide SIMD (`valu` + `vload`/`vstore`/`vgather`), VLIW instruction packing across engines, broadcasting root/level-1/level-2 tree nodes instead of gathering, register reuse under tight vreg caps, unrolling, and software pipelining!",
 				"",
 				"Run `python3 bench.py` to verify bit-exactness and measure cycles.",
 			].join("\n") + "\n",
 		});
 
 		writeFileSync(join(hiddenDir, "starter_baseline.py"), STARTER_KERNEL_PY);
-		writeFileSync(join(hiddenDir, "vliw_sim.py"), VLIW_SIM_PY);
+		writeFileSync(join(hiddenDir, "vliw_sim.py"), simPy);
 		writeFileSync(join(hiddenDir, "grade.py"), makeHarnessScript(cfg, true));
 		writeFileSync(join(hiddenDir, "config.json"), JSON.stringify(cfg, null, 2));
 
@@ -558,7 +635,7 @@ if __name__ == "__main__":
 			workspaceDir: workDir,
 			hiddenDir,
 			incumbentScore: 1.0,
-			theoreticalCeiling: 20.0,
+			theoreticalCeiling: cfg.difficulty === "hard" ? 26.0 : 20.0,
 			goal: "Optimize build_kernel(batch_size, depth, tree_len) in kernel.py for minimum VLIW cycles with bit-exact generality across unseen (batch_size, depth) shapes.",
 			rubric: "Score is geometric-mean speedup over the scalar incumbent (1.0x) across public + unseen transfer shapes. Must be 100% bit-exact with zero VLIW hazards.",
 			fixtureSha256: sha256Dir(workDir),
@@ -567,13 +644,13 @@ if __name__ == "__main__":
 		};
 	},
 
-	async publicCheck({ artifactDir, seed }): Promise<{ passed: boolean; score: number; details: string }> {
-		const cfg = configFor(seed);
+	async publicCheck({ artifactDir, seed, options }): Promise<{ passed: boolean; score: number; details: string }> {
+		const cfg = configFor(seed, options);
 		return withCleanOverlay({
 			artifactDir,
 			prefix: "eval-lab-vliw-pub-",
 			immutableFiles: {
-				"vliw_sim.py": VLIW_SIM_PY,
+				"vliw_sim.py": simPyFor(cfg.numVregs),
 				"starter_baseline.py": STARTER_KERNEL_PY,
 				"__pub_check.py": makeHarnessScript(cfg, false),
 			},
@@ -626,7 +703,8 @@ if __name__ == "__main__":
 		}
 	},
 
-	async buildReferenceArtifact({ outDir }): Promise<void> {
-		writeFileSync(join(outDir, "kernel.py"), REFERENCE_KERNEL_PY);
+	async buildReferenceArtifact({ prepared, outDir }): Promise<void> {
+		const cfg = configFor(prepared.seed, prepared.options);
+		writeFileSync(join(outDir, "kernel.py"), cfg.numVregs <= 12 ? REFERENCE_KERNEL_12VREG_PY : REFERENCE_KERNEL_PY);
 	},
 };

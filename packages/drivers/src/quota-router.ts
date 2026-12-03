@@ -43,6 +43,7 @@ interface AcquireOpts {
 	requireOutputSchema?: boolean;
 	strictCapabilities?: boolean;
 	preferInProcess?: boolean;
+	preferFastOrchestrator?: boolean;
 	signal?: AbortSignal;
 }
 
@@ -53,6 +54,11 @@ interface PoolWaiter {
 	readonly resolve: (selection: DriverPoolSelection) => void;
 	readonly reject: (err: Error) => void;
 	readonly cleanup: () => void;
+}
+
+interface QuotaRuntime {
+	readonly bus: EventBus;
+	readonly runId: string;
 }
 
 /**
@@ -69,8 +75,10 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 		string,
 		{ driver: WorkerDriver; config: DriverConfig; maxConcurrent: number; running: number }
 	>();
+	private readonly emaLatencyMs = new Map<string, number>();
 	private readonly states = new Map<string, ProviderQuotaRecord>();
 	private readonly waiters: PoolWaiter[] = [];
+	private cooldownWakeupTimer?: ReturnType<typeof setTimeout>;
 	private readonly roles: Record<string, string[]>;
 	private readonly governor: PhysicsConcurrencyGovernor;
 	private bus?: EventBus;
@@ -116,6 +124,27 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 			rec.runId = runId;
 			this.persistState(rec);
 		}
+	}
+
+	/** Share provider permits and cooldowns while each concurrent run owns its trace. */
+	forRun(): QuotaPoolRouter {
+		let runtime: QuotaRuntime | undefined;
+		return {
+			attachBus: (bus, runId) => {
+				runtime = { bus, runId };
+				for (const state of this.states.values()) this.persistState(state, runtime);
+			},
+			drivers: () => this.drivers(),
+			getDriver: (id) => this.getDriver(id),
+			getDriverTier: (id) => this.getDriverTier(id),
+			getDriverConfig: (id) => this.getDriverConfig(id),
+			healthCheckAll: () => this.healthCheckAll(),
+			acquireForRole: (role, opts) => this.acquireForRole(role, opts),
+			reportQuotaError: (id, error) => this.reportQuotaError(id, error, runtime),
+			reportSuccess: (id) => this.reportSuccess(id, runtime),
+			reportTurnLatency: (id, durationMs) => this.reportTurnLatency(id, durationMs),
+			status: () => this.status(),
+		};
 	}
 
 	drivers(): WorkerDriver[] {
@@ -199,11 +228,14 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 			if (inProc.length) basePool = inProc;
 		}
 
+		// Note: `preferFastOrchestrator` intentionally does NOT hard-exclude drivers by `supportsSteer`/
+		// `supportsOutputSchema` here; strict schema routing is handled by `requireOutputSchema`, while
+		// critical-path speed selection is driven dynamically by live observed EMA turn latency in `pickFreeDriver`.
 		return basePool;
 	}
 
 	/** Pick the least-loaded eligible driver that currently has free capacity, or undefined if all eligible drivers are busy. */
-	private pickFreeDriver(eligibleIds: readonly string[]): string | undefined {
+	private pickFreeDriver(eligibleIds: readonly string[], preferLowLatency = false): string | undefined {
 		const withFreeSlots = eligibleIds.filter((id) => {
 			const d = this.driverMap.get(id);
 			if (!d) return false;
@@ -212,14 +244,46 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 		});
 		if (!withFreeSlots.length) return undefined;
 
+		let candidatePool = withFreeSlots;
+		if (preferLowLatency && withFreeSlots.length > 1) {
+			const withLatency = withFreeSlots
+				.map((id) => ({ id, ms: this.emaLatencyMs.get(id) }))
+				.filter((x): x is { id: string; ms: number } => x.ms !== undefined && Number.isFinite(x.ms));
+			const unsampled = withFreeSlots.filter((id) => !this.emaLatencyMs.has(id));
+			if (withLatency.length >= 2) {
+				const minMs = Math.min(...withLatency.map((x) => x.ms));
+				const fastSampled = withLatency.filter((x) => x.ms <= minMs * 1.5).map((x) => x.id);
+				// Keep unsampled healthy drivers eligible so live latency telemetry can measure every driver
+				// instead of permanently starving drivers that have not yet run a turn.
+				const fast = [...fastSampled, ...unsampled];
+				if (fast.length) candidatePool = fast;
+			} else if (withLatency.length === 1 && unsampled.length > 0 && withLatency[0]!.ms > 20_000) {
+				// If the sole sampled driver was slow on an orchestrator turn (>20s), probe unsampled
+				// fast-configured candidates before picking the slow driver again.
+				const fastUnsampled = unsampled.filter((id) => {
+					const entry = this.driverMap.get(id);
+					return Boolean(entry?.config.orchestratorModel || entry?.driver.capabilities.supportsSteer);
+				});
+				candidatePool = fastUnsampled.length ? fastUnsampled : unsampled;
+			} else {
+				// Cold-start tie-break before EMA telemetry converges: prefer drivers configured with an
+				// explicit fast `orchestratorModel` or interactive steering over unconfigured deep-reasoners.
+				const fastConfigured = withFreeSlots.filter((id) => {
+					const entry = this.driverMap.get(id);
+					return Boolean(entry?.config.orchestratorModel || entry?.driver.capabilities.supportsSteer);
+				});
+				if (fastConfigured.length) candidatePool = fastConfigured;
+			}
+		}
+
 		const utilOf = (id: string): number => {
 			const d = this.driverMap.get(id)!;
 			const w = Math.max(0.01, d.config.weight ?? 1);
 			const limit = Math.max(1, this.governor.effectiveLimit(id, d.running));
 			return d.running / limit / w;
 		};
-		const minUtil = Math.min(...withFreeSlots.map(utilOf));
-		const tiedPool = withFreeSlots.filter((id) => utilOf(id) <= minUtil + 1e-9);
+		const minUtil = Math.min(...candidatePool.map(utilOf));
+		const tiedPool = candidatePool.filter((id) => utilOf(id) <= minUtil + 1e-9);
 		const weights = tiedPool.map((id) => Math.max(0.01, this.driverMap.get(id)!.config.weight ?? 1));
 		const total = weights.reduce((a, b) => a + b, 0);
 		this.rotation = (this.rotation + 0.618_033_988_75) % 1;
@@ -258,6 +322,47 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 		};
 	}
 
+	private earliestCooldownUntil(role: Role, opts: AcquireOpts): number | undefined {
+		const configuredIds = this.roles[role] ?? this.roles.default ?? [...this.driverMap.keys()];
+		let earliest: number | undefined;
+		for (const id of configuredIds) {
+			const entry = this.driverMap.get(id);
+			if (!entry) continue;
+			if (opts.requireOutputSchema && opts.strictCapabilities && !entry.driver.capabilities.supportsOutputSchema) {
+				continue;
+			}
+			const rec = this.states.get(id);
+			if (rec?.state === "cooldown") {
+				if (earliest === undefined || rec.cooldownUntil < earliest) {
+					earliest = rec.cooldownUntil;
+				}
+			}
+		}
+		return earliest;
+	}
+
+	private scheduleCooldownWakeup(): void {
+		if (this.cooldownWakeupTimer) {
+			clearTimeout(this.cooldownWakeupTimer);
+			this.cooldownWakeupTimer = undefined;
+		}
+		if (!this.waiters.length) return;
+		let earliest: number | undefined;
+		for (const waiter of this.waiters) {
+			const t = this.earliestCooldownUntil(waiter.role, waiter.opts);
+			if (t !== undefined && (earliest === undefined || t < earliest)) {
+				earliest = t;
+			}
+		}
+		if (earliest === undefined) return;
+		const delayMs = Math.max(25, earliest - this.now() + 5);
+		this.cooldownWakeupTimer = setTimeout(() => {
+			this.cooldownWakeupTimer = undefined;
+			this.dispatchWaiters();
+		}, delayMs);
+		this.cooldownWakeupTimer.unref?.();
+	}
+
 	private dispatchWaiters(): void {
 		let idx = 0;
 		while (idx < this.waiters.length) {
@@ -266,12 +371,16 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 			try {
 				eligible = this.computeEligibleIds(waiter.role, waiter.opts);
 			} catch (error) {
+				if (this.earliestCooldownUntil(waiter.role, waiter.opts) !== undefined) {
+					idx += 1;
+					continue;
+				}
 				this.waiters.splice(idx, 1);
 				waiter.cleanup();
 				waiter.reject(error instanceof Error ? error : new Error(String(error)));
 				continue;
 			}
-			const chosenId = this.pickFreeDriver(eligible);
+			const chosenId = this.pickFreeDriver(eligible, Boolean(waiter.opts.preferFastOrchestrator));
 			if (!chosenId) {
 				idx += 1;
 				continue;
@@ -281,25 +390,38 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 			const waitedMs = Math.max(0, this.now() - waiter.enqueuedAt);
 			waiter.resolve(this.grantSlot(chosenId, waitedMs));
 		}
+		this.scheduleCooldownWakeup();
 	}
 
 	async acquireForRole(role: Role, opts: AcquireOpts = {}): Promise<DriverPoolSelection> {
 		if (opts.signal?.aborted) {
 			throw new Error("Driver acquisition aborted");
 		}
-		const eligible = this.computeEligibleIds(role, opts);
-		const immediate = this.pickFreeDriver(eligible);
-		if (immediate) {
-			return this.grantSlot(immediate, 0);
+		let eligible: string[] | undefined;
+		try {
+			eligible = this.computeEligibleIds(role, opts);
+		} catch (error) {
+			// If at least one configured driver is only in temporary `cooldown` (not permanently `drained`),
+			// wait cleanly for cooldown expiry rather than failing the run prematurely!
+			if (this.earliestCooldownUntil(role, opts) === undefined) {
+				throw error;
+			}
+		}
+		if (eligible) {
+			const immediate = this.pickFreeDriver(eligible, Boolean(opts.preferFastOrchestrator));
+			if (immediate) {
+				return this.grantSlot(immediate, 0);
+			}
 		}
 
-		// All eligible drivers are currently at capacity: enqueue on the single unified pool waiter queue
-		// so whichever eligible driver frees a slot first wakes this caller immediately (zero hold-and-wait!).
+		// All eligible drivers are currently at capacity or in temporary cooldown: enqueue on the single unified
+		// pool waiter queue so whichever eligible driver frees a slot or exits cooldown first wakes this caller.
 		return new Promise<DriverPoolSelection>((resolve, reject) => {
 			const enqueuedAt = this.now();
 			const onAbort = () => {
 				const pos = this.waiters.indexOf(waiter);
 				if (pos >= 0) this.waiters.splice(pos, 1);
+				this.scheduleCooldownWakeup();
 				reject(new Error("Driver acquisition aborted"));
 			};
 			const cleanup = () => {
@@ -315,16 +437,17 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 			};
 			opts.signal?.addEventListener("abort", onAbort, { once: true });
 			this.waiters.push(waiter);
+			this.scheduleCooldownWakeup();
 		});
 	}
 
-	reportQuotaError(driverId: string, error: QuotaErrorClass): void {
+	reportQuotaError(driverId: string, error: QuotaErrorClass, runtime = this.attachedRuntime()): void {
 		const record = this.states.get(driverId);
 		if (!record) return;
 		if (error.kind === "transient_rpm" || error.kind === "window_exhausted") {
 			const scaled = this.governor.onRateLimit(driverId, error.kind);
-			if (scaled && this.bus && this.runId) {
-				this.bus.emit(this.runId, "governor.scaled", scaled);
+			if (scaled && runtime) {
+				runtime.bus.emit(runtime.runId, "governor.scaled", scaled);
 			}
 		}
 		const { next, changed, emitted } = transitionQuotaRecord(record, { type: "quota_error", error, now: this.now() });
@@ -333,28 +456,35 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 			return;
 		}
 		this.states.set(driverId, next);
-		this.persistState(next);
-		if (this.bus && this.runId) {
+		this.persistState(next, runtime);
+		if (runtime) {
 			if (emitted === "drained" && next.state === "drained") {
-				this.bus.emit(this.runId, "quota.drained", { driverId, reason: next.reason });
+				runtime.bus.emit(runtime.runId, "quota.drained", { driverId, reason: next.reason });
 			} else if (emitted === "cooldown" && next.state === "cooldown") {
-				this.bus.emit(this.runId, "quota.cooldown", { driverId, until: next.cooldownUntil, reason: next.reason });
+				runtime.bus.emit(runtime.runId, "quota.cooldown", { driverId, until: next.cooldownUntil, reason: next.reason });
 			}
 		}
 		this.dispatchWaiters();
 	}
 
-	reportSuccess(driverId: string): void {
+	reportTurnLatency(driverId: string, durationMs: number): void {
+		if (!this.driverMap.has(driverId) || !Number.isFinite(durationMs) || durationMs <= 0) return;
+		const prev = this.emaLatencyMs.get(driverId);
+		const next = prev === undefined ? durationMs : prev * 0.6 + durationMs * 0.4;
+		this.emaLatencyMs.set(driverId, next);
+	}
+
+	reportSuccess(driverId: string, runtime = this.attachedRuntime()): void {
 		const record = this.states.get(driverId);
 		if (!record) return;
 		const scaled = this.governor.onSuccess(driverId);
-		if (scaled && this.bus && this.runId) {
-			this.bus.emit(this.runId, "governor.scaled", scaled);
+		if (scaled && runtime) {
+			runtime.bus.emit(runtime.runId, "governor.scaled", scaled);
 		}
 		const { next, changed } = transitionQuotaRecord(record, { type: "success", now: this.now() });
 		if (changed) {
 			this.states.set(driverId, next);
-			this.persistState(next);
+			this.persistState(next, runtime);
 		}
 		this.dispatchWaiters();
 	}
@@ -393,7 +523,11 @@ export class DriverQuotaRouter implements QuotaPoolRouter {
 		});
 	}
 
-	private persistState(record: ProviderQuotaRecord): void {
-		this.bus?.store.put("quotas", structuredClone(record));
+	private attachedRuntime(): QuotaRuntime | undefined {
+		return this.bus && this.runId ? { bus: this.bus, runId: this.runId } : undefined;
+	}
+
+	private persistState(record: ProviderQuotaRecord, runtime = this.attachedRuntime()): void {
+		runtime?.bus.store.put("quotas", { ...record, runId: runtime.runId });
 	}
 }

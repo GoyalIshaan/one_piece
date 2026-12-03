@@ -27,7 +27,6 @@ import {
 import {
 	computeCitationCounts,
 	rankedBoardPostsDetailed,
-	searchExcerpt,
 	searchExcerptDetailed,
 } from "./search.ts";
 
@@ -153,6 +152,7 @@ function computeContentFingerprint(parts: {
 	authorAgentId: string;
 	channel: string;
 	topic: string;
+	toAgentIds?: readonly string[];
 	replyToId?: string;
 	quotedPostId?: string;
 	summary: string;
@@ -165,6 +165,7 @@ function computeContentFingerprint(parts: {
 				parts.authorAgentId,
 				parts.channel,
 				parts.topic,
+				parts.toAgentIds?.join(",") ?? "",
 				parts.replyToId ?? "",
 				parts.quotedPostId ?? "",
 				parts.summary,
@@ -173,6 +174,16 @@ function computeContentFingerprint(parts: {
 		)
 		.digest("hex")
 		.slice(0, 24);
+}
+
+function extractInlineMentions(text: string): string[] {
+	const matches = text.matchAll(/(?:^|[^a-zA-Z0-9._-])@([a-zA-Z0-9._-]{2,64})/g);
+	const out: string[] = [];
+	for (const m of matches) {
+		const token = m[1]?.replace(/[.,:;!?]+$/, "");
+		if (token) out.push(token);
+	}
+	return out;
 }
 
 /**
@@ -235,6 +246,25 @@ export class SwarmBoardService implements BoardService {
 		return [...map.values()].sort((a, b) => b.latestSeq - a.latestSeq || b.count - a.count || a.topic.localeCompare(b.topic));
 	}
 
+	private resolveAgentTargets(runId: string, rawTargets: readonly string[], excludeAgentId?: string): string[] {
+		if (!rawTargets.length) return [];
+		const agents = this.bus.store.list("agents", { runId });
+		const byId = new Map<string, string>();
+		const byHandleLower = new Map<string, string>();
+		for (const ag of agents) {
+			byId.set(ag.id, ag.id);
+			if (ag.handle) byHandleLower.set(ag.handle.toLowerCase(), ag.id);
+		}
+		const resolved = new Set<string>();
+		for (const raw of rawTargets) {
+			const clean = raw.trim().replace(/^@+/, "");
+			if (!clean) continue;
+			const id = byId.get(clean) ?? byHandleLower.get(clean.toLowerCase());
+			if (id && id !== excludeAgentId) resolved.add(id);
+		}
+		return [...resolved];
+	}
+
 	publish(input: BoardPublishInput): BoardPost {
 		const isOsActor = input.isOsActor === true;
 		const cleanLabels = sanitizeLabels(input.labels, isOsActor);
@@ -268,13 +298,42 @@ export class SwarmBoardService implements BoardService {
 			if (!input.topic.trim()) topic = target.topic;
 		}
 
-		// 3. Resolve channel & visibility (Reddit/X model: "swarm" = global, "team-*" = subtree)
+		// 2b. Resolve explicit DM recipients (`to`) and inline `@mention` targets
+		const rawToList = typeof input.to === "string"
+			? [input.to]
+			: Array.isArray(input.to)
+				? input.to
+				: [];
+		let toAgentIds = this.resolveAgentTargets(input.runId, rawToList, input.authorAgentId);
+		// Auto-route replies on DM threads back to the counterpart so 2-way Q&A works seamlessly.
+		if (!toAgentIds.length && replyTarget?.isDm) {
+			if (replyTarget.authorAgentId !== input.authorAgentId) {
+				toAgentIds = [replyTarget.authorAgentId];
+			} else if (replyTarget.toAgentIds?.length) {
+				toAgentIds = replyTarget.toAgentIds.filter((id) => id !== input.authorAgentId);
+			}
+		}
+		const summary = input.summary.trim().slice(0, 400);
+		const body = (input.body ?? input.summary).trim();
+		const inlineMentions = extractInlineMentions(`${summary}\n${body}`);
+		const rawMentions = [...(input.mentions ?? []), ...inlineMentions];
+		const mentions = this.resolveAgentTargets(input.runId, rawMentions, input.authorAgentId).filter(
+			(id) => !toAgentIds.includes(id),
+		);
+
+		// 3. Resolve channel & visibility (Reddit/X model: "swarm" = global, "team-*" = subtree, "dm" = direct message)
 		const explicitChannel = normalizeChannel(input.channel) ?? normalizeChannel(input.board);
 		let channel: string;
+		let isDm = false;
 		if (explicitChannel) {
 			channel = explicitChannel;
+			isDm = channel === "dm" || (toAgentIds.length > 0 && channel.startsWith("dm"));
+		} else if (toAgentIds.length > 0 && (!replyTarget || replyTarget.isDm)) {
+			channel = "dm";
+			isDm = true;
 		} else if (replyTarget) {
 			channel = postChannel(replyTarget);
+			isDm = Boolean(replyTarget.isDm || channel === "dm");
 		} else if (input.visibility === "subtree" && resolvedSubtreeId) {
 			channel = `team-${resolvedSubtreeId}`;
 		} else if (input.visibility === "global") {
@@ -361,8 +420,6 @@ export class SwarmBoardService implements BoardService {
 		}
 
 		// 8. Background OS content-hash deduplication window (silent retry protection without exposing idempotency_key)
-		const summary = input.summary.trim().slice(0, 400);
-		const body = (input.body ?? input.summary).trim();
 		const now = Date.now();
 		if (!idemKey && !isOsActor) {
 			const fp = computeContentFingerprint({
@@ -370,6 +427,7 @@ export class SwarmBoardService implements BoardService {
 				authorAgentId: input.authorAgentId,
 				channel,
 				topic,
+				toAgentIds: toAgentIds.length ? toAgentIds : undefined,
 				replyToId: resolvedReplyToId,
 				quotedPostId: quotedPost?.id,
 				summary,
@@ -395,6 +453,7 @@ export class SwarmBoardService implements BoardService {
 					authorAgentId: input.authorAgentId,
 					channel,
 					topic,
+					toAgentIds: toAgentIds.length ? toAgentIds : undefined,
 					replyToId: resolvedReplyToId,
 					quotedPostId: quotedPost?.id,
 					summary,
@@ -419,6 +478,9 @@ export class SwarmBoardService implements BoardService {
 			visibility: resolvedVisibility,
 			authorAgentId: input.authorAgentId,
 			authorHandle,
+			...(toAgentIds.length ? { toAgentIds } : {}),
+			...(mentions.length ? { mentions } : {}),
+			...(isDm ? { isDm: true } : {}),
 			summary,
 			body,
 			references: mergedRefs,
@@ -452,6 +514,9 @@ export class SwarmBoardService implements BoardService {
 				channel: post.channel,
 				authorAgentId: post.authorAgentId,
 				authorHandle: post.authorHandle,
+				toAgentIds: post.toAgentIds,
+				mentions: post.mentions,
+				isDm: post.isDm,
 				threadId: post.threadId,
 				replyToId: post.replyToId,
 				quotedPostId: post.quotedPostId,
@@ -756,6 +821,15 @@ export class SwarmBoardService implements BoardService {
 				if (opts.kind && p.kind !== opts.kind) return false;
 				if (opts.visibility && (p.visibility ?? "global") !== opts.visibility) return false;
 				if (opts.threadId && p.id !== opts.threadId && p.threadId !== opts.threadId) return false;
+				if (
+					chanFilter === "dm" &&
+					opts.recipientAgentId &&
+					p.authorAgentId !== opts.recipientAgentId &&
+					!p.toAgentIds?.includes(opts.recipientAgentId) &&
+					!p.mentions?.includes(opts.recipientAgentId)
+				) {
+					return false;
+				}
 				if (!matchesLabelFilters(p, labelFilters)) return false;
 				return true;
 			});
@@ -852,11 +926,14 @@ export interface BoardToolsOptions {
 	defaultChannel?: string;
 	/** Legacy default visibility fallback. */
 	defaultVisibility?: BoardVisibility;
+	/** Optional wrapper around blocking `board_wait` calls so SwarmOS can park permits & track `parkedWaitMs`. */
+	wrapWait?: <T>(agentId: string, fn: () => Promise<T>) => Promise<T>;
 }
 
 function renderPostEntry(post: BoardPost, query: string, citations: number, bodyLimit = 480): string {
 	const who = post.authorHandle ?? post.authorAgentId;
 	const chan = `#${postChannel(post)}`;
+	const toStr = post.toAgentIds?.length ? `, to=${post.toAgentIds.join(",")}` : "";
 	const threadStr = post.threadId ? `, thread=${post.threadId}` : "";
 	const quoteStr = post.quotedPostId ? `, quotes=${post.quotedPostId}` : "";
 	const outdatedStr = post.outdated
@@ -869,12 +946,12 @@ function renderPostEntry(post: BoardPost, query: string, citations: number, body
 		? `\n[truncated: ${excerpt.totalChars} chars — call board_visit("${post.id}") for full body]`
 		: "";
 	const summaryLine = post.summary && post.body !== post.summary ? `Title: ${post.summary}\n` : "";
-	return `[${post.id}] (${chan} · ${post.topic}, by ${who}, seq=${postSeq(post)}, citations=${citations}${formatLabels(post.labels)}${threadStr}${quoteStr}${outdatedStr})\n${summaryLine}${excerpt.text}${truncHint}`;
+	return `[${post.id}] (${chan} · ${post.topic}, by ${who}${toStr}, seq=${postSeq(post)}, citations=${citations}${formatLabels(post.labels)}${threadStr}${quoteStr}${outdatedStr})\n${summaryLine}${excerpt.text}${truncHint}`;
 }
 
 /**
  * 5 ultra-simple Reddit/X-native Swarm Board tools:
- * - `board_post` (new post, threaded `reply_to`, or `quote_post_id` crosspost)
+ * - `board_post` (new post, DM via `to`, `@mention`, threaded `reply_to`, or `quote_post_id` crosspost)
  * - `board_edit` (update text or mark `outdated: true`)
  * - `board_search` (ranked search/listing; hides outdated posts by default)
  * - `board_visit` (full post, replies, and quoting backlinks)
@@ -885,14 +962,15 @@ export function boardTools(board: BoardService, opts: BoardToolsOptions = {}): T
 		{
 			name: "board_post",
 			description:
-				"Post to a swarm board channel (#swarm for global, #team-<name> for local). Pass reply_to to comment in a thread, or quote_post_id (with channel='swarm') to quote/crosspost a verified discovery.",
+				"Post to a swarm board channel (#swarm for global, #team-<name> for local) or send a direct message via `to` / inline `@handle` mention (delivered on recipient's next tool response and wakes parked Directors immediately). Pass reply_to to comment in a thread, or quote_post_id (with channel='swarm') to crosspost.",
 			inputSchema: {
 				type: "object",
 				properties: {
-					text: { type: "string", description: "Post body text (concise findings, evidence, blockers, or reply)" },
+					text: { type: "string", description: "Post body text (concise findings, evidence, blockers, question, or reply; supports @handle mentions)" },
 					title: { type: "string", description: "Optional 1-line title / summary" },
-					channel: { type: "string", description: "Optional channel name (e.g. 'swarm' or 'team-<subtree>')" },
-					topic: { type: "string", description: "Optional short topic tag (e.g. 'contracts', 'dead-end', 'speedup')" },
+					to: { type: "string", description: "Optional recipient agent handle or agent ID for a direct message (DM)" },
+					channel: { type: "string", description: "Optional channel name (e.g. 'swarm', 'team-<subtree>', or 'dm')" },
+					topic: { type: "string", description: "Optional short topic tag (e.g. 'contracts', 'dead-end', 'question', 'speedup')" },
 					reply_to: { type: "string", description: "Optional post ID to reply to in its thread" },
 					quote_post_id: { type: "string", description: "Optional post ID to quote or crosspost into another channel (e.g. channel='swarm')" },
 					artifact_ids: { type: "array", items: { type: "string" }, description: "Optional artifact IDs" },
@@ -905,6 +983,7 @@ export function boardTools(board: BoardService, opts: BoardToolsOptions = {}): T
 					return { text: "board_post rejected: text is required.", isError: true };
 				}
 				const title = typeof args.title === "string" && args.title.trim() ? args.title.trim() : undefined;
+				const to = typeof args.to === "string" && args.to.trim() ? args.to.trim() : undefined;
 				const channel = typeof args.channel === "string" ? normalizeChannel(args.channel) : undefined;
 				const topic = typeof args.topic === "string" && args.topic.trim() ? args.topic.trim() : "";
 				const replyToId = typeof args.reply_to === "string" && args.reply_to.trim() ? args.reply_to.trim() : undefined;
@@ -915,7 +994,7 @@ export function boardTools(board: BoardService, opts: BoardToolsOptions = {}): T
 				const subtreeId = opts.resolveSubtree?.(ctx.agentId);
 				const effectiveChannel =
 					channel ??
-					(replyToId || quotedPostId
+					(to || replyToId || quotedPostId
 						? undefined
 						: opts.defaultChannel ??
 							(opts.defaultVisibility === "global"
@@ -942,6 +1021,7 @@ export function boardTools(board: BoardService, opts: BoardToolsOptions = {}): T
 						runId: ctx.runId,
 						authorAgentId: ctx.agentId,
 						authorHandle: opts.resolveHandle?.(ctx.agentId),
+						to,
 						channel: effectiveChannel,
 						topic,
 						subtreeId,
@@ -956,9 +1036,11 @@ export function boardTools(board: BoardService, opts: BoardToolsOptions = {}): T
 					const pulse = board.digest(ctx.runId, { channel: postChannel(post), subtreeId });
 					const threadSuffix = post.threadId ? `, thread=${post.threadId}` : "";
 					const quoteSuffix = post.quotedPostId ? `, quotes=${post.quotedPostId}` : "";
+					const notifyCount = (post.toAgentIds?.length ?? 0) + (post.mentions?.length ?? 0);
+					const notifySuffix = notifyCount > 0 ? `, notifies=${notifyCount}` : "";
 					return {
-						text: `Posted ${post.id} in #${postChannel(post)} (topic=${post.topic}, seq=${postSeq(post)}${threadSuffix}${quoteSuffix}).${staleHint} ${pulse}`,
-						data: { postId: post.id, channel: postChannel(post), seq: postSeq(post), threadId: post.threadId },
+						text: `Posted ${post.id} in #${postChannel(post)} (topic=${post.topic}, seq=${postSeq(post)}${threadSuffix}${quoteSuffix}${notifySuffix}).${staleHint} ${pulse}`,
+						data: { postId: post.id, channel: postChannel(post), seq: postSeq(post), threadId: post.threadId, toAgentIds: post.toAgentIds, mentions: post.mentions },
 					};
 				} catch (error) {
 					if (error instanceof BoardError) {
@@ -1137,14 +1219,17 @@ export function boardTools(board: BoardService, opts: BoardToolsOptions = {}): T
 					? Math.max(1, Math.min(25, args.timeout_seconds))
 					: 20;
 
-				const res = await board.wait(ctx.runId, {
-					channel,
-					topic,
-					afterSeq,
-					minPosts,
-					timeoutMs: timeoutSeconds * 1000,
-					signal: ctx.signal,
-				});
+				const runWait = () =>
+					board.wait(ctx.runId, {
+						channel,
+						topic,
+						afterSeq,
+						recipientAgentId: ctx.agentId,
+						minPosts,
+						timeoutMs: timeoutSeconds * 1000,
+						signal: ctx.signal,
+					});
+				const res = opts.wrapWait ? await opts.wrapWait(ctx.agentId, runWait) : await runWait();
 
 				const topicList = formatTopics(res.topics);
 				const statusLine = res.timedOut

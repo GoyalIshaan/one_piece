@@ -9,6 +9,10 @@ import {
 	type RunControlPayload,
 	type Store,
 } from "@one-piece/core";
+import { buildRunTelemetry, loadRunTelemetryFromStore } from "./telemetry.ts";
+
+export { buildRunTelemetry, loadRunTelemetryFromStore } from "./telemetry.ts";
+export type * from "./telemetry.ts";
 
 const HTML_PATH = fileURLToPath(new URL("../web/index.html", import.meta.url));
 
@@ -199,6 +203,44 @@ export async function startDashboard(
 			return;
 		}
 
+		const agentDetailMatch = /^\/api\/runs\/([^/]+)\/agents\/([^/]+)$/.exec(url.pathname);
+		if (agentDetailMatch && req.method === "GET") {
+			const runId = decodeURIComponent(agentDetailMatch[1]!);
+			const agentId = decodeURIComponent(agentDetailMatch[2]!);
+			const run = store.get("runs", runId);
+			if (!run) {
+				sendJson(res, 404, { error: "Run not found" });
+				return;
+			}
+			const agent = store.list("agents", { runId }).find((a) => a.id === agentId);
+			if (!agent) {
+				sendJson(res, 404, { error: "Agent not found" });
+				return;
+			}
+			const allAgentEvents = store.events(runId, { nodeId: agentId });
+			const limit = Math.min(Math.max(Number(url.searchParams.get("limit") ?? 250) || 250, 1), 1000);
+			const events = allAgentEvents.slice(-limit);
+			const tasks = store
+				.list("tasks", { runId })
+				.filter((t) => t.id === agent.taskId || (t.status === "claimed" && t.leaseOwner === agentId) || (t.status !== "open" && t.status !== "claimed" && t.completedBy === agentId));
+			const findings = store.list("findings", { runId }).filter((f) => f.authorAgentId === agentId);
+			const posts = store
+				.list("posts", { runId })
+				.filter((p) => p.authorAgentId === agentId || p.toAgentIds?.includes(agentId) || p.mentions?.includes(agentId))
+				.sort((a, b) => a.createdAt - b.createdAt);
+			const jobs = store.list("jobs", { runId }).filter((j) => j.nodeId === agentId);
+			sendJson(res, 200, {
+				agent,
+				totalEvents: allAgentEvents.length,
+				events,
+				tasks,
+				findings,
+				posts,
+				jobs,
+			});
+			return;
+		}
+
 		const runMatch = /^\/api\/runs\/([^/]+)$/.exec(url.pathname);
 		if (runMatch) {
 			const runId = decodeURIComponent(runMatch[1]!);
@@ -207,26 +249,37 @@ export async function startDashboard(
 				sendJson(res, 404, { error: "Run not found" });
 				return;
 			}
+			const agents = store.list("agents", { runId });
+			const tasks = store.list("tasks", { runId });
+			const posts = store.list("posts", { runId }).sort((a, b) => a.createdAt - b.createdAt);
+			const findings = store.list("findings", { runId });
+			const jobs = store.list("jobs", { runId });
+			const quotas = store.list("quotas", { runId });
+			const reports = store.list("reports", { runId }).sort((a, b) => b.createdAt - a.createdAt);
+			const artifacts = store.list("artifacts", { runId });
+			const allEvents = store.events(runId);
+			const telemetry = buildRunTelemetry({ run, agents, posts, findings, quotas, events: allEvents });
 			const controlCommands = store
 				.list("control_commands", { runId })
 				.sort((a, b) => b.createdAt - a.createdAt)
-				.slice(0, 20);
-			const boundEvents = store.events(runId, { types: ["bound.estimated"] });
-			const latestBound = boundEvents.at(-1)?.data ?? null;
-			const controlEvents = store.events(runId, { types: ["run.control_applied"] });
-			const controlState = controlEvents.at(-1)?.data.nextState ?? "running";
+				.slice(0, 30);
+			const latestBound = telemetry.boundsHistory.at(-1)?.data ?? null;
+			const controlEvents = allEvents.filter((e) => e.type === "run.control_applied");
+			const controlState = (controlEvents.at(-1)?.data?.nextState as string | undefined) ?? "running";
 			sendJson(res, 200, {
 				run,
 				controlState,
 				controlCommands,
 				latestBound,
-				agents: store.list("agents", { runId }),
-				tasks: store.list("tasks", { runId }),
-				posts: store.list("posts", { runId }),
-				findings: store.list("findings", { runId }),
-				jobs: store.list("jobs", { runId }),
-				quotas: store.list("quotas", { runId }),
-				reports: store.list("reports", { runId }),
+				agents,
+				tasks,
+				posts,
+				findings,
+				jobs,
+				quotas,
+				reports,
+				artifacts,
+				telemetry,
 			});
 			return;
 		}
@@ -235,9 +288,30 @@ export async function startDashboard(
 		if (eventsMatch) {
 			const runId = decodeURIComponent(eventsMatch[1]!);
 			const afterSeq = Number(url.searchParams.get("afterSeq") ?? 0) || 0;
-			const limit = Number(url.searchParams.get("limit") ?? 200) || 200;
-			const events = store.events(runId, { afterSeq, limit });
-			sendJson(res, 200, { events });
+			const limit = Math.min(Math.max(Number(url.searchParams.get("limit") ?? 200) || 200, 1), 2000);
+			const tail = url.searchParams.get("tail") === "1" || url.searchParams.get("tail") === "true";
+			const nodeId = url.searchParams.get("nodeId") || undefined;
+			const typesRaw = url.searchParams.get("types");
+			const types = typesRaw ? typesRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+			const search = (url.searchParams.get("search") ?? "").trim().toLowerCase();
+
+			let events = store.events(runId, {
+				afterSeq,
+				nodeId,
+				types,
+				limit: tail || search ? undefined : limit,
+			});
+			if (search) {
+				events = events.filter((e) => {
+					if (e.type.toLowerCase().includes(search)) return true;
+					if (e.nodeId?.toLowerCase().includes(search)) return true;
+					return JSON.stringify(e.data).toLowerCase().includes(search);
+				});
+			}
+			const total = events.length;
+			if (tail) events = events.slice(-limit);
+			else if (search) events = events.slice(0, limit);
+			sendJson(res, 200, { events, total });
 			return;
 		}
 
@@ -251,7 +325,7 @@ export async function startDashboard(
 				Connection: "keep-alive",
 			});
 			const flush = () => {
-				const batch = store.events(runId, { afterSeq: cursor, limit: 100 });
+				const batch = store.events(runId, { afterSeq: cursor, limit: 150 });
 				for (const ev of batch) {
 					cursor = ev.seq;
 					res.write(`id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`);
@@ -259,7 +333,13 @@ export async function startDashboard(
 			};
 			flush();
 			const timer = setInterval(flush, 500);
-			req.on("close", () => clearInterval(timer));
+			const keepalive = setInterval(() => {
+				res.write(": ping\n\n");
+			}, 15_000);
+			req.on("close", () => {
+				clearInterval(timer);
+				clearInterval(keepalive);
+			});
 			return;
 		}
 

@@ -172,7 +172,7 @@ async function cmdRun(projectDir: string, args: string[], flags: Record<string, 
 			: flags.interactive
 				? "pause"
 				: undefined;
-	const estimateBounds = Boolean(flags["bound-analyst"]);
+	const estimateBounds = flags["no-bound-analyst"] ? false : flags["bound-analyst"] ? true : undefined;
 	const rawGen = flags.generations?.[0];
 	const generations = rawGen === "unbounded" ? "unbounded" : rawGen && Number.isFinite(Number(rawGen)) ? Number(rawGen) : undefined;
 
@@ -181,7 +181,7 @@ async function cmdRun(projectDir: string, args: string[], flags: Record<string, 
 	const plugin = createTopology(cfg.topology, {
 		controlMode,
 		...(checkpointPolicy ? { checkpointPolicy } : {}),
-		...(estimateBounds ? { estimateBounds: true } : {}),
+		...(estimateBounds !== undefined ? { estimateBounds } : {}),
 		...(generations !== undefined ? { generations } : {}),
 	});
 	const verifier = cfg.verification ? (await loadVerificationModule(projectDir, cfg.verification)).findingVerifier : undefined;
@@ -410,9 +410,10 @@ async function cmdRuns(projectDir: string): Promise<void> {
 
 async function cmdDashboard(projectDir: string, flags: Record<string, string[]>): Promise<void> {
 	const cfg = loadConfig(projectDir);
-	const store = new SqliteStore(join(cfg.dataDir, "one_piece.db"));
+	const dbPath = flags.db?.[0] ? resolve(flags.db[0]) : join(cfg.dataDir, "one_piece.db");
+	const store = new SqliteStore(dbPath);
 	const handle = await startDashboard(store, { port: Number(flags.port?.[0] ?? 4747) });
-	console.log(`one_piece v4 dashboard running at ${handle.url} (Ctrl+C to stop)`);
+	console.log(`one_piece v4 dashboard running at ${handle.url} (db: ${dbPath}, Ctrl+C to stop)`);
 	await new Promise<void>((resolve) => {
 		process.once("SIGINT", () => {
 			void handle.close().finally(() => {
@@ -452,7 +453,7 @@ function printHelp(): void {
 		"  coalesce [runId]    Gracefully stop work and ship best verified deliverable",
 		"  doctor              Check codex/grok/gemini/pi drivers, local MCP bus, and Seatbelt sandbox",
 		"  runs                List runs recorded in this project",
-		"  dashboard           Launch the local telemetry & control dashboard (127.0.0.1:4747)",
+		"  dashboard           Launch the local telemetry & control dashboard (--port 4747, --db <trace.db>)",
 		"  secrets set <k> <v> Store a capability secret in macOS Keychain",
 		"",
 		`Topologies: ${TOPOLOGY_NAMES.join(", ")}`,

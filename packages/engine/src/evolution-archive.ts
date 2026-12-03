@@ -58,6 +58,7 @@ export class EvolutionArchiveService {
 	private readonly lastImprovementByFamily = new Map<string, number>();
 	private readonly evalCountByFamily = new Map<string, number>();
 	private readonly staleEvalsByFamily = new Map<string, number>();
+	private readonly recordedFindingRevs = new Set<string>();
 	private bound?: RooflineBoundSnapshot;
 	private activeParadigmShift?: ActiveParadigmShiftState;
 	private evaluationTicks = 0;
@@ -127,8 +128,69 @@ export class EvolutionArchiveService {
 		return this.families.get(familyId);
 	}
 
+	private compareElites(a: EvolutionEliteRecord, b: EvolutionEliteRecord): number {
+		if (a.accepted !== b.accepted) return a.accepted ? -1 : 1;
+		const scoreDiff = this.compareScores(b.score, a.score);
+		if (Math.abs(scoreDiff) > 1e-9) return scoreDiff;
+		// Tie-breaking on equal verified scores (e.g. coarse/binary public verifiers):
+		// 1. Explicit Director nomination, Closeout Adjudicator pick, or verified Closeout Merger synthesis.
+		const prefA = a.directorPreferred ? 1 : 0;
+		const prefB = b.directorPreferred ? 1 : 0;
+		if (prefA !== prefB) return prefB - prefA;
+		// 2. Incumbent preservation: keep the earliest verified incumbent unless strictly outscored or
+		//    explicitly superseded by the Director / Closeout Adjudicator / Merger. Never let recency
+		//    or unverified self-declared flags silently overwrite an earlier verified candidate.
+		return a.createdAt - b.createdAt;
+	}
+
+	preferElite(findingId: string): EvolutionEliteRecord | undefined {
+		const idx = this.elites.findIndex((e) => e.findingId === findingId);
+		if (idx < 0) return undefined;
+		for (let i = 0; i < this.elites.length; i++) {
+			const cur = this.elites[i]!;
+			this.elites[i] = { ...cur, directorPreferred: i === idx };
+		}
+		return this.elites[idx];
+	}
+
+	/** Return distinct-treeSha accepted elites tied at the current top score. */
+	tiedTopElites(): EvolutionEliteRecord[] {
+		const best = this.bestElite();
+		if (!best || !best.accepted) return [];
+		const seenTrees = new Set<string>();
+		const out: EvolutionEliteRecord[] = [];
+		for (const e of [...this.elites].sort((a, b) => this.compareElites(a, b))) {
+			if (!e.accepted) continue;
+			if (Math.abs(e.score - best.score) > 1e-9) continue;
+			if (seenTrees.has(e.treeSha)) continue;
+			seenTrees.add(e.treeSha);
+			out.push(e);
+		}
+		return out;
+	}
+
+	/**
+	 * Return up to `limit` distinct-treeSha elites ordered by `compareElites`.
+	 * Prefers accepted elites when any exist; otherwise returns top distinct partial elites
+	 * so closeout adjudication/merging can still pick or combine partial progress.
+	 */
+	distinctTopElites(limit = 4): EvolutionEliteRecord[] {
+		const sorted = [...this.elites].sort((a, b) => this.compareElites(a, b));
+		const hasAccepted = sorted.some((e) => e.accepted);
+		const seenTrees = new Set<string>();
+		const out: EvolutionEliteRecord[] = [];
+		for (const e of sorted) {
+			if (hasAccepted && !e.accepted) continue;
+			if (seenTrees.has(e.treeSha)) continue;
+			seenTrees.add(e.treeSha);
+			out.push(e);
+			if (out.length >= limit) break;
+		}
+		return out;
+	}
+
 	listElites(): EvolutionEliteRecord[] {
-		return [...this.elites].sort((a, b) => this.compareScores(b.score, a.score) || b.createdAt - a.createdAt);
+		return [...this.elites].sort((a, b) => this.compareElites(a, b));
 	}
 
 	getEliteByFinding(findingId: string): EvolutionEliteRecord | undefined {
@@ -138,16 +200,13 @@ export class EvolutionArchiveService {
 	getEliteByBranch(branch: string): EvolutionEliteRecord | undefined {
 		return this.elites
 			.filter((e) => e.branch === branch)
-			.sort((a, b) => this.compareScores(b.score, a.score) || b.createdAt - a.createdAt)[0];
+			.sort((a, b) => this.compareElites(a, b))[0];
 	}
 
 	bestElite(familyId?: string): EvolutionEliteRecord | undefined {
 		const pool = familyId ? this.elites.filter((e) => e.familyId === familyId) : this.elites;
 		if (!pool.length) return undefined;
-		return [...pool].sort((a, b) => {
-			if (a.accepted !== b.accepted) return a.accepted ? -1 : 1;
-			return this.compareScores(b.score, a.score) || b.createdAt - a.createdAt;
-		})[0];
+		return [...pool].sort((a, b) => this.compareElites(a, b))[0];
 	}
 
 	distinctNicheCount(): number {
@@ -261,6 +320,7 @@ export class EvolutionArchiveService {
 		parentFindingIds?: readonly string[];
 		diffStat: string;
 		summary: string;
+		explicitlyReported?: boolean;
 	}): {
 		readonly elite?: EvolutionEliteRecord;
 		readonly improvedGlobal: boolean;
@@ -269,10 +329,17 @@ export class EvolutionArchiveService {
 		readonly hardBroken: boolean;
 	} {
 		const now = Date.now();
+		const sub = input.finding.submissions.at(-1);
+		const dedupKey = `${input.finding.id}:${sub?.revision ?? 1}`;
+		if (this.recordedFindingRevs.has(dedupKey)) {
+			const existing = this.elites.find((e) => e.findingId === input.finding.id && e.revision === (sub?.revision ?? 1));
+			return { elite: existing, improvedGlobal: false, improvedFamily: false, paradigmBroken: false, hardBroken: false };
+		}
+		this.recordedFindingRevs.add(dedupKey);
+
 		this.evaluationTicks += 1;
 		this.evalCountByFamily.set(input.familyId, (this.evalCountByFamily.get(input.familyId) ?? 0) + 1);
 
-		const sub = input.finding.submissions.at(-1);
 		const score = typeof input.finding.score === "number" && Number.isFinite(input.finding.score)
 			? input.finding.score
 			: input.finding.status === "accepted"
@@ -308,6 +375,8 @@ export class EvolutionArchiveService {
 			diffStat: input.diffStat.slice(0, 600),
 			summary: input.summary.trim().slice(0, 320),
 			createdAt: now,
+			explicitlyReported: input.explicitlyReported ?? true,
+			verificationLevel: input.finding.level,
 		};
 
 		// Deduplicate by treeSha within the same family (keep higher score)

@@ -41,6 +41,7 @@ const COORDINATION_TOOLS = new Set([
 	"spawn_topology",
 	"await_agents",
 	"steer_or_cancel_agent",
+	"inspect_children",
 	"evo_launch_family",
 	"evo_spawn_mutation",
 	"evo_spawn_crossover",
@@ -68,6 +69,8 @@ const COORDINATION_TOOLS = new Set([
 const VERIFICATION_TOOLS = new Set([
 	"report_finding",
 	"nominate",
+	"evo_nominate",
+	"evo_checkout_candidate",
 	"inspect_finding",
 	"submit_verdict",
 	"challenge_finding",
@@ -602,6 +605,7 @@ export interface ExtractScorecardOptions {
 	adapterName: string;
 	armOrderIndex: number;
 	repoRoot: string;
+	git?: ReturnType<typeof gitReproducibility>;
 }
 
 /**
@@ -610,6 +614,7 @@ export interface ExtractScorecardOptions {
  */
 export async function extractScorecard(options: ExtractScorecardOptions): Promise<Scorecard> {
 	const { task, prepared, spec, receipt, adapterName, armOrderIndex, repoRoot } = options;
+	const git = options.git ?? gitReproducibility(repoRoot);
 	const higherIsBetter = task.higherIsBetter ?? true;
 	const { events, recordedLedgerTokens, driverIds, modelIds, agentDocs, postDocs } = readRunEvents(spec.dbPath, receipt.runId);
 	const faults = detectHarnessFaults(events, receipt, recordedLedgerTokens);
@@ -818,12 +823,18 @@ export async function extractScorecard(options: ExtractScorecardOptions): Promis
 				const cat = classifyCallCategory(role, recentTools);
 				byCategory[cat] += tok;
 			} else if (e.type === "agent.turn") {
-				llmWaitMs += Number(e.data.durationMs ?? 0);
-				quotaWaitMs += Number(e.data.waitedMs ?? 0);
+				llmWaitMs += Number(e.data.execMs ?? e.data.durationMs ?? 0);
+				quotaWaitMs += Number(e.data.providerWaitMs ?? e.data.waitedMs ?? 0);
 				if (e.data.status === "failed" || e.data.status === "rate_limited" || e.data.error) {
 					modelErrors++;
 				}
-			} else if (e.type === "quota.retry") {
+			}
+		}
+		// Add orphan `quota.retry` waits ONLY for agents that never emitted a closing `agent.turn` event
+		// (when `agent.turn` fired, `providerWaitMs`/`waitedMs` already includes those retry backoffs).
+		const agentsWithTurn = new Set(agentTurns.map((t) => t.agentId).filter((id): id is string => Boolean(id)));
+		for (const e of events) {
+			if (e.type === "quota.retry" && (!e.agentId || !agentsWithTurn.has(e.agentId))) {
 				quotaWaitMs += Number(e.data.waitMs ?? 0);
 			}
 		}
@@ -894,10 +905,67 @@ export async function extractScorecard(options: ExtractScorecardOptions): Promis
 		}
 	}
 
+	// Per-agent separated execution vs provider-wait vs parked-wait timing breakdown (covers every role)
+	const agentDocById = new Map(agentDocs.map((a) => [a.id, a]));
+	const byAgentTiming: Record<string, { role: string; handle?: string; execMs: number; providerWaitMs: number; parkedWaitMs: number; turns: number }> = {};
+	let sumTurnExecMs = 0;
+	let sumTurnProviderWaitMs = 0;
+	let sumTurnParkedWaitMs = 0;
+	for (const e of agentTurns) {
+		const id = e.agentId ?? "unknown";
+		const doc = agentDocById.get(id);
+		const cur = byAgentTiming[id] ?? {
+			role: doc?.role ?? e.role ?? "worker",
+			handle: doc?.handle,
+			execMs: 0,
+			providerWaitMs: 0,
+			parkedWaitMs: 0,
+			turns: 0,
+		};
+		const execMs = Number(e.data.execMs ?? e.data.durationMs ?? 0);
+		const provMs = Number(e.data.providerWaitMs ?? e.data.waitedMs ?? 0);
+		const parkMs = Number(e.data.parkedWaitMs ?? 0);
+		cur.execMs += execMs;
+		cur.providerWaitMs += provMs;
+		cur.parkedWaitMs += parkMs;
+		cur.turns += 1;
+		byAgentTiming[id] = cur;
+		sumTurnExecMs += execMs;
+		sumTurnProviderWaitMs += provMs;
+		sumTurnParkedWaitMs += parkMs;
+	}
+	const finishedEv = events.findLast((e) => e.type === "run.finished");
+	const activeMs = typeof finishedEv?.data.activeMs === "number" ? finishedEv.data.activeMs : undefined;
+	const workerComputeMs =
+		typeof finishedEv?.data.workerComputeMs === "number"
+			? finishedEv.data.workerComputeMs
+			: sumTurnExecMs > 0
+				? sumTurnExecMs
+				: undefined;
+	const providerWaitMs =
+		typeof finishedEv?.data.providerWaitedMs === "number"
+			? finishedEv.data.providerWaitedMs
+			: typeof finishedEv?.data.waitedMs === "number"
+				? finishedEv.data.waitedMs
+				: sumTurnProviderWaitMs > 0
+					? sumTurnProviderWaitMs
+					: quotaWaitMs;
+	const parkedWaitMs =
+		typeof finishedEv?.data.parkedWaitedMs === "number"
+			? finishedEv.data.parkedWaitedMs
+			: sumTurnParkedWaitMs > 0
+				? sumTurnParkedWaitMs
+				: undefined;
+
 	const time: TimeComputeBreakdown = {
 		wallClockMs,
 		llmWaitMs,
 		quotaWaitMs,
+		...(activeMs !== undefined ? { activeMs } : {}),
+		...(workerComputeMs !== undefined ? { workerComputeMs } : {}),
+		...(providerWaitMs !== undefined ? { providerWaitMs } : {}),
+		...(parkedWaitMs !== undefined ? { parkedWaitMs } : {}),
+		...(Object.keys(byAgentTiming).length ? { byAgentTiming } : {}),
 		toolExecMs,
 		graderComputeMs,
 		cpuSeconds: Math.round(cpuSeconds * 1000) / 1000,
@@ -1016,7 +1084,6 @@ export async function extractScorecard(options: ExtractScorecardOptions): Promis
 		dynamics,
 	});
 
-	const git = gitReproducibility(repoRoot);
 	return {
 		schemaVersion: 2,
 		runId: receipt.runId,
@@ -1028,6 +1095,7 @@ export async function extractScorecard(options: ExtractScorecardOptions): Promis
 		bestOfflinePass,
 		bestOfflineScore,
 		autoNominated: receipt.autoNominated,
+		...(receipt.partialFallback ? { partialFallback: true } : {}),
 		nominatedSha256: receipt.nominatedSha256,
 		...toScorecardFaultState(faults),
 		losses,

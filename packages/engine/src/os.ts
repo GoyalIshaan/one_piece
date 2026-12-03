@@ -4,11 +4,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
 	type AgentRecord,
 	assertNever,
+	type BoardPost,
 	type BoardService,
 	type BoundOverride,
 	type BudgetVector,
+	clampReasoningEffort,
 	type DecisionModelClient,
 	type DriverTier,
+	escalateReasoningEffort,
 	EventBus,
 	type ExecutionControlMode,
 	FileArtifactStore,
@@ -18,6 +21,7 @@ import {
 	type JsonSchema,
 	newId,
 	type QuotaPoolRouter,
+	type ReasoningEffort,
 	Redactor,
 	type ReviewLens,
 	type Role,
@@ -73,7 +77,9 @@ export interface SwarmOsConfig {
 	budget?: BudgetVector;
 	reservePct?: number;
 	wallSeconds?: number;
-	/** Non-preemptible closeout grace window in ms after wallSeconds expires (default 30_000). */
+	/** Wait-excluded active execution time limit in seconds (pauses automatically while all unparked workers wait on provider permits/cooldowns/backoff). */
+	activeSeconds?: number;
+	/** Non-preemptible closeout grace window in ms after macro exploration cutoff (default 300_000). */
 	closeoutGraceMs?: number;
 	/** Run-level paths kernel-blocked from reading for every worker and scheduled job. */
 	deniedReadPaths?: readonly string[];
@@ -121,6 +127,10 @@ export type SpawnedChildOutcome = {
 	readonly handle: string;
 	readonly role: Role;
 	readonly branch?: string;
+	readonly subtreeId?: string;
+	readonly boardChannel?: string;
+	readonly findingId?: string;
+	readonly revision?: number;
 	readonly summary: string;
 } & (
 	| { readonly status: "completed" | "yielded" | "interrupted"; readonly commitSha?: string; readonly score?: number }
@@ -133,9 +143,28 @@ export type SpawnedChildOutcome = {
  * resource scheduler, trust/verification, local MCP bus, and multi-CLI quota failover.
  * Topology plugins sit cleanly on top and never touch Pi or CLI-specific internals.
  */
+type BudgetClockState =
+	| { readonly phase: "unbounded" }
+	| {
+		readonly phase: "active";
+		readonly reserveTimer: ReturnType<typeof setTimeout>;
+		readonly hardTimer: ReturnType<typeof setTimeout>;
+		readonly reserveDeadlineMs: number;
+		readonly hardDeadlineMs: number;
+	}
+	| {
+		readonly phase: "paused";
+		readonly remainingReserveMs: number;
+		readonly remainingHardMs: number;
+	}
+	| { readonly phase: "expired" }
+	| { readonly phase: "disposed" };
+
 export class SwarmOS implements SwarmOsApi {
 	readonly runId: string;
 	readonly runDir: string;
+	readonly subtreeId = "root";
+	readonly depth = 0;
 	readonly bus: EventBus;
 	readonly store: Store;
 	readonly worktrees: GitWorktreeManager;
@@ -155,11 +184,28 @@ export class SwarmOS implements SwarmOsApi {
 	private currentRun: Run;
 	private readonly control: RunControlController;
 	private readonly unsubBestPointer: () => void;
+	private readonly unsubBoardInbox: () => void;
 	private readonly reservePct: number;
 	private readonly wallSeconds?: number;
+	private readonly activeSeconds?: number;
 	private readonly closeoutGraceMs: number;
 	private readonly runDeniedReadPaths: readonly string[];
 	private readonly startedAt: number;
+	private activeTurnCount = 0;
+	private parkedTurnCount = 0;
+	private waitingForProviderCount = 0;
+	private humanPaused = false;
+	private waitPausedSinceMs?: number;
+	private totalWaitPausedMs = 0;
+	private totalProviderWaitedMs = 0;
+	private totalParkedWaitMs = 0;
+	private totalWorkerActiveMs = 0;
+	private readonly unreadInbox = new Map<string, BoardPost[]>();
+	private readonly deliveredPostIdsByAgent = new Map<string, Set<string>>();
+	private readonly incomingWaiters = new Map<string, Set<() => void>>();
+	private readonly recentToolsByAgent = new Map<string, Array<{ ts: number; tool: string; isError?: boolean }>>();
+	private closeoutArmed = false;
+	private closeoutGraceTimer?: ReturnType<typeof setTimeout>;
 	private readonly networkOffWorkers: boolean;
 	private readonly allowDockerSocket: boolean;
 	private readonly autoHandoffOnSecondCompaction: boolean;
@@ -177,6 +223,8 @@ export class SwarmOS implements SwarmOsApi {
 			role: Role;
 			handle: string;
 			subtreeId: string;
+			kind: "agent" | "topology";
+			rootSubAgentId?: string;
 			promise: Promise<SpawnedChildOutcome>;
 			cancel: () => void;
 			steer: (msg: string) => Promise<void>;
@@ -187,30 +235,20 @@ export class SwarmOS implements SwarmOsApi {
 		{
 			handle: WorkerHandle;
 			abort: AbortController;
+			lifecycleSignal: AbortSignal;
 			workspace: string;
 			deniedReadPaths: readonly string[];
 			armEscalation: (reason: string) => boolean;
+			isParked: boolean;
+			parkedSinceMs?: number;
+			activeTurnStartedAt?: number;
+			currentTurnParkedWaitMs: number;
 		}
 	>();
 	private readonly workAbort = new AbortController();
 	private readonly closeoutAbort = new AbortController();
-	private wallBudgetState:
-		| { readonly phase: "unbounded" }
-		| {
-			readonly phase: "active";
-			readonly reserveTimer: ReturnType<typeof setTimeout>;
-			readonly hardTimer: ReturnType<typeof setTimeout>;
-			readonly reserveDeadlineMs: number;
-			readonly hardDeadlineMs: number;
-		}
-		| {
-			readonly phase: "paused";
-			readonly remainingReserveMs: number;
-			readonly remainingHardMs: number;
-		}
-		| { readonly phase: "closeout_grace"; readonly graceTimer: ReturnType<typeof setTimeout> }
-		| { readonly phase: "expired" }
-		| { readonly phase: "disposed" } = { phase: "unbounded" };
+	private wallBudgetState: BudgetClockState = { phase: "unbounded" };
+	private activeBudgetState: BudgetClockState = { phase: "unbounded" };
 	private lifecycle:
 		| { readonly kind: "ready" }
 		| { readonly kind: "executing"; readonly topology: string }
@@ -232,7 +270,8 @@ export class SwarmOS implements SwarmOsApi {
 		this.router.attachBus?.(this.bus, this.runId);
 		this.reservePct = cfg.reservePct ?? 0.12;
 		this.wallSeconds = cfg.wallSeconds;
-		this.closeoutGraceMs = cfg.closeoutGraceMs ?? 30_000;
+		this.activeSeconds = cfg.activeSeconds;
+		this.closeoutGraceMs = cfg.closeoutGraceMs ?? 300_000;
 		this.runDeniedReadPaths = cfg.deniedReadPaths ? [...cfg.deniedReadPaths] : [];
 		this.startedAt = Date.now();
 		this.networkOffWorkers = cfg.networkOffWorkers ?? false;
@@ -260,18 +299,24 @@ export class SwarmOS implements SwarmOsApi {
 			mode: this.controlMode,
 			store: this.store,
 			bus: this.bus,
-			onPause: () => this.pauseWallBudgetTimers(),
-			onResume: () => this.resumeWallBudgetTimers(),
+			onPause: () => {
+				this.humanPaused = true;
+				this.pauseWallBudgetTimers();
+				this.syncActiveClockPauseState();
+			},
+			onResume: () => {
+				this.humanPaused = false;
+				this.resumeWallBudgetTimers();
+				this.syncActiveClockPauseState();
+			},
 			onLiveSteer: (message, targetAgentId) => {
-				for (const [id, active] of this.activeHandles.entries()) {
+				for (const [id] of this.activeHandles.entries()) {
 					if (targetAgentId && id !== targetAgentId) continue;
-					void active.handle.steer?.(`[Human researcher steer] ${message}`).catch(() => {});
+					this.deliverSteerMessage("human-researcher", id, `[Human researcher steer] ${message}`, "human-steer");
 				}
 			},
 			onCoalesce: (reason) => {
-				if (!this.workAbort.signal.aborted) {
-					this.workAbort.abort(new Error(`Coalesce requested: ${reason}`));
-				}
+				this.enterCloseoutPhase(`Coalesce requested: ${reason}`);
 			},
 		});
 		this.unsubBestPointer = this.bus.on((ev) => {
@@ -293,6 +338,62 @@ export class SwarmOS implements SwarmOsApi {
 				claim: finding.claim,
 				updatedAt: Date.now(),
 			});
+		});
+		this.unsubBoardInbox = this.bus.on((ev) => {
+			if (ev.runId !== this.runId) return;
+			if (ev.type === "mcp.tool_call" && ev.nodeId && typeof ev.data.tool === "string") {
+				this.recordRecentTool(ev.nodeId, ev.data.tool, false);
+				return;
+			}
+			if (ev.type !== "board.posted") return;
+			const postId = typeof ev.data.postId === "string" ? ev.data.postId : undefined;
+			if (!postId) return;
+			const post = this.store.get("posts", postId);
+			if (!post) return;
+			const recipients = new Set<string>([...(post.toAgentIds ?? []), ...(post.mentions ?? [])]);
+			recipients.delete(post.authorAgentId);
+			if (!recipients.size) return;
+
+			for (const recipientId of recipients) {
+				let deliveredSet = this.deliveredPostIdsByAgent.get(recipientId);
+				if (!deliveredSet) {
+					deliveredSet = new Set<string>();
+					this.deliveredPostIdsByAgent.set(recipientId, deliveredSet);
+				}
+				if (deliveredSet.has(post.id)) continue;
+
+				// 1. If recipient is currently parked in evo_await / await_agents, enqueue and wake immediately!
+				const waiters = this.incomingWaiters.get(recipientId);
+				if (waiters && waiters.size > 0) {
+					const q = this.unreadInbox.get(recipientId) ?? [];
+					if (!q.some((p) => p.id === post.id)) q.push(post);
+					this.unreadInbox.set(recipientId, q);
+					for (const wake of [...waiters]) wake();
+					continue;
+				}
+
+				// 2. If recipient runs on a native-steer driver (e.g. Codex / Pi) and is actively executing, push native steer
+				//    AND enqueue for MCP piggyback fallback only if native steer isn't supported.
+				const active = this.activeHandles.get(recipientId);
+				if (active && !active.isParked && active.handle.selection.driver.capabilities.supportsSteer && active.handle.steer) {
+					const fromLabel = post.authorHandle ?? post.authorAgentId;
+					const tag = post.isDm ? "DM" : `@mention in #${post.channel ?? "swarm"}`;
+					deliveredSet.add(post.id);
+					this.bus.emit(
+						this.runId,
+						"board.delivered",
+						{ postId: post.id, recipientAgentId: recipientId, via: "native_steer" },
+						recipientId,
+					);
+					void active.handle.steer(`[${tag} from @${fromLabel} (${post.id})]: ${post.body.slice(0, 600)}`).catch(() => {});
+					continue;
+				}
+
+				// 3. Otherwise queue for zero-KV-invalidation piggyback onto recipient's next tool response!
+				const q = this.unreadInbox.get(recipientId) ?? [];
+				if (!q.some((p) => p.id === post.id)) q.push(post);
+				this.unreadInbox.set(recipientId, q);
+			}
 		});
 		this.secrets = new LocalSecretBroker(this.runId, this.bus, { secrets: cfg.secrets ?? [] });
 		this.skills = new FileSkillRegistry({ projectDir: cfg.workspace, extraDirs: cfg.skillsDirs });
@@ -322,7 +423,10 @@ export class SwarmOS implements SwarmOsApi {
 				isRunActive: () => this.currentRun.status === "running",
 				workspaceOf: (agentId) => this.activeHandles.get(agentId)?.workspace ?? this.store.get("agents", agentId)?.workspace,
 				taskIdOf: (agentId) => this.store.get("agents", agentId)?.taskId,
-				signalOf: (agentId) => this.activeHandles.get(agentId)?.abort.signal ?? this.workAbort.signal,
+				signalOf: (agentId) => {
+					const active = this.activeHandles.get(agentId);
+					return active ? AbortSignal.any([active.lifecycleSignal, active.abort.signal]) : this.workAbort.signal;
+				},
 				deniedReadPathsOf: (agentId) => this.activeHandles.get(agentId)?.deniedReadPaths ?? this.runDeniedReadPaths,
 				availableBudget: (unit) => {
 					const cap = this.currentRun.budget[unit];
@@ -344,10 +448,7 @@ export class SwarmOS implements SwarmOsApi {
 			spawnReviewer: (req) => this.spawnWorker(req),
 		});
 
-		this.closeout = new CloseoutController(this.runId, this.runDir, this.bus, this.trust, {
-			worktrees: this.worktrees,
-			closeoutSignal: this.closeoutAbort.signal,
-		});
+		this.closeout = new CloseoutController(this.runId, this.runDir, this.bus, this.trust);
 		this.integration = new IntegrationPipeline(this);
 
 		this.triggers = new TriggerEngine({
@@ -368,11 +469,7 @@ export class SwarmOS implements SwarmOsApi {
 				}
 			},
 			onReserveEntered: (reason) => {
-				const { next, changed } = transitionRun(this.currentRun, { type: "enter_closing", reason, now: Date.now() });
-				if (changed) {
-					this.currentRun = next;
-					this.bus.save("runs", this.currentRun);
-				}
+				this.enterClosingReserve(reason, this.reservePct);
 			},
 		});
 		this.triggers.start();
@@ -381,71 +478,335 @@ export class SwarmOS implements SwarmOsApi {
 			const hardMs = Math.max(reserveMs + 1_000, Math.ceil(this.wallSeconds * 1000));
 			this.armWallBudgetTimers(reserveMs, hardMs);
 		}
+		if (this.activeSeconds && this.activeSeconds > 0) {
+			const reserveMs = Math.max(1_000, Math.floor(this.activeSeconds * (1 - this.reservePct) * 1000));
+			const hardMs = Math.max(reserveMs + 1_000, Math.ceil(this.activeSeconds * 1000));
+			this.armActiveBudgetTimers(reserveMs, hardMs);
+		}
 	}
 
-	private armWallBudgetTimers(reserveMs: number, hardMs: number): void {
+	private enterCloseoutPhase(reason: string): void {
+		if (this.wallBudgetState.phase === "active") {
+			clearTimeout(this.wallBudgetState.reserveTimer);
+			clearTimeout(this.wallBudgetState.hardTimer);
+			this.wallBudgetState = { phase: "expired" };
+		} else if (this.wallBudgetState.phase === "paused") {
+			this.wallBudgetState = { phase: "expired" };
+		}
+		if (this.activeBudgetState.phase === "active") {
+			clearTimeout(this.activeBudgetState.reserveTimer);
+			clearTimeout(this.activeBudgetState.hardTimer);
+			this.activeBudgetState = { phase: "expired" };
+		} else if (this.activeBudgetState.phase === "paused") {
+			this.activeBudgetState = { phase: "expired" };
+		}
+
+		const { next, changed } = transitionRun(this.currentRun, {
+			type: "enter_closing",
+			reason,
+			now: Date.now(),
+		});
+		if (changed) {
+			this.currentRun = next;
+			this.bus.save("runs", next);
+			this.bus.emit(this.runId, "run.closing", { reason });
+		}
+		if (!this.workAbort.signal.aborted) {
+			this.workAbort.abort(new Error(reason));
+		}
+		if (!this.closeoutArmed && !this.closeoutAbort.signal.aborted) {
+			this.closeoutArmed = true;
+			this.closeoutGraceTimer = setTimeout(() => {
+				if (!this.closeoutAbort.signal.aborted) {
+					this.closeoutAbort.abort(new Error(`Closeout grace (${this.closeoutGraceMs}ms) exceeded`));
+				}
+			}, Math.max(1_000, this.closeoutGraceMs));
+			this.closeoutGraceTimer.unref?.();
+		}
+	}
+
+	private enterClosingReserve(reason: string, reservePct?: number): void {
+		if (this.currentRun.status !== "running") return;
+		const { next, changed } = transitionRun(this.currentRun, {
+			type: "enter_closing",
+			reason,
+			now: Date.now(),
+		});
+		if (changed) {
+			this.currentRun = next;
+			this.bus.save("runs", this.currentRun);
+			this.bus.emit(this.runId, "run.closing", { reason, ...(reservePct !== undefined ? { reservePct } : {}) });
+		}
+	}
+
+	private armBudgetClock(
+		clock: "wall" | "active",
+		reserveMs: number,
+		hardMs: number,
+	): void {
 		const now = Date.now();
 		const safeReserve = Math.max(50, reserveMs);
 		const safeHard = Math.max(safeReserve + 50, hardMs);
+		const getState = () => (clock === "wall" ? this.wallBudgetState : this.activeBudgetState);
+		const reserveReason = clock === "wall" ? "Wall-clock reserve reached" : "Active runtime reserve reached";
+		const hardReason = clock === "wall"
+			? `Wall-clock limit (${this.wallSeconds}s) exceeded`
+			: `Active runtime limit (${this.activeSeconds}s) exceeded`;
+
 		const reserveTimer = setTimeout(() => {
-			if (this.wallBudgetState.phase !== "active") return;
-			const { next, changed } = transitionRun(this.currentRun, {
-				type: "enter_closing",
-				reason: "Wall-clock reserve reached",
-				now: Date.now(),
-			});
-			if (changed) {
-				this.currentRun = next;
-				this.bus.save("runs", this.currentRun);
-				this.bus.emit(this.runId, "run.closing", { reason: "Wall-clock reserve reached", reservePct: this.reservePct });
-			}
+			if (getState().phase !== "active") return;
+			this.enterClosingReserve(reserveReason, this.reservePct);
 		}, safeReserve);
 		reserveTimer.unref?.();
 
 		const hardTimer = setTimeout(() => {
-			if (this.wallBudgetState.phase !== "active") return;
-			clearTimeout(this.wallBudgetState.reserveTimer);
-			if (!this.workAbort.signal.aborted) {
-				this.workAbort.abort(new Error(`Wall-clock limit (${this.wallSeconds}s) exceeded`));
-			}
-			if (!this.closeoutAbort.signal.aborted) {
-				const graceTimer = setTimeout(() => {
-					if (this.wallBudgetState.phase !== "closeout_grace") return;
-					this.wallBudgetState = { phase: "expired" };
-					if (!this.closeoutAbort.signal.aborted) {
-						this.closeoutAbort.abort(new Error(`Closeout grace (${this.closeoutGraceMs}ms) exceeded`));
-					}
-				}, Math.max(1_000, this.closeoutGraceMs));
-				graceTimer.unref?.();
-				this.wallBudgetState = { phase: "closeout_grace", graceTimer };
-			} else {
-				this.wallBudgetState = { phase: "expired" };
-			}
+			if (getState().phase !== "active") return;
+			this.enterCloseoutPhase(hardReason);
 		}, safeHard);
 		hardTimer.unref?.();
-		this.wallBudgetState = {
+
+		const nextState: BudgetClockState = {
 			phase: "active",
 			reserveTimer,
 			hardTimer,
 			reserveDeadlineMs: now + safeReserve,
 			hardDeadlineMs: now + safeHard,
 		};
+		if (clock === "wall") this.wallBudgetState = nextState;
+		else this.activeBudgetState = nextState;
+	}
+
+	private pauseBudgetClock(clock: "wall" | "active"): void {
+		const state = clock === "wall" ? this.wallBudgetState : this.activeBudgetState;
+		if (state.phase !== "active") return;
+		const now = Date.now();
+		clearTimeout(state.reserveTimer);
+		clearTimeout(state.hardTimer);
+		const remainingReserveMs = Math.max(50, state.reserveDeadlineMs - now);
+		const remainingHardMs = Math.max(remainingReserveMs + 50, state.hardDeadlineMs - now);
+		const paused: BudgetClockState = { phase: "paused", remainingReserveMs, remainingHardMs };
+		if (clock === "wall") this.wallBudgetState = paused;
+		else this.activeBudgetState = paused;
+	}
+
+	private resumeBudgetClock(clock: "wall" | "active"): void {
+		const state = clock === "wall" ? this.wallBudgetState : this.activeBudgetState;
+		if (state.phase !== "paused") return;
+		this.armBudgetClock(clock, state.remainingReserveMs, state.remainingHardMs);
+	}
+
+	private armWallBudgetTimers(reserveMs: number, hardMs: number): void {
+		this.armBudgetClock("wall", reserveMs, hardMs);
+	}
+
+	private armActiveBudgetTimers(reserveMs: number, hardMs: number): void {
+		this.armBudgetClock("active", reserveMs, hardMs);
 	}
 
 	private pauseWallBudgetTimers(): void {
-		if (this.wallBudgetState.phase !== "active") return;
-		const now = Date.now();
-		clearTimeout(this.wallBudgetState.reserveTimer);
-		clearTimeout(this.wallBudgetState.hardTimer);
-		const remainingReserveMs = Math.max(50, this.wallBudgetState.reserveDeadlineMs - now);
-		const remainingHardMs = Math.max(remainingReserveMs + 50, this.wallBudgetState.hardDeadlineMs - now);
-		this.wallBudgetState = { phase: "paused", remainingReserveMs, remainingHardMs };
+		this.pauseBudgetClock("wall");
 	}
 
 	private resumeWallBudgetTimers(): void {
-		if (this.wallBudgetState.phase !== "paused") return;
-		const { remainingReserveMs, remainingHardMs } = this.wallBudgetState;
-		this.armWallBudgetTimers(remainingReserveMs, remainingHardMs);
+		this.resumeBudgetClock("wall");
+	}
+
+	private pauseActiveBudgetTimers(): void {
+		this.pauseBudgetClock("active");
+	}
+
+	private resumeActiveBudgetTimers(): void {
+		this.resumeBudgetClock("active");
+	}
+
+	private syncActiveClockPauseState(): void {
+		const effectiveActiveTurns = Math.max(0, this.activeTurnCount - this.parkedTurnCount);
+		const shouldPauseActive = this.humanPaused || (effectiveActiveTurns === 0 && this.waitingForProviderCount > 0);
+		if (shouldPauseActive && this.waitPausedSinceMs === undefined) {
+			this.waitPausedSinceMs = Date.now();
+			this.pauseActiveBudgetTimers();
+		} else if (!shouldPauseActive && this.waitPausedSinceMs !== undefined) {
+			this.totalWaitPausedMs += Math.max(0, Date.now() - this.waitPausedSinceMs);
+			this.waitPausedSinceMs = undefined;
+			this.resumeActiveBudgetTimers();
+		}
+	}
+
+	private async trackProviderWait<T>(fn: () => Promise<T>): Promise<T> {
+		const t0 = Date.now();
+		this.waitingForProviderCount += 1;
+		this.syncActiveClockPauseState();
+		try {
+			return await fn();
+		} finally {
+			this.totalProviderWaitedMs += Math.max(0, Date.now() - t0);
+			this.waitingForProviderCount = Math.max(0, this.waitingForProviderCount - 1);
+			this.syncActiveClockPauseState();
+		}
+	}
+
+	private beginActiveTurn(agentId: string): () => { grossMs: number; execMs: number; parkedMs: number } {
+		const t0 = Date.now();
+		this.activeTurnCount += 1;
+		const active = this.activeHandles.get(agentId);
+		if (active) {
+			active.activeTurnStartedAt = t0;
+			active.currentTurnParkedWaitMs = 0;
+		}
+		this.syncActiveClockPauseState();
+		let ended = false;
+		return () => {
+			if (ended) return { grossMs: 0, execMs: 0, parkedMs: 0 };
+			ended = true;
+			const grossMs = Math.max(0, Date.now() - t0);
+			const entry = this.activeHandles.get(agentId);
+			const parkedMs = entry ? Math.min(grossMs, entry.currentTurnParkedWaitMs) : 0;
+			if (entry) {
+				entry.activeTurnStartedAt = undefined;
+				entry.currentTurnParkedWaitMs = 0;
+			}
+			const execMs = Math.max(0, grossMs - parkedMs);
+			this.totalWorkerActiveMs += execMs;
+			this.activeTurnCount = Math.max(0, this.activeTurnCount - 1);
+			this.syncActiveClockPauseState();
+			return { grossMs, execMs, parkedMs };
+		};
+	}
+
+	async withParkedWait<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
+		const active = this.activeHandles.get(agentId);
+		const alreadyParked = Boolean(active?.isParked);
+		const t0 = Date.now();
+		if (active && !alreadyParked) {
+			active.isParked = true;
+			active.parkedSinceMs = t0;
+			this.parkedTurnCount += 1;
+			active.handle.selection.park?.();
+			this.syncActiveClockPauseState();
+		}
+		try {
+			return await fn();
+		} finally {
+			if (active && !alreadyParked) {
+				const delta = Math.max(0, Date.now() - t0);
+				active.isParked = false;
+				active.parkedSinceMs = undefined;
+				active.currentTurnParkedWaitMs += delta;
+				this.totalParkedWaitMs += delta;
+				this.parkedTurnCount = Math.max(0, this.parkedTurnCount - 1);
+				active.handle.selection.unpark?.();
+				this.syncActiveClockPauseState();
+			}
+		}
+	}
+
+	private recordRecentTool(agentId: string, tool: string, isError?: boolean): void {
+		const list = this.recentToolsByAgent.get(agentId) ?? [];
+		list.push({ ts: Date.now(), tool, isError });
+		if (list.length > 10) list.splice(0, list.length - 10);
+		this.recentToolsByAgent.set(agentId, list);
+	}
+
+	private deliverSteerMessage(fromAgentId: string, targetAgentId: string, message: string, topic = "parent-steer"): void {
+		this.board.publish({
+			runId: this.runId,
+			authorAgentId: fromAgentId,
+			to: targetAgentId,
+			topic,
+			summary: message.slice(0, 240),
+			body: message,
+			isOsActor: fromAgentId === "human-researcher",
+		});
+	}
+
+	drainIncomingMessages(
+		agentId: string,
+		via: "mcp_piggyback" | "await_wakeup" | "native_steer" = "mcp_piggyback",
+	): BoardPost[] {
+		const queued = this.unreadInbox.get(agentId);
+		if (!queued?.length) return [];
+		this.unreadInbox.delete(agentId);
+		let deliveredSet = this.deliveredPostIdsByAgent.get(agentId);
+		if (!deliveredSet) {
+			deliveredSet = new Set<string>();
+			this.deliveredPostIdsByAgent.set(agentId, deliveredSet);
+		}
+		const fresh: BoardPost[] = [];
+		for (const post of queued) {
+			if (deliveredSet.has(post.id)) continue;
+			deliveredSet.add(post.id);
+			fresh.push(post);
+			this.bus.emit(
+				this.runId,
+				"board.delivered",
+				{ postId: post.id, recipientAgentId: agentId, via },
+				agentId,
+			);
+		}
+		return fresh;
+	}
+
+	waitForIncomingMessage(agentId: string, signal?: AbortSignal): Promise<BoardPost[]> {
+		const existing = this.unreadInbox.get(agentId);
+		if (existing && existing.length > 0) {
+			return Promise.resolve(this.drainIncomingMessages(agentId, "await_wakeup"));
+		}
+		if (signal?.aborted) {
+			return Promise.resolve([]);
+		}
+		return new Promise<BoardPost[]>((resolve) => {
+			let settled = false;
+			let waiters = this.incomingWaiters.get(agentId);
+			if (!waiters) {
+				waiters = new Set<() => void>();
+				this.incomingWaiters.set(agentId, waiters);
+			}
+			const finish = (drain: boolean) => {
+				if (settled) return;
+				settled = true;
+				waiters!.delete(onWake);
+				if (waiters!.size === 0) this.incomingWaiters.delete(agentId);
+				signal?.removeEventListener("abort", onAbort);
+				resolve(drain ? this.drainIncomingMessages(agentId, "await_wakeup") : []);
+			};
+			const onWake = () => finish(true);
+			const onAbort = () => finish(false);
+			waiters.add(onWake);
+			signal?.addEventListener("abort", onAbort, { once: true });
+		});
+	}
+
+	private formatIncomingMessagesFooter(posts: readonly BoardPost[]): string {
+		if (!posts.length) return "";
+		const lines = posts.map((p) => {
+			const who = p.authorHandle ?? p.authorAgentId;
+			const chan = p.channel ?? "swarm";
+			const kindTag = p.isDm ? "DM" : `@mention in #${chan}`;
+			return `- [${p.id}] ${kindTag} from @${who} (topic=${p.topic}): ${p.body.slice(0, 600)}`;
+		});
+		return `\n\n---\n[Incoming Messages (${posts.length} unread) — reply via board_post(reply_to="<postId>", text="...")]\n${lines.join("\n")}`;
+	}
+
+	private wrapToolsWithInboxPiggyback(agentId: string, tools: ToolDefinition[]): ToolDefinition[] {
+		return tools.map((tool) => ({
+			...tool,
+			execute: async (args, ctx) => {
+				const out = await tool.execute(args, ctx);
+				// `evo_await` and `await_agents` drain and format wakeup messages directly when waking early;
+				// any remaining unread messages still piggyback cleanly onto the response.
+				const unread = this.drainIncomingMessages(agentId, "mcp_piggyback");
+				if (!unread.length) return out;
+				return {
+					...out,
+					text: `${out.text}${this.formatIncomingMessagesFooter(unread)}`,
+				};
+			},
+		}));
+	}
+
+	private activeElapsedMs(): number {
+		const liveWaitPause = this.waitPausedSinceMs !== undefined ? Math.max(0, Date.now() - this.waitPausedSinceMs) : 0;
+		return Math.max(0, Date.now() - this.startedAt - this.totalWaitPausedMs - liveWaitPause);
 	}
 
 	pollControl(): { readonly state: RunControlStatus; readonly newSteeringNotes: readonly string[]; readonly boundOverride?: BoundOverride } {
@@ -491,9 +852,13 @@ export class SwarmOS implements SwarmOsApi {
 			const remaining = 1 - (spent.usd ?? 0) / budget.usd;
 			if (remaining <= this.reservePct) return true;
 		}
+		if (this.activeSeconds && this.activeSeconds > 0) {
+			const remaining = 1 - this.activeElapsedMs() / (this.activeSeconds * 1000);
+			if (remaining <= this.reservePct) return true;
+		}
 		if (this.wallSeconds && this.wallSeconds > 0) {
-			const activeElapsedMs = Math.max(0, Date.now() - this.startedAt - this.control.totalPausedMs);
-			const remaining = 1 - activeElapsedMs / (this.wallSeconds * 1000);
+			const wallElapsedMs = Math.max(0, Date.now() - this.startedAt - this.control.totalPausedMs);
+			const remaining = 1 - wallElapsedMs / (this.wallSeconds * 1000);
 			if (remaining <= this.reservePct) return true;
 		}
 		return false;
@@ -501,8 +866,17 @@ export class SwarmOS implements SwarmOsApi {
 
 	remainingWallMs(): number | undefined {
 		if (!this.wallSeconds || this.wallSeconds <= 0) return undefined;
-		const activeElapsedMs = Math.max(0, Date.now() - this.startedAt - this.control.totalPausedMs);
-		return Math.max(0, Math.floor(this.wallSeconds * 1000 - activeElapsedMs));
+		const wallElapsedMs = Math.max(0, Date.now() - this.startedAt - this.control.totalPausedMs);
+		return Math.max(0, Math.floor(this.wallSeconds * 1000 - wallElapsedMs));
+	}
+
+	remainingActiveMs(): number | undefined {
+		if (!this.activeSeconds || this.activeSeconds <= 0) return undefined;
+		return Math.max(0, Math.floor(this.activeSeconds * 1000 - this.activeElapsedMs()));
+	}
+
+	totalWaitedMs(): number {
+		return this.totalProviderWaitedMs;
 	}
 
 	createTask(input: {
@@ -693,6 +1067,7 @@ export class SwarmOS implements SwarmOsApi {
 			resolveSubtree: (id: string) => opts.subtreeId ?? this.store.get("agents", id)?.subtreeId,
 			defaultChannel: opts.defaultChannel,
 			defaultVisibility: opts.defaultPostVisibility ?? (role === "worker" ? ("subtree" as const) : ("global" as const)),
+			wrapWait: <T>(agentId: string, fn: () => Promise<T>) => this.withParkedWait(agentId, fn),
 		};
 		if (boardMode === "read-write") {
 			tools.push(...boardTools(this.board, boardToolOpts));
@@ -1100,6 +1475,7 @@ export class SwarmOS implements SwarmOsApi {
 								role: childRole,
 								handle: childHandle,
 								subtreeId: childSubtree,
+								kind: "agent",
 								promise: childPromise,
 								cancel: () => {
 									switch (childPhase.status) {
@@ -1123,7 +1499,7 @@ export class SwarmOS implements SwarmOsApi {
 											if (!childPhase.cancelRequested) childPhase.pendingSteers.push(msg);
 											break;
 										case "running":
-											await childPhase.handle.steer?.(msg);
+											this.deliverSteerMessage(ctx.agentId, childPhase.handle.agent.id, msg, "parent-steer");
 											break;
 										case "settled":
 											break;
@@ -1141,9 +1517,16 @@ export class SwarmOS implements SwarmOsApi {
 						};
 					},
 				},
+			);
+		}
+
+		// Always wire parent coordination & lazy observability tools whenever ANY spawning capability is enabled.
+		const hasChildControl = role !== "worker" && Boolean(opts.canSpawn || opts.spawnAgents || opts.spawnTopology);
+		if (hasChildControl) {
+			tools.push(
 				{
 					name: "await_agents",
-					description: "Wait for spawned child Planners/Workers/sub-topologies to finish (mode='all' or 'any') and review any new posts in their #team-<subtree> channels for crossposting to #swarm.",
+					description: "Wait for spawned child Planners/Workers/sub-topologies to finish (mode='all' or 'any'). Immediately wakes if any child sends you a DM or @mention so you can answer questions mid-flight.",
 					inputSchema: {
 						type: "object",
 						properties: {
@@ -1174,33 +1557,71 @@ export class SwarmOS implements SwarmOsApi {
 							? Math.max(1_000, Math.floor(args.timeout_seconds * 1_000))
 							: undefined;
 
-						const raceWithTimeout = async <T>(p: Promise<T>): Promise<T | "TIMED_OUT"> => {
-							if (!timeoutMs) return p;
-							return Promise.race([
-								p,
-								new Promise<"TIMED_OUT">((r) => {
-									const t = setTimeout(() => r("TIMED_OUT"), timeoutMs);
-									t.unref?.();
-								}),
-							]);
-						};
+						type AwaitRaceResult =
+							| { readonly kind: "settled"; readonly results: SpawnedChildOutcome[] }
+							| { readonly kind: "messages"; readonly posts: BoardPost[] }
+							| { readonly kind: "timed_out" };
 
-						// Temporarily park parent Planner's concurrency permit while awaiting children so
-						// nested recursive Planners can NEVER deadlock even on a 1-slot driver pool!
-						const parentActive = this.activeHandles.get(ctx.agentId);
-						parentActive?.handle.selection.park?.();
-						let settled: SpawnedChildOutcome[] | "TIMED_OUT";
-						try {
-							settled = mode === "any"
-								? await raceWithTimeout(Promise.race(targets.map((t) => t.promise)).then((r) => [r]))
-								: await raceWithTimeout(Promise.all(targets.map((t) => t.promise)));
-						} finally {
-							parentActive?.handle.selection.unpark?.();
-						}
+						const raceAbort = new AbortController();
+						const onCtxAbort = () => raceAbort.abort(ctx.signal.reason);
+						ctx.signal.addEventListener("abort", onCtxAbort, { once: true });
+						let timer: ReturnType<typeof setTimeout> | undefined;
 
-						if (settled === "TIMED_OUT") {
+						const outcome = await this.withParkedWait(ctx.agentId, async (): Promise<AwaitRaceResult> => {
+							try {
+								const childPromise: Promise<AwaitRaceResult> = (
+									mode === "any"
+										? Promise.race(targets.map((t) => t.promise)).then((r) => [r])
+										: Promise.all(targets.map((t) => t.promise))
+								).then((results) => ({ kind: "settled", results }));
+
+								const msgPromise: Promise<AwaitRaceResult> = this.waitForIncomingMessage(
+									ctx.agentId,
+									raceAbort.signal,
+								).then((posts) =>
+									posts.length
+										? ({ kind: "messages", posts } as const)
+										: new Promise<AwaitRaceResult>(() => {}),
+								);
+
+								const racers: Array<Promise<AwaitRaceResult>> = [childPromise, msgPromise];
+								if (timeoutMs) {
+									racers.push(
+										new Promise<AwaitRaceResult>((resolve) => {
+											timer = setTimeout(() => resolve({ kind: "timed_out" }), timeoutMs);
+											timer.unref?.();
+										}),
+									);
+								}
+								return await Promise.race(racers);
+							} finally {
+								if (timer) clearTimeout(timer);
+								raceAbort.abort();
+								ctx.signal.removeEventListener("abort", onCtxAbort);
+							}
+						});
+
+						if (outcome.kind === "timed_out") {
 							return { text: `await_agents timed out after ${args.timeout_seconds}s while ${targets.length} child(ren) remain running.` };
 						}
+
+						if (outcome.kind === "messages") {
+							const msgLines = outcome.posts.map((p) => {
+								const who = p.authorHandle ?? p.authorAgentId;
+								const chan = p.channel ?? "swarm";
+								return `- [${p.id}] ${p.isDm ? "DM" : `@mention in #${chan}`} from @${who} (${p.authorAgentId}): ${p.body.slice(0, 600)}`;
+							});
+							return {
+								text: [
+									`Woke early from await_agents due to ${outcome.posts.length} incoming message(s) (${targets.length} child(ren) still running):`,
+									...msgLines,
+									`Reply via board_post(reply_to="<postId>", text="...") and resume awaiting with await_agents.`,
+								].join("\n"),
+								data: { wokeByMessages: true, messages: outcome.posts.map((p) => ({ id: p.id, from: p.authorAgentId, body: p.body })), remainingCount: targets.length },
+							};
+						}
+
+						const settled = outcome.results;
 
 						// Remove settled children from active map so repeated `await_agents(mode='any')` calls don't re-return finished slots.
 						for (const r of settled) {
@@ -1214,9 +1635,9 @@ export class SwarmOS implements SwarmOsApi {
 						const channelDigestLines: string[] = [];
 						for (const r of settled) {
 							const ag = this.store.get("agents", r.agentId);
-							const sub = ag?.subtreeId;
+							const sub = r.subtreeId ?? ag?.subtreeId;
 							if (!sub) continue;
-							const chan = `team-${sub}`;
+							const chan = r.boardChannel ?? `team-${sub}`;
 							if (seenChannels.has(chan)) continue;
 							seenChannels.add(chan);
 							const recentPosts = this.board.recentChannelPosts?.(this.runId, chan, { limit: 4 }) ?? [];
@@ -1227,7 +1648,7 @@ export class SwarmOS implements SwarmOsApi {
 
 						const lines = settled.map(
 							(r) =>
-								`- ${r.handle} (${r.role}, id=${r.agentId}, status=${r.status}${r.branch ? `, branch=${r.branch}` : ""}${r.score !== undefined ? `, score=${r.score.toFixed(4)}` : ""}): ${r.summary.slice(0, 320)}`,
+								`- ${r.handle} (${r.role}, id=${r.agentId}, status=${r.status}${r.findingId ? `, finding=${r.findingId}` : ""}${r.branch ? `, branch=${r.branch}` : ""}${r.score !== undefined ? `, score=${r.score.toFixed(4)}` : ""}${r.boardChannel ? `, chan=#${r.boardChannel}` : ""}): ${r.summary.slice(0, 320)}`,
 						);
 						const channelBlock = channelDigestLines.length
 							? `\n\nRecent child team-channel posts (crosspost verified wins to #swarm with board_post(quote_post_id=..., channel='swarm')):\n${channelDigestLines.join("\n")}`
@@ -1244,28 +1665,186 @@ export class SwarmOS implements SwarmOsApi {
 				},
 				{
 					name: "steer_or_cancel_agent",
-					description: "Redirect (steer) or cancel a live spawned child agent or sub-topology when a sibling discovers a better direction or dead-end.",
+					description: "Redirect (steer via Board DM + native steer where supported) or cancel a live child agent, descendant, or sub-topology.",
 					inputSchema: {
 						type: "object",
 						properties: {
-							agent_id: { type: "string" },
+							agent_id: { type: "string", description: "Child agent ID, handle, or sub-topology ID" },
 							action: { type: "string", enum: ["steer", "cancel"] },
 							message: { type: "string", description: "Steering guidance when action='steer'" },
 						},
 						required: ["agent_id", "action"],
 					},
-					execute: async (args) => {
+					execute: async (args, ctx) => {
 						const id = String(args.agent_id ?? "").trim();
-						const target = this.spawnedChildren.get(id) ?? [...this.spawnedChildren.values()].find((c) => c.agentId === id);
-						if (!target) return { text: `Spawned child not found: ${id}`, isError: true };
+						const target =
+							this.spawnedChildren.get(id) ??
+							[...this.spawnedChildren.values()].find((c) => c.agentId === id || c.handle === id);
+						if (target) {
+							if (args.action === "cancel") {
+								target.cancel();
+								return { text: `Cancelled child ${target.handle} (${target.agentId}).` };
+							}
+							const msg = String(args.message ?? "").trim();
+							if (!msg) return { text: "message is required for action='steer'", isError: true };
+							await target.steer(msg);
+							return { text: `Steered child ${target.handle} (${target.agentId}) via board/DM delivery.` };
+						}
+
+						// Also support steering/cancelling any live descendant agent (including Evolution leaf workers) by ID or handle!
+						const allAgents = this.store.list("agents", { runId: this.runId });
+						const matchedAgent = allAgents.find((a) => a.id === id || a.handle === id);
+						const active = matchedAgent ? this.activeHandles.get(matchedAgent.id) : undefined;
+						if (!matchedAgent || !active) {
+							return { text: `Active child/descendant agent not found: ${id}`, isError: true };
+						}
 						if (args.action === "cancel") {
-							target.cancel();
-							return { text: `Cancelled child ${target.handle} (${target.agentId}).` };
+							active.abort.abort(new Error(`Cancelled by ${ctx.agentId}`));
+							void active.handle.interrupt?.().catch(() => {});
+							return { text: `Cancelled agent ${matchedAgent.handle} (${matchedAgent.id}).` };
 						}
 						const msg = String(args.message ?? "").trim();
 						if (!msg) return { text: "message is required for action='steer'", isError: true };
-						await target.steer(msg);
-						return { text: `Steered child ${target.handle} (${target.agentId}).` };
+						this.deliverSteerMessage(ctx.agentId, matchedAgent.id, msg, "parent-steer");
+						return { text: `Steered agent ${matchedAgent.handle} (${matchedAgent.id}) via board/DM delivery.` };
+					},
+				},
+				{
+					name: "inspect_children",
+					description: "Lazily pull a compact live snapshot of your children and nested descendants (status, board channel, worktree path, 1-line diffStat, exec vs wait timing, recent tool calls, findings) without upfront context bloat.",
+					inputSchema: {
+						type: "object",
+						properties: {
+							agent_id: { type: "string", description: "Optional specific child agent ID, handle, or sub-topology ID to inspect" },
+							include_descendants: { type: "boolean", description: "Include nested grandchildren/sub-topology agents (default true)" },
+							include_finished: { type: "boolean", description: "Include completed/stopped children (default true)" },
+							recent_tools_limit: { type: "number", minimum: 1, maximum: 10, description: "Number of recent tool calls per agent (default 4)" },
+						},
+					},
+					execute: (args, ctx) => {
+						const filterId = typeof args.agent_id === "string" && args.agent_id.trim() ? args.agent_id.trim() : undefined;
+						const includeDescendants = args.include_descendants !== false;
+						const includeFinished = args.include_finished !== false;
+						const toolsLimit = typeof args.recent_tools_limit === "number" && Number.isFinite(args.recent_tools_limit)
+							? Math.max(1, Math.min(10, Math.floor(args.recent_tools_limit)))
+							: 4;
+
+						const caller = this.store.get("agents", ctx.agentId);
+						const callerSubtree = caller?.subtreeId ?? "root";
+						const allAgents = this.store.list("agents", { runId: this.runId });
+						const allFindings = this.store.list("findings", { runId: this.runId });
+						const parentByAgent = new Map<string, string | undefined>();
+						for (const ag of allAgents) parentByAgent.set(ag.id, ag.parentAgentId);
+
+						const isDescendantOf = (agentId: string, agSubtree?: string): boolean => {
+							if (agentId === ctx.agentId) return false;
+							if (parentByAgent.get(agentId) === ctx.agentId) return true;
+							if (!includeDescendants) return false;
+							let cur = parentByAgent.get(agentId);
+							let hops = 0;
+							while (cur && hops < 24) {
+								if (cur === ctx.agentId) return true;
+								cur = parentByAgent.get(cur);
+								hops += 1;
+							}
+							if (callerSubtree === "root") return true;
+							return Boolean(agSubtree && (agSubtree === callerSubtree || agSubtree.startsWith(`${callerSubtree}/`)));
+						};
+
+						const oneLineStat = (ws?: string): string => {
+							if (!ws) return "(no worktree)";
+							try {
+								const raw = this.worktrees.diffStat(ws, this.worktrees.baseSha).trim();
+								if (!raw || raw === "(no changes)" || raw === "(diff unavailable)") return "(no changes)";
+								const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+								return lines.at(-1) ?? lines[0] ?? "(no changes)";
+							} catch {
+								return "(diff unavailable)";
+							}
+						};
+
+						const now = Date.now();
+						const matchingSubTopos = [...this.spawnedChildren.values()].filter((c) => {
+							if (c.kind !== "topology") return false;
+							if (filterId && c.agentId !== filterId && c.handle !== filterId) return false;
+							return c.parentAgentId === ctx.agentId || (includeDescendants && c.subtreeId.startsWith(`${callerSubtree}/`));
+						});
+
+						const matchedAgents = allAgents.filter((ag) => {
+							if (ag.id === ctx.agentId) return false;
+							if (!isDescendantOf(ag.id, ag.subtreeId)) return false;
+							if (!includeFinished && ag.status !== "running" && ag.status !== "parked" && ag.status !== "pending") return false;
+							if (filterId) {
+								const subMatch = matchingSubTopos.some((s) => ag.subtreeId === s.subtreeId || ag.subtreeId?.startsWith(`${s.subtreeId}/`));
+								if (ag.id !== filterId && ag.handle !== filterId && !subMatch) return false;
+							}
+							return true;
+						});
+
+						const rows: string[] = [];
+						const summaryData: Array<Record<string, unknown>> = [];
+
+						for (const sub of matchingSubTopos) {
+							const chan = `team-${sub.subtreeId}`;
+							const chanPosts = this.board.recentChannelPosts?.(this.runId, chan, { limit: 20 }) ?? [];
+							rows.push(
+								`- [sub-topology] ${sub.handle} (id=${sub.agentId}, subtree=${sub.subtreeId}, chan=#${chan} [${chanPosts.length} posts], rootAgent=${sub.rootSubAgentId ?? "spawning"})`,
+							);
+						}
+
+						for (const ag of matchedAgents) {
+							const active = this.activeHandles.get(ag.id);
+							const status = active?.isParked ? "parked" : ag.status;
+							const chan = ag.boardChannel ?? (ag.subtreeId ? `team-${ag.subtreeId}` : "swarm");
+							const chanPosts = this.board.recentChannelPosts?.(this.runId, chan, { limit: 20 }) ?? [];
+							const liveParkMs = active?.isParked && active.parkedSinceMs ? Math.max(0, now - active.parkedSinceMs) : 0;
+							const liveTurnGrossMs = active?.activeTurnStartedAt ? Math.max(0, now - active.activeTurnStartedAt) : 0;
+							const liveExecMs = Math.max(0, liveTurnGrossMs - (active?.currentTurnParkedWaitMs ?? 0) - liveParkMs);
+							const execMs = (ag.spent.exec_ms ?? 0) + liveExecMs;
+							const provWaitMs = ag.spent.provider_wait_ms ?? 0;
+							const parkWaitMs = (ag.spent.parked_wait_ms ?? 0) + liveParkMs;
+							const recentTools = (this.recentToolsByAgent.get(ag.id) ?? []).slice(-toolsLimit);
+							const toolsStr = recentTools.length
+								? recentTools.map((t) => `${t.tool}${t.isError ? "!" : ""}(${Math.round((now - t.ts) / 1000)}s)`).join(", ")
+								: "none";
+							const agFindings = allFindings.filter((f) => f.authorAgentId === ag.id);
+							const acceptedFindings = agFindings.filter((f) => f.status === "accepted");
+							const bestF = [...agFindings].sort((a, b) => (b.score ?? -Infinity) - (a.score ?? -Infinity))[0];
+							const findingsStr = agFindings.length
+								? `${acceptedFindings.length}/${agFindings.length} accepted${bestF ? ` (best=${bestF.id}${bestF.score !== undefined ? `:${bestF.score.toFixed(4)}` : ""})` : ""}`
+								: "0";
+							const diffStat = oneLineStat(ag.workspace);
+							rows.push(
+								`- ${ag.handle} (${ag.id}, role=${ag.role}, d=${ag.depth ?? 0}, status=${status}) | chan=#${chan}(${chanPosts.length}) | exec=${(execMs / 1000).toFixed(1)}s wait=${((provWaitMs + parkWaitMs) / 1000).toFixed(1)}s[prov=${(provWaitMs / 1000).toFixed(1)}s,park=${(parkWaitMs / 1000).toFixed(1)}s] | branch=${ag.branch ?? "n/a"} dir=${ag.workspace ?? "n/a"} | ${diffStat} | tools=[${toolsStr}] | findings=${findingsStr}`,
+							);
+							summaryData.push({
+								agentId: ag.id,
+								handle: ag.handle,
+								role: ag.role,
+								depth: ag.depth ?? 0,
+								status,
+								boardChannel: chan,
+								workspace: ag.workspace,
+								branch: ag.branch,
+								diffStat,
+								execMs,
+								providerWaitMs: provWaitMs,
+								parkedWaitMs: parkWaitMs,
+								recentTools: recentTools.map((t) => t.tool),
+								findingsCount: agFindings.length,
+								acceptedCount: acceptedFindings.length,
+								bestFindingId: bestF?.id,
+								bestScore: bestF?.score,
+							});
+						}
+
+						if (!rows.length) {
+							return { text: "No matching child or descendant agents found.", data: { children: [] } };
+						}
+						return {
+							text: `Live children/descendants (${rows.length}):\n${rows.join("\n")}`,
+							data: { children: summaryData },
+						};
 					},
 				},
 			);
@@ -1317,6 +1896,46 @@ export class SwarmOS implements SwarmOsApi {
 					const rubric = typeof args.rubric === "string" && args.rubric.trim() ? args.rubric.trim() : undefined;
 					const subAbort = new AbortController();
 					const combined = AbortSignal.any([this.workAbort.signal, subAbort.signal]);
+					const subBoardChannel = `team-${subtreeId}`;
+
+					const subEntry: {
+						agentId: string;
+						parentAgentId: string;
+						role: Role;
+						handle: string;
+						subtreeId: string;
+						kind: "topology";
+						rootSubAgentId?: string;
+						promise: Promise<SpawnedChildOutcome>;
+						cancel: () => void;
+						steer: (msg: string) => Promise<void>;
+					} = {
+						agentId: subId,
+						parentAgentId: ctx.agentId,
+						role: "planner",
+						handle,
+						subtreeId,
+						kind: "topology",
+						promise: Promise.resolve({
+							agentId: subId,
+							handle,
+							role: "planner",
+							status: "completed",
+							summary: "",
+						}),
+						cancel: () => subAbort.abort(new Error(`Cancelled sub-topology ${handle} by parent ${ctx.agentId}`)),
+						steer: async (msg: string) => {
+							this.board.publish({
+								runId: this.runId,
+								authorAgentId: ctx.agentId,
+								channel: subBoardChannel,
+								to: subEntry.rootSubAgentId,
+								topic: "parent-steer",
+								summary: `Steer for ${handle}: ${msg.slice(0, 240)}`,
+								body: msg,
+							});
+						},
+					};
 
 					const promise: Promise<SpawnedChildOutcome> = (async () => {
 						try {
@@ -1329,6 +1948,9 @@ export class SwarmOS implements SwarmOsApi {
 								subtreeId,
 								depth: parentDepth + 1,
 								signal: combined,
+								onRootAgentSpawned: (rootId) => {
+									if (!subEntry.rootSubAgentId) subEntry.rootSubAgentId = rootId;
+								},
 							});
 							if (out.status === "failed") {
 								return {
@@ -1337,6 +1959,10 @@ export class SwarmOS implements SwarmOsApi {
 									role: "planner",
 									status: "failed",
 									branch: out.bestBranch,
+									subtreeId,
+									boardChannel: subBoardChannel,
+									findingId: out.nominatedFindingId,
+									revision: out.nominatedRevision,
 									summary: out.summary.slice(0, 800),
 								};
 							}
@@ -1346,6 +1972,10 @@ export class SwarmOS implements SwarmOsApi {
 								role: "planner",
 								status: out.status === "stopped" ? "interrupted" : "completed",
 								branch: out.bestBranch,
+								subtreeId,
+								boardChannel: subBoardChannel,
+								findingId: out.nominatedFindingId,
+								revision: out.nominatedRevision,
 								score: out.bestScore,
 								summary: out.summary.slice(0, 800),
 							};
@@ -1355,34 +1985,18 @@ export class SwarmOS implements SwarmOsApi {
 								handle,
 								role: "planner",
 								status: "failed",
+								subtreeId,
+								boardChannel: subBoardChannel,
 								summary: err instanceof Error ? err.message : String(err),
 							};
 						}
 					})();
-
-					this.spawnedChildren.set(subId, {
-						agentId: subId,
-						parentAgentId: ctx.agentId,
-						role: "planner",
-						handle,
-						subtreeId,
-						promise,
-						cancel: () => subAbort.abort(new Error(`Cancelled sub-topology ${handle} by parent ${ctx.agentId}`)),
-						steer: async (msg: string) => {
-							this.board.publish({
-								runId: this.runId,
-								authorAgentId: ctx.agentId,
-								channel: `team-${subtreeId}`,
-								topic: "parent-steer",
-								summary: `Steer for ${handle}: ${msg.slice(0, 240)}`,
-								body: msg,
-							});
-						},
-					});
+					subEntry.promise = promise;
+					this.spawnedChildren.set(subId, subEntry);
 
 					return {
-						text: `Launched sub-topology ${handle} (topology=${topologyName}, id=${subId}, depth=${parentDepth + 1}). Collect results via await_agents(agent_ids=["${subId}"]).`,
-						data: { agentId: subId, handle, topology: topologyName, subtreeId, depth: parentDepth + 1 },
+						text: `Launched sub-topology ${handle} (topology=${topologyName}, id=${subId}, depth=${parentDepth + 1}, chan=#${subBoardChannel}). Collect results via await_agents(agent_ids=["${subId}"]) or inspect live via inspect_children.`,
+						data: { agentId: subId, handle, topology: topologyName, subtreeId, boardChannel: subBoardChannel, depth: parentDepth + 1 },
 					};
 				},
 			});
@@ -1501,8 +2115,11 @@ export class SwarmOS implements SwarmOsApi {
 		depth: number;
 		options?: Record<string, unknown>;
 		signal: AbortSignal;
-	}): Promise<TopologyOutcome & { bestBranch?: string; bestScore?: number }> {
+		onRootAgentSpawned?: (agentId: string) => void;
+	}): Promise<TopologyOutcome & { bestBranch?: string; bestScore?: number; subtreeId?: string }> {
 		const subAgentIds = new Set<string>();
+		let subNomination: { findingId: string; revision: number; auto: boolean } | undefined;
+		let rootAgentCaptured = false;
 		this.bus.emit(
 			this.runId,
 			"topology.spawned",
@@ -1518,9 +2135,12 @@ export class SwarmOS implements SwarmOsApi {
 		);
 
 		const parentOs = this;
+		const inheritedDeniedReadPaths = this.activeHandles.get(req.parentAgentId)?.deniedReadPaths ?? [];
 		const scopedOs: SwarmOsApi = {
 			runId: this.runId,
 			runDir: this.runDir,
+			subtreeId: req.subtreeId,
+			depth: req.depth,
 			bus: this.bus,
 			store: this.store,
 			worktrees: this.worktrees,
@@ -1540,25 +2160,48 @@ export class SwarmOS implements SwarmOsApi {
 			run: () => this.run(),
 			isInCloseoutReserve: () => this.isInCloseoutReserve(),
 			remainingWallMs: () => this.remainingWallMs(),
+			remainingActiveMs: () => this.remainingActiveMs(),
+			totalWaitedMs: () => this.totalWaitedMs(),
+			withParkedWait: (agentId, fn) => this.withParkedWait(agentId, fn),
+			waitForIncomingMessage: (agentId, sig) => this.waitForIncomingMessage(agentId, sig),
+			drainIncomingMessages: (agentId, via) => this.drainIncomingMessages(agentId, via),
 			createTask: (input) => this.createTask(input),
 			readyTasks: () => this.readyTasks(),
 			defaultToolsFor: (role, opts) =>
 				this.defaultToolsFor(role, {
 					...(opts ?? {}),
 					subtreeId: opts?.subtreeId ?? req.subtreeId,
+					defaultChannel: opts?.defaultChannel ?? `team-${req.subtreeId}`,
 				}),
 			spawnWorker: async (spawnReq) => {
+				const mergedDenied =
+					inheritedDeniedReadPaths.length || spawnReq.deniedReadPaths?.length
+						? [...new Set([...inheritedDeniedReadPaths, ...(spawnReq.deniedReadPaths ?? [])])]
+						: undefined;
 				const handle = await parentOs.spawnWorker({
 					...spawnReq,
 					parentAgentId: spawnReq.parentAgentId ?? req.parentAgentId,
 					subtreeId: spawnReq.subtreeId ?? req.subtreeId,
 					depth: spawnReq.depth ?? req.depth,
 					baseRef: spawnReq.baseRef ?? req.baseRef,
+					...(mergedDenied ? { deniedReadPaths: mergedDenied } : {}),
 				} as SpawnWorkerRequest);
 				subAgentIds.add(handle.agent.id);
+				if (!rootAgentCaptured) {
+					rootAgentCaptured = true;
+					req.onRootAgentSpawned?.(handle.agent.id);
+				}
 				return handle;
 			},
-			nominate: (findingId, revision, auto) => this.nominate(findingId, revision, auto),
+			// Scoped sub-topology nomination: return the sub-run's winner to its parent instead of overwriting the root run's nomination!
+			nominate: (findingId, revision, auto = false) => {
+				const finding = parentOs.store.get("findings", findingId);
+				if (!finding || finding.runId !== parentOs.runId) {
+					throw new Error(`Finding ${findingId} not found in run ${parentOs.runId}`);
+				}
+				const rev = revision ?? finding.submissions.at(-1)?.revision ?? 1;
+				subNomination = { findingId, revision: rev, auto };
+			},
 			fieldGuideSnapshot: () => this.fieldGuideSnapshot(),
 			consolidateFieldGuide: (opts) => this.consolidateFieldGuide(opts),
 			pollControl: () => this.pollControl(),
@@ -1568,10 +2211,15 @@ export class SwarmOS implements SwarmOsApi {
 			runSubTopology: (nested) => this.runSubTopology(nested),
 		};
 
-		const plugin = createTopology(req.topology, {
+		const isAdaptiveRun =
+			this.currentRun.topology === "adaptive" ||
+			(this.lifecycle.kind === "executing" && this.lifecycle.topology === "adaptive");
+		const subOptions: Record<string, unknown> = {
+			...(isAdaptiveRun ? { recursive: true, allowPeerSpawning: true } : {}),
 			...(req.options ?? {}),
 			controlMode: this.controlMode,
-		});
+		};
+		const plugin = createTopology(req.topology, subOptions);
 		const outcome = await plugin.run(scopedOs, {
 			goal: req.goal,
 			rubric: req.rubric,
@@ -1579,14 +2227,30 @@ export class SwarmOS implements SwarmOsApi {
 			closeoutSignal: this.closeoutAbort.signal,
 		});
 
+		const descendantAgentIds = new Set<string>(subAgentIds);
+		for (const ag of this.store.list("agents", { runId: this.runId })) {
+			if (ag.subtreeId === req.subtreeId || ag.subtreeId?.startsWith(`${req.subtreeId}/`)) {
+				descendantAgentIds.add(ag.id);
+			}
+		}
+
+		const nominatedFindingId = subNomination?.findingId ?? outcome.nominatedFindingId;
+		const nominatedRevision = subNomination?.revision ?? outcome.nominatedRevision;
+		const nominatedFinding = nominatedFindingId ? this.store.get("findings", nominatedFindingId) : undefined;
+
 		const subFindings = this.store
 			.list("findings", { runId: this.runId })
-			.filter((f) => subAgentIds.has(f.authorAgentId))
-			.sort((a, b) => (b.score ?? -Infinity) - (a.score ?? -Infinity));
-		const bestFinding = subFindings[0];
+			.filter((f) => descendantAgentIds.has(f.authorAgentId))
+			.sort((a, b) => {
+				if ((a.status === "accepted") !== (b.status === "accepted")) return a.status === "accepted" ? -1 : 1;
+				const scoreDiff = (b.score ?? -Infinity) - (a.score ?? -Infinity);
+				if (Math.abs(scoreDiff) > 1e-9) return scoreDiff;
+				return a.createdAt - b.createdAt;
+			});
+		const bestFinding = nominatedFinding ?? subFindings[0];
 		const bestAgent = bestFinding
 			? this.store.get("agents", bestFinding.authorAgentId)
-			: [...subAgentIds]
+			: [...descendantAgentIds]
 				.map((id) => this.store.get("agents", id))
 				.find((a) => Boolean(a?.branch));
 		const bestBranch = bestAgent?.branch;
@@ -1602,12 +2266,23 @@ export class SwarmOS implements SwarmOsApi {
 				status: outcome.status,
 				bestScore,
 				branch: bestBranch,
+				nominatedFindingId: nominatedFinding?.id ?? bestFinding?.id,
+				nominatedRevision: nominatedRevision ?? bestFinding?.submissions.at(-1)?.revision,
 			},
 			req.parentAgentId,
 		);
 
+		const resolvedNomination =
+			nominatedFindingId !== undefined
+				? { nominatedFindingId, nominatedRevision: nominatedRevision ?? nominatedFinding?.submissions.at(-1)?.revision ?? 1 }
+				: bestFinding
+					? { nominatedFindingId: bestFinding.id, nominatedRevision: bestFinding.submissions.at(-1)?.revision ?? 1 }
+					: {};
+
 		return {
 			...outcome,
+			...resolvedNomination,
+			subtreeId: req.subtreeId,
 			...(bestBranch ? { bestBranch } : {}),
 			...(bestScore !== undefined ? { bestScore } : {}),
 		};
@@ -1617,22 +2292,58 @@ export class SwarmOS implements SwarmOsApi {
 		if (this.lifecycle.kind === "disposed") {
 			throw new Error(`Cannot spawn worker (${req.role}) after SwarmOS has been disposed`);
 		}
-		const pauseGate = await this.waitIfPaused(this.workAbort.signal);
-		if (pauseGate === "coalescing" && !req.readOnly && req.role !== "integrator" && req.role !== "reviewer") {
+		const isCloseoutAuthorized = Boolean(
+			req.allowDuringCloseout &&
+				(req.role === "planner" || req.role === "reviewer" || req.role === "integrator"),
+		);
+		if (req.allowDuringCloseout && !isCloseoutAuthorized) {
+			throw new Error(`Role "${req.role}" is not permitted to spawn with allowDuringCloseout`);
+		}
+		const lifecycleSignal = isCloseoutAuthorized ? this.closeoutAbort.signal : this.workAbort.signal;
+
+		const pauseGate = await this.waitIfPaused(lifecycleSignal);
+		if (
+			pauseGate === "coalescing" &&
+			!req.readOnly &&
+			req.role !== "integrator" &&
+			req.role !== "reviewer" &&
+			!(isCloseoutAuthorized && req.role === "planner")
+		) {
 			throw new Error(`Cannot spawn ${req.role}: run is coalescing`);
 		}
 		const agentId = newId("agt");
-		const effectiveDeniedReadPaths = [...new Set([...this.runDeniedReadPaths, ...(req.deniedReadPaths ?? [])])];
-		let selection = await this.router.acquireForRole(req.role, {
-			preferredDriverId: req.preferredDriverId,
-			avoidDrivers: req.avoidDrivers,
-			minTier: req.minTier,
-			maxTier: req.maxTier,
-			requireOutputSchema: req.requireOutputSchema,
-			strictCapabilities: req.strictCapabilities,
-			preferInProcess: req.preferInProcess ?? (req.role === "planner" || req.role === "reviewer"),
-			signal: this.workAbort.signal,
-		});
+		const parentDeniedReadPaths = req.parentAgentId ? (this.activeHandles.get(req.parentAgentId)?.deniedReadPaths ?? []) : [];
+		const effectiveDeniedReadPaths = [...new Set([...this.runDeniedReadPaths, ...parentDeniedReadPaths, ...(req.deniedReadPaths ?? [])])];
+		const isCriticalPathOrchestrator =
+			req.role === "planner" || req.role === "integrator" || req.role === "root";
+		const useFastOrchestrator = req.preferFastOrchestrator ?? isCriticalPathOrchestrator;
+		const resolveModelForDriver = (driverId: string, allowExplicitReqModel: boolean): string | undefined => {
+			if (allowExplicitReqModel && req.model) return req.model;
+			const cfg = this.router.getDriverConfig?.(driverId);
+			if (useFastOrchestrator && cfg?.orchestratorModel) return cfg.orchestratorModel;
+			return undefined;
+		};
+		const resolveEffortForDriver = (driverId: string, escalateFrom?: ReasoningEffort): ReasoningEffort | undefined => {
+			const cfg = this.router.getDriverConfig?.(driverId);
+			if (escalateFrom) {
+				return escalateReasoningEffort(escalateFrom, cfg?.supportedEfforts);
+			}
+			const rawEffort = req.effort ?? (useFastOrchestrator && cfg?.orchestratorEffort ? cfg.orchestratorEffort : cfg?.effort);
+			return clampReasoningEffort(rawEffort, cfg?.supportedEfforts);
+		};
+		let selection = await this.trackProviderWait(() =>
+			this.router.acquireForRole(req.role, {
+				preferredDriverId: req.preferredDriverId,
+				avoidDrivers: req.avoidDrivers,
+				minTier: req.minTier,
+				maxTier: req.maxTier,
+				requireOutputSchema: req.requireOutputSchema,
+				strictCapabilities: req.strictCapabilities,
+				preferInProcess: req.preferInProcess ?? (req.role === "planner" || req.role === "reviewer"),
+				preferFastOrchestrator: useFastOrchestrator,
+				signal: lifecycleSignal,
+			}),
+		);
 
 		const worktreeHandle = req.workspace
 			? undefined
@@ -1651,6 +2362,9 @@ export class SwarmOS implements SwarmOsApi {
 
 		const effectiveSubtreeId = req.subtreeId ?? req.toolScope?.subtreeId ?? (req.parentAgentId ? this.store.get("agents", req.parentAgentId)?.subtreeId : undefined) ?? agentId;
 		const effectiveDepth = req.depth ?? (req.parentAgentId ? (this.store.get("agents", req.parentAgentId)?.depth ?? 0) + 1 : 0);
+		const effectiveBoardChannel =
+			req.toolScope?.defaultChannel ??
+			(req.role === "worker" && effectiveSubtreeId ? `team-${effectiveSubtreeId}` : effectiveDepth > 0 && effectiveSubtreeId ? `team-${effectiveSubtreeId}` : "swarm");
 		const passiveSnapshotOnExit = req.passiveSnapshotOnExit ?? req.toolScope?.passiveSnapshotOnExit ?? false;
 		const buildTools = (driverKind: string, driverId: string) => {
 			const modelHint = req.model ?? this.router.getDriverConfig?.(driverId)?.model;
@@ -1658,7 +2372,7 @@ export class SwarmOS implements SwarmOsApi {
 			const canSpawnEffective = req.role === "worker" ? false : (req.canSpawn ?? req.toolScope?.canSpawn ?? false);
 			const spawnAgentsEffective = req.role === "worker" ? false : (req.toolScope?.spawnAgents ?? false);
 			const spawnTopologyEffective = req.role === "worker" ? false : (req.toolScope?.spawnTopology ?? false);
-			return req.tools ??
+			const rawTools = req.tools ??
 				this.defaultToolsFor(req.role, {
 					...(req.toolScope ?? {}),
 					canSpawn: canSpawnEffective,
@@ -1671,6 +2385,7 @@ export class SwarmOS implements SwarmOsApi {
 					includeWorkspaceTools: req.toolScope?.includeWorkspaceTools ?? driverKind === "pi-in-process",
 					...(driverKind === "pi-in-process" && isOpenAiEditModel(modelHint) ? { editFormat: "apply_patch" as const } : {}),
 				});
+			return this.wrapToolsWithInboxPiggyback(agentId, rawTools);
 		};
 
 		if (req.toolScope?.extendedTools?.length) {
@@ -1692,7 +2407,10 @@ export class SwarmOS implements SwarmOsApi {
 			this.fieldGuideState.status === "enabled" && this.fieldGuideState.snapshot && req.role !== "reviewer" && req.handle !== "dreamer"
 				? this.fieldGuideState.snapshot.trim()
 				: "";
-		const composedSystemPrompt = [req.systemPrompt, fieldGuideBlock, staticSkills, onDemandCatalog, extendedToolsHint]
+		const offlineHint = this.networkOffWorkers
+			? "Offline sandbox policy: outbound internet access is disabled. Solve strictly from the local workspace and provided tools; do not attempt web searches, curl/wget, remote git fetches, or external API calls."
+			: "";
+		const composedSystemPrompt = [req.systemPrompt, offlineHint, fieldGuideBlock, staticSkills, onDemandCatalog, extendedToolsHint]
 			.filter((s): s is string => Boolean(s && s.trim()))
 			.join("\n\n") || undefined;
 
@@ -1722,15 +2440,19 @@ export class SwarmOS implements SwarmOsApi {
 		});
 
 		const now = Date.now();
+		const initialSpawnModel = resolveModelForDriver(selection.driver.id, true);
+		let currentEffort = resolveEffortForDriver(selection.driver.id);
+		const loggedSpawnModel = initialSpawnModel ?? this.router.getDriverConfig?.(selection.driver.id)?.model;
 		let agent: AgentRecord = {
 			id: agentId,
 			runId: this.runId,
 			handle: req.handle?.trim() || shortHandle(agentId),
 			role: req.role,
 			driverId: selection.driver.id,
-			model: req.model,
+			model: loggedSpawnModel,
 			parentAgentId: req.parentAgentId,
 			subtreeId: effectiveSubtreeId,
+			boardChannel: effectiveBoardChannel,
 			depth: effectiveDepth,
 			taskId: req.taskId,
 			workspace,
@@ -1749,7 +2471,8 @@ export class SwarmOS implements SwarmOsApi {
 				agentId,
 				role: req.role,
 				driverId: selection.driver.id,
-				model: req.model,
+				model: loggedSpawnModel,
+				...(currentEffort ? { effort: currentEffort } : {}),
 				taskId: req.taskId,
 				workspace,
 				waitedMs: selection.waitedMs || undefined,
@@ -1764,6 +2487,8 @@ export class SwarmOS implements SwarmOsApi {
 		const transcriptAbs = join(this.runDir, transcriptRel);
 
 		let lastToolSig = "";
+		let turnStartedAtMs = 0;
+		let firstActivityMs: number | undefined;
 		let turnToolLog: Array<{
 			ts: number;
 			kind: "call" | "result" | "error";
@@ -1776,7 +2501,16 @@ export class SwarmOS implements SwarmOsApi {
 			message?: string;
 		}> = [];
 
+		const markFirstActivity = (): void => {
+			if (firstActivityMs === undefined && turnStartedAtMs > 0) {
+				firstActivityMs = Math.max(0, Date.now() - turnStartedAtMs);
+			}
+		};
+
 		const handleActivity = (ev: WorkerActivityEvent): void => {
+			if (ev.type !== "session") {
+				markFirstActivity();
+			}
 			if (ev.type === "session") {
 				const latest = this.store.get("agents", agentId) ?? agent;
 				agent = {
@@ -1787,8 +2521,13 @@ export class SwarmOS implements SwarmOsApi {
 				};
 				this.bus.save("agents", agent, agentId);
 			} else if (ev.type === "tool_call") {
-				const cleanArgs = ev.argsPreview ? this.bus.redactor.redactText(ev.argsPreview).slice(0, 240) : undefined;
-				lastToolSig = `${ev.name}:${cleanArgs ?? ""}`.slice(0, 120);
+				const rawPreview = ev.argsPreview ? this.bus.redactor.redactText(ev.argsPreview) : undefined;
+				// Strip verbose absolute worktree prefix so mid-turn loop detection & traces distinguish sibling files cleanly.
+				const cleanArgs = rawPreview
+					? rawPreview.replaceAll(`${workspace}/`, "./").replaceAll(workspace, ".").slice(0, 512)
+					: undefined;
+				lastToolSig = `${ev.name}:${cleanArgs ?? ""}`.slice(0, 200);
+				this.recordRecentTool(agentId, ev.name, false);
 				turnToolLog.push({ ts: Date.now(), kind: "call", tool: ev.name, isMcp: ev.isMcp, argsPreview: cleanArgs });
 				this.bus.emit(
 					this.runId,
@@ -1835,10 +2574,12 @@ export class SwarmOS implements SwarmOsApi {
 				role: req.role,
 				workspace,
 				systemPrompt: composedSystemPrompt,
-				model: req.model,
+				model: initialSpawnModel,
+				effort: currentEffort,
 				maxTurns: req.maxTurns,
 				readOnly: req.readOnly,
 				deniedReadPaths: effectiveDeniedReadPaths,
+				networkOff: this.networkOffWorkers,
 				cacheKeyPrefix,
 				compaction: compactionPolicy,
 				mcp: mcpReg.connection,
@@ -1954,11 +2695,13 @@ export class SwarmOS implements SwarmOsApi {
 			let switchedDriver = false;
 			if (params.escalateToTier) {
 				try {
-					const candidate = await this.router.acquireForRole(req.role, {
-						minTier: params.escalateToTier,
-						avoidDrivers: [...attemptedDrivers, ...(req.avoidDrivers ?? [])],
-						signal: params.signal,
-					});
+					const candidate = await this.trackProviderWait(() =>
+						this.router.acquireForRole(req.role, {
+							minTier: params.escalateToTier,
+							avoidDrivers: [...attemptedDrivers, ...(req.avoidDrivers ?? [])],
+							signal: params.signal,
+						}),
+					);
 					const candidateTier = this.router.getDriverTier?.(candidate.driver.id) ?? "standard";
 					if (candidate.driver.id !== fromDriver && TIER_ORDER.indexOf(candidateTier) > TIER_ORDER.indexOf(fromTier)) {
 						nextSelection = candidate;
@@ -2009,16 +2752,22 @@ export class SwarmOS implements SwarmOsApi {
 			);
 
 			try {
+				currentEffort = resolveEffortForDriver(
+					selection.driver.id,
+					params.reasonKind === "stall_escalation" ? currentEffort : undefined,
+				);
 				session = await selection.driver.spawn({
 					runId: this.runId,
 					agentId,
 					role: req.role,
 					workspace,
 					systemPrompt: composedSystemPrompt,
-					model: switchedDriver ? undefined : req.model,
+					model: resolveModelForDriver(selection.driver.id, !switchedDriver),
+					effort: currentEffort,
 					maxTurns: req.maxTurns,
 					readOnly: req.readOnly,
 					deniedReadPaths: effectiveDeniedReadPaths,
+					networkOff: this.networkOffWorkers,
 					cacheKeyPrefix,
 					compaction: compactionPolicy,
 					mcp: mcpReg.connection,
@@ -2066,8 +2815,8 @@ export class SwarmOS implements SwarmOsApi {
 					// Because this boundary already resets the KV cache, opportunistically escalate to a higher tier if available.
 					if (rollover && this.autoHandoffOnSecondCompaction) {
 						const rolloverSignal = opts.signal
-							? AbortSignal.any([this.workAbort.signal, abort.signal, opts.signal])
-							: AbortSignal.any([this.workAbort.signal, abort.signal]);
+							? AbortSignal.any([lifecycleSignal, abort.signal, opts.signal])
+							: AbortSignal.any([lifecycleSignal, abort.signal]);
 						const targetTier = escalationState.status === "ready" ? findHigherHealthyTier() : undefined;
 						const switched = await switchSessionWithHandoff({
 							reason: rollover.reason,
@@ -2082,15 +2831,36 @@ export class SwarmOS implements SwarmOsApi {
 
 					for (;;) {
 						const combinedSignal = opts.signal
-							? AbortSignal.any([this.workAbort.signal, abort.signal, opts.signal])
-							: AbortSignal.any([this.workAbort.signal, abort.signal]);
+							? AbortSignal.any([lifecycleSignal, abort.signal, opts.signal])
+							: AbortSignal.any([lifecycleSignal, abort.signal]);
+
+						if (combinedSignal.aborted) {
+							transitionToIdle({ status: "interrupted" });
+							return { status: "interrupted", finalText: "" };
+						}
 
 						lastToolSig = "";
+						turnStartedAtMs = Date.now();
+						firstActivityMs = undefined;
 						turnToolLog = [];
-						const turnWaitedMs = pendingPermitWaitMs;
+						const turnProviderWaitMs = pendingPermitWaitMs;
 						pendingPermitWaitMs = 0;
 
-						const rawRes = await session.runTurn(currentPrompt, { ...opts, signal: combinedSignal });
+						const unsubMcpAct = this.bus.on((ev) => {
+							if (ev.runId === this.runId && ev.nodeId === agentId && (ev.type === "mcp.tool_call" || ev.type === "mcp.tool_result")) {
+								markFirstActivity();
+							}
+						});
+
+						let rawRes: WorkerTurnResult;
+						const endActiveTurn = this.beginActiveTurn(agentId);
+						let turnTiming: { grossMs: number; execMs: number; parkedMs: number };
+						try {
+							rawRes = await session.runTurn(currentPrompt, { ...opts, signal: combinedSignal });
+						} finally {
+							turnTiming = endActiveTurn();
+							unsubMcpAct();
+						}
 						// Automatically capture WIP + content-addressed tree snapshot on every write-worker turn exit/interrupt.
 						let workspaceSnapshot = rawRes.workspaceSnapshot;
 						if (!req.readOnly && branch) {
@@ -2102,11 +2872,19 @@ export class SwarmOS implements SwarmOsApi {
 						}
 						const res: WorkerTurnResult = workspaceSnapshot ? { ...rawRes, workspaceSnapshot } : rawRes;
 						const latest = this.store.get("agents", agentId) ?? agent;
+						const nextAgentSpent = {
+							...latest.spent,
+							exec_ms: (latest.spent.exec_ms ?? 0) + turnTiming.execMs,
+							provider_wait_ms: (latest.spent.provider_wait_ms ?? 0) + turnProviderWaitMs,
+							parked_wait_ms: (latest.spent.parked_wait_ms ?? 0) + turnTiming.parkedMs,
+							waited_ms: (latest.spent.waited_ms ?? 0) + turnProviderWaitMs + turnTiming.parkedMs,
+						};
 						agent = {
 							...latest,
 							turns: latest.turns + 1,
 							sessionId: res.sessionId ?? latest.sessionId,
 							model: res.model ?? latest.model,
+							spent: nextAgentSpent,
 							updatedAt: Date.now(),
 						};
 						this.bus.save("agents", agent, agentId);
@@ -2121,6 +2899,7 @@ export class SwarmOS implements SwarmOsApi {
 						const cleanError = res.status === "failed" || res.status === "rate_limited"
 							? this.bus.redactor.redactText(res.error)
 							: undefined;
+						const reportedDurationMs = res.usage?.durationMs ?? turnTiming.grossMs;
 						const transcriptEntry = {
 							ts: Date.now(),
 							turn: agent.turns,
@@ -2128,8 +2907,12 @@ export class SwarmOS implements SwarmOsApi {
 							model: agent.model,
 							sessionId: agent.sessionId,
 							status: res.status,
-							durationMs: res.usage?.durationMs,
-							waitedMs: turnWaitedMs || undefined,
+							durationMs: reportedDurationMs,
+							execMs: turnTiming.execMs,
+							providerWaitMs: turnProviderWaitMs || undefined,
+							parkedWaitMs: turnTiming.parkedMs || undefined,
+							waitedMs: turnProviderWaitMs || undefined,
+							firstActivityMs,
 							diffSha,
 							usage: res.usage,
 							prompt: this.bus.redactor.redactText(currentPrompt),
@@ -2167,8 +2950,12 @@ export class SwarmOS implements SwarmOsApi {
 								status: res.status,
 								toolSig: lastToolSig || undefined,
 								diffSha,
-								durationMs: res.usage?.durationMs,
-								waitedMs: turnWaitedMs || undefined,
+								durationMs: reportedDurationMs,
+								execMs: turnTiming.execMs,
+								waitedMs: turnProviderWaitMs || undefined,
+								providerWaitMs: turnProviderWaitMs || undefined,
+								parkedWaitMs: turnTiming.parkedMs || undefined,
+								firstActivityMs,
 								inputTokens: res.usage?.inputTokens,
 								outputTokens: res.usage?.outputTokens,
 								cachedTokens: res.usage?.cachedTokens,
@@ -2202,6 +2989,10 @@ export class SwarmOS implements SwarmOsApi {
 								rpmRetries = 0;
 								continue;
 							}
+						}
+
+						if (res.usage?.durationMs && res.usage.durationMs > 0) {
+							this.router.reportTurnLatency?.(selection.driver.id, res.usage.durationMs);
 						}
 
 						switch (res.status) {
@@ -2244,7 +3035,8 @@ export class SwarmOS implements SwarmOsApi {
 										},
 										agentId,
 									);
-									await delay(waitMs, undefined, { signal: combinedSignal });
+									await this.trackProviderWait(() => delay(waitMs, undefined, { signal: combinedSignal }));
+									pendingPermitWaitMs += waitMs;
 									continue;
 								}
 
@@ -2254,10 +3046,14 @@ export class SwarmOS implements SwarmOsApi {
 
 								let nextSelection;
 								try {
-									nextSelection = await this.router.acquireForRole(req.role, {
-										avoidDrivers: [...attemptedDrivers, ...(req.avoidDrivers ?? [])],
-										signal: combinedSignal,
-									});
+									nextSelection = await this.trackProviderWait(() =>
+										this.router.acquireForRole(req.role, {
+											avoidDrivers: [...attemptedDrivers, ...(req.avoidDrivers ?? [])],
+											requireOutputSchema: req.requireOutputSchema,
+											preferFastOrchestrator: req.preferFastOrchestrator ?? isCriticalPathOrchestrator,
+											signal: combinedSignal,
+										}),
+									);
 								} catch {
 									transitionToIdle({ status: "rate_limited", error: res.error });
 									return res;
@@ -2269,20 +3065,26 @@ export class SwarmOS implements SwarmOsApi {
 									return res;
 								}
 
-								const handoff = synthesizeHandoffFile({
-									runId: this.runId,
-									agentId,
-									fromDriver: failedDriver,
-									reason: res.error || res.quotaError.raw,
-									reasonKind: "quota_failover",
-									originalPrompt: prompt,
-									workspace,
-									worktrees: this.worktrees,
-									store: this.store,
-									failedApproaches: res.failedApproaches,
-									acceptanceCriteria: assignedTask?.acceptanceCriteria,
-									ownedPaths: assignedTask?.ownedPaths,
-								});
+								// On read-only planner/scout/reviewer quota failover, replay the original prompt
+								// verbatim instead of injecting `.swarm/HANDOFF.md` with `git diff` commands that
+								// fail permission checks on read-only sessions (writable workers still get full handoff!).
+								const isZeroWorkFailover = Boolean(req.readOnly);
+								const handoff = isZeroWorkFailover
+									? { handoffPath: "", prompt }
+									: synthesizeHandoffFile({
+										runId: this.runId,
+										agentId,
+										fromDriver: failedDriver,
+										reason: res.error || res.quotaError.raw,
+										reasonKind: "quota_failover",
+										originalPrompt: prompt,
+										workspace,
+										worktrees: this.worktrees,
+										store: this.store,
+										failedApproaches: res.failedApproaches,
+										acceptanceCriteria: assignedTask?.acceptanceCriteria,
+										ownedPaths: assignedTask?.ownedPaths,
+									});
 
 								await session.close().catch(() => {});
 								selection.release();
@@ -2313,15 +3115,19 @@ export class SwarmOS implements SwarmOsApi {
 								);
 
 								try {
+									currentEffort = resolveEffortForDriver(selection.driver.id);
 									session = await selection.driver.spawn({
 										runId: this.runId,
 										agentId,
 										role: req.role,
 										workspace,
 										systemPrompt: composedSystemPrompt,
+										model: resolveModelForDriver(selection.driver.id, false),
+										effort: currentEffort,
 										maxTurns: req.maxTurns,
 										readOnly: req.readOnly,
 										deniedReadPaths: effectiveDeniedReadPaths,
+										networkOff: this.networkOffWorkers,
 										cacheKeyPrefix,
 										compaction: compactionPolicy,
 										mcp: mcpReg.connection,
@@ -2406,7 +3212,16 @@ export class SwarmOS implements SwarmOsApi {
 			},
 		};
 
-		this.activeHandles.set(agentId, { handle, abort, workspace, deniedReadPaths: effectiveDeniedReadPaths, armEscalation });
+		this.activeHandles.set(agentId, {
+			handle,
+			abort,
+			lifecycleSignal,
+			workspace,
+			deniedReadPaths: effectiveDeniedReadPaths,
+			armEscalation,
+			isParked: false,
+			currentTurnParkedWaitMs: 0,
+		});
 		return handle;
 	}
 
@@ -2454,8 +3269,28 @@ export class SwarmOS implements SwarmOsApi {
 				now: Date.now(),
 			}).next;
 		}
+		this.currentRun = {
+			...this.currentRun,
+			spent: {
+				...this.currentRun.spent,
+				active_ms: this.activeElapsedMs(),
+				worker_compute_ms: this.totalWorkerActiveMs,
+				waited_ms: this.totalProviderWaitedMs,
+				provider_waited_ms: this.totalProviderWaitedMs,
+				parked_waited_ms: this.totalParkedWaitMs,
+			},
+			updatedAt: Date.now(),
+		};
 		this.bus.save("runs", this.currentRun);
-		this.bus.emit(this.runId, "run.finished", { status: outcome.status, reason: outcome.summary });
+		this.bus.emit(this.runId, "run.finished", {
+			status: outcome.status,
+			reason: outcome.summary,
+			activeMs: this.activeElapsedMs(),
+			workerComputeMs: this.totalWorkerActiveMs,
+			waitedMs: this.totalProviderWaitedMs,
+			providerWaitedMs: this.totalProviderWaitedMs,
+			parkedWaitedMs: this.totalParkedWaitMs,
+		});
 
 		const nomination = closedOut.nominatedFindingId !== undefined
 			? { nominatedFindingId: closedOut.nominatedFindingId, nominatedRevision: closedOut.nominatedRevision }
@@ -2468,14 +3303,11 @@ export class SwarmOS implements SwarmOsApi {
 		};
 	}
 
-	private clearWallBudgetTimers(): void {
-		switch (this.wallBudgetState.phase) {
+	private disposeBudgetClock(state: BudgetClockState, label: string): BudgetClockState {
+		switch (state.phase) {
 			case "active":
-				clearTimeout(this.wallBudgetState.reserveTimer);
-				clearTimeout(this.wallBudgetState.hardTimer);
-				break;
-			case "closeout_grace":
-				clearTimeout(this.wallBudgetState.graceTimer);
+				clearTimeout(state.reserveTimer);
+				clearTimeout(state.hardTimer);
 				break;
 			case "paused":
 			case "unbounded":
@@ -2483,9 +3315,18 @@ export class SwarmOS implements SwarmOsApi {
 			case "disposed":
 				break;
 			default:
-				assertNever(this.wallBudgetState, "Unhandled wallBudgetState");
+				assertNever(state, `Unhandled ${label}`);
 		}
-		this.wallBudgetState = { phase: "disposed" };
+		return { phase: "disposed" };
+	}
+
+	private clearWallBudgetTimers(): void {
+		this.wallBudgetState = this.disposeBudgetClock(this.wallBudgetState, "wallBudgetState");
+		this.activeBudgetState = this.disposeBudgetClock(this.activeBudgetState, "activeBudgetState");
+		if (this.closeoutGraceTimer) {
+			clearTimeout(this.closeoutGraceTimer);
+			this.closeoutGraceTimer = undefined;
+		}
 	}
 
 	async dispose(): Promise<void> {
@@ -2493,6 +3334,8 @@ export class SwarmOS implements SwarmOsApi {
 		this.lifecycle = { kind: "disposed" };
 		this.clearWallBudgetTimers();
 		this.unsubBestPointer();
+		this.unsubBoardInbox();
+		this.incomingWaiters.clear();
 		this.triggers.stop();
 		this.workAbort.abort();
 		this.closeoutAbort.abort();
@@ -2563,5 +3406,12 @@ export class SwarmOS implements SwarmOsApi {
 			},
 			agentId,
 		);
+
+		// CLI usage can arrive only when a turn ends. Preserve the full charge, cancel
+		// exploration work already in flight, and arm the closeout grace window for adjudication/merge/verification.
+		const tokenCap = this.currentRun.budget.tokens;
+		if (tokenCap !== undefined && tokenCap > 0 && (spent.tokens ?? 0) >= tokenCap && !this.workAbort.signal.aborted) {
+			this.enterCloseoutPhase(`Token budget reached (${spent.tokens} / ${tokenCap})`);
+		}
 	}
 }

@@ -3,7 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDecisionClientFromEnv } from "@one-piece/drivers";
 import { createMockAdapter } from "./adapters/mock.ts";
-import { createCliV2Router, createV2Adapter } from "./adapters/v2.ts";
+import { createCliV2Router, createRouterFromRunConfig, createV2Adapter } from "./adapters/v2.ts";
 import { runTaskCalibration } from "./calibration.ts";
 import type { BudgetMode, ControlRung, Scorecard } from "./contracts.ts";
 import {
@@ -80,8 +80,9 @@ async function main(): Promise<void> {
 				"  chaos                                Run the zero-token Real-OS chaos, concurrency & security red-team suite",
 				"  verify [--skip-typecheck] [--out <cert.json>]  Run full Harness Verification Gate & emit Health Certificate",
 				"  run --task <id> [--rungs solo,silent_bon,swarm] [--topology pull-refinery] [--topologies a,b] [--n 2] [--seeds 1..5]",
-				"      [--budget-tokens 120000] [--wall-ms 300000] [--budget-mode tokens|wall_clock] [--opt key=val]",
-				"      [--no-field-guide] [--no-semantic-repair] [--out <dir>] [--adapter mock:reference|mock:starter|v2] [--drivers codex,gemini,grok]",
+				"      [--budget-tokens 120000] [--wall-ms 300000] [--active-ms 300000] [--worker-timeout-ms 180000] [--budget-mode tokens|active_runtime|wall_clock] [--opt key=val]",
+				"      [--no-field-guide] [--no-semantic-repair] [--out <dir>] [--adapter mock:reference|mock:starter|v2]",
+				"      [--drivers codex,gemini,grok-acp[:model],grok-cli[:model]] [--deny-read <path> ...]",
 				"  correlate --dirs <dir1,dir2,...> [--out <report.md>]  Compute proxy-to-long-horizon rank correlations",
 				"  ledger <backfill|ingest|status> [--root <dir>] [--dir <campaignDir>] [--gen <id>] [--label <name>] [--ledger <db>] [--index]",
 				"  index [--ledger <db>] [--gen <id>] [--task <id>] [--only-suboptimal] [--probes a,b] [--no-jev] [--limit <N>] [--concurrency 4]",
@@ -184,6 +185,8 @@ async function main(): Promise<void> {
 		const budgetTokens = Number(parseFlag(rest, "--budget-tokens") ?? 120_000);
 		const wallMsRaw = parseFlag(rest, "--wall-ms");
 		const wallClockMs = wallMsRaw !== undefined ? Number(wallMsRaw) : undefined;
+		const activeMsRaw = parseFlag(rest, "--active-ms");
+		const activeRuntimeMs = activeMsRaw !== undefined ? Number(activeMsRaw) : undefined;
 		const budgetMode = (parseFlag(rest, "--budget-mode") ?? "tokens") as BudgetMode;
 		const adapterArg = parseFlag(rest, "--adapter") ?? "mock:starter";
 		const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -193,19 +196,25 @@ async function main(): Promise<void> {
 		const topology = parseFlag(rest, "--topology") ?? "pull-refinery";
 		const swarmTopologies = topologiesArg ? topologiesArg.split(",").map((s) => s.trim()).filter(Boolean) : [topology];
 		const driversArg = parseFlag(rest, "--drivers") ?? "codex";
+		const routerConfigPath = parseFlag(rest, "--router-config");
 		const explicitNoFieldGuide = rest.includes("--no-field-guide");
 		const explicitFieldGuide = rest.includes("--field-guide");
 		const enableFieldGuide = !explicitNoFieldGuide;
 		const enableSemanticRepair = !rest.includes("--no-semantic-repair");
 		const decisionArg = (parseFlag(rest, "--decision-model") ?? "none") as "jev" | "auto" | "none";
-		const concurrencyMode = (parseFlag(rest, "--concurrency") ?? "fixed") as "physics" | "fixed";
+		const concurrencyRaw = parseFlag(rest, "--concurrency");
+		const concurrencyMode = concurrencyRaw as "physics" | "fixed" | undefined;
 		const generationsRaw = parseFlag(rest, "--generations");
 		const generations = generationsRaw === "unbounded"
 			? ("unbounded" as const)
 			: generationsRaw !== undefined
 				? Number(generationsRaw)
 				: undefined;
-		const estimateBounds = rest.includes("--bound-analyst") ? true : undefined;
+		const estimateBounds = rest.includes("--no-bound-analyst")
+			? false
+			: rest.includes("--bound-analyst") || task.family === "scalar-optimization"
+				? true
+				: undefined;
 		const checkpointPolicy = (parseFlag(rest, "--checkpoint-policy") ?? "coalesce") as "coalesce" | "interactive";
 		const decisionClient = createDecisionClientFromEnv({ provider: decisionArg, cwd: REPO_ROOT });
 
@@ -229,7 +238,9 @@ async function main(): Promise<void> {
 		const adapter =
 			adapterArg === "v2"
 				? createV2Adapter({
-						router: createCliV2Router(driversArg.split(","), { concurrencyMode }),
+						router: routerConfigPath
+							? createRouterFromRunConfig(resolve(routerConfigPath), { concurrencyMode })
+							: createCliV2Router(driversArg.split(","), { concurrencyMode: concurrencyMode ?? "fixed" }),
 						task,
 						enableFieldGuide,
 						decisionClient,
@@ -250,9 +261,14 @@ async function main(): Promise<void> {
 			adapter,
 			arms,
 			seeds,
-			budget: { tokens: budgetTokens, ...(wallClockMs !== undefined ? { wallClockMs } : {}) },
+			budget: {
+				tokens: budgetTokens,
+				...(wallClockMs !== undefined ? { wallClockMs } : {}),
+				...(activeRuntimeMs !== undefined ? { activeRuntimeMs } : {}),
+			},
 			budgetMode,
 			taskOptions: parseOptions(rest),
+			deniedReadPaths: rest.flatMap((arg, i) => arg === "--deny-read" && rest[i + 1] ? [resolve(rest[i + 1]!)] : []),
 			outDir,
 			repoRoot: REPO_ROOT,
 			log: (line) => console.log(line),

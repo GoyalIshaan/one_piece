@@ -14,7 +14,15 @@ import type {
 	TaskStatus,
 } from "./types.ts";
 
-type RunEnded = { status: Exclude<Run["status"], "running">; reason: string };
+type RunEnded = {
+	status: Exclude<Run["status"], "running">;
+	reason: string;
+	activeMs?: number;
+	workerComputeMs?: number;
+	waitedMs?: number;
+	providerWaitedMs?: number;
+	parkedWaitedMs?: number;
+};
 
 export interface LifecycleEvents {
 	"run.started": { topology: string; goal: string };
@@ -35,7 +43,11 @@ export interface LifecycleEvents {
 		toolSig?: string;
 		diffSha?: string;
 		durationMs?: number;
+		execMs?: number;
 		waitedMs?: number;
+		providerWaitMs?: number;
+		parkedWaitMs?: number;
+		firstActivityMs?: number;
 		inputTokens?: number;
 		outputTokens?: number;
 		cachedTokens?: number;
@@ -75,11 +87,19 @@ export interface LifecycleEvents {
 		channel?: string;
 		authorAgentId: string;
 		authorHandle?: string;
+		toAgentIds?: string[];
+		mentions?: string[];
+		isDm?: boolean;
 		threadId?: string;
 		replyToId?: string;
 		quotedPostId?: string;
 		supersedes?: string;
 		labels?: Record<string, string>;
+	};
+	"board.delivered": {
+		postId: string;
+		recipientAgentId: string;
+		via: "mcp_piggyback" | "await_wakeup" | "native_steer";
 	};
 	"board.edited": { postId: string; authorAgentId: string; outdated?: boolean; outdatedReason?: string };
 	"board.outdated": { postId: string; actorAgentId: string; reason: string };
@@ -97,7 +117,17 @@ export interface LifecycleEvents {
 	"quota.cooldown": { driverId: string; until: number; reason: string };
 	"quota.drained": { driverId: string; reason: string };
 	"governor.scaled": { driverId: string; prevWindow: number; nextWindow: number; reason: string; freeMemMb: number; cpuLoadRatio: number };
-	"decision.evaluated": { purpose: string; provider: string; model: string; questionCount: number; inputTokens: number; latencyMs: number };
+	"decision.evaluated": {
+		purpose: string;
+		provider: string;
+		model: string;
+		questionCount: number;
+		inputTokens: number;
+		latencyMs: number;
+		choice?: string;
+		confidence?: number;
+		probabilities?: Record<string, number>;
+	};
 	"board.promoted": {
 		postId: string;
 		novelty?: number;
@@ -183,6 +213,8 @@ export interface LifecycleEvents {
 		status: string;
 		bestScore?: number;
 		branch?: string;
+		nominatedFindingId?: string;
+		nominatedRevision?: number;
 	};
 	"phase.changed": { from?: string; to: string; reason: string };
 	"budget.charged": {

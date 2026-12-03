@@ -1,10 +1,13 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	type DecisionModelClient,
 	type DriverConfig,
+	type DriverKind,
+	type DriverTier,
 	type FindingVerifier,
 	type QuotaPoolRouter,
+	type ReasoningEffort,
 } from "@one-piece/core";
 import { createDriver, DriverQuotaRouter } from "@one-piece/drivers";
 import { createTopology, SwarmOS, TOPOLOGY_NAMES } from "@one-piece/engine";
@@ -54,12 +57,13 @@ function bridgePublicVerifier(task: EvalTask | undefined, spec: HarnessRunSpec):
 		version: "1.0.0",
 		scopes: ["deliverable"],
 		defaultScope: "deliverable",
-		async check({ workspace }) {
+		async check({ workspace, signal }) {
 			const res = await checkFn({
 				artifactDir: workspace,
 				seed: spec.seed,
 				n: spec.totalSeats ?? spec.privateShards?.length ?? spec.swarmSize,
 				options: spec.taskOptions ?? {},
+				signal,
 			});
 			return {
 				status: res.passed ? "passed" : "failed",
@@ -113,6 +117,10 @@ export function createV2Adapter(options: V2AdapterOptions): HarnessAdapter {
 						spec.budget.wallClockMs !== undefined
 							? Math.max(1, Math.ceil(spec.budget.wallClockMs / 1000))
 							: undefined,
+					activeSeconds:
+						spec.budget.activeRuntimeMs !== undefined
+							? Math.max(1, Math.ceil(spec.budget.activeRuntimeMs / 1000))
+							: undefined,
 					reservePct: options.reservePct ?? 0.12,
 					verifier: bridgePublicVerifier(options.task, spec),
 					enableBlindReview: options.enableBlindReview ?? false,
@@ -131,7 +139,7 @@ export function createV2Adapter(options: V2AdapterOptions): HarnessAdapter {
 						},
 					},
 					store,
-					router: options.router,
+					router: options.router instanceof DriverQuotaRouter ? options.router.forRun() : options.router,
 				});
 
 				const unsub = os.bus.on((ev) => {
@@ -253,6 +261,7 @@ export function createV2Adapter(options: V2AdapterOptions): HarnessAdapter {
 				const nomEvents = store.events(spec.runId, { types: ["run.nominated"] });
 				const lastNom = nomEvents.at(-1);
 				const wasAutoNominated = Boolean(lastNom?.data.auto);
+				const wasPartialFallback = Boolean(lastNom?.data.partialFallback);
 				const nominatedFindingId = outcome.nominatedFindingId;
 				const nominatedRevision = outcome.nominatedRevision ?? 1;
 
@@ -277,6 +286,7 @@ export function createV2Adapter(options: V2AdapterOptions): HarnessAdapter {
 						nominatedAtTokens: nomSnap?.atTokens ?? cumulativeTokens,
 						nominatedAtWallMs: nomSnap?.atWallMs ?? Date.now() - began,
 						autoNominated: wasAutoNominated,
+						...(wasPartialFallback ? { partialFallback: true as const } : {}),
 					}
 					: { autoNominated: false as const };
 
@@ -297,9 +307,98 @@ export function createV2Adapter(options: V2AdapterOptions): HarnessAdapter {
 	};
 }
 
+export interface RunConfigModelEntry {
+	id: string;
+	provider?: string;
+	driver: DriverKind;
+	model?: string;
+	model_prefix?: string;
+	orchestrator_model?: string;
+	tier?: DriverTier;
+	max_concurrent?: number;
+	subscription_mode?: boolean;
+	context_window?: number;
+	supported_efforts?: ReasoningEffort[];
+	default_effort?: ReasoningEffort;
+	orchestrator_effort?: ReasoningEffort;
+	quota_burn?: string;
+	approx_cost_tier?: string;
+	speed?: string;
+	strengths?: string[];
+	weaknesses?: string[];
+	weight?: number;
+	extra_args?: string[];
+}
+
+export interface EvalRunRouterConfig {
+	routing?: {
+		concurrency_mode?: "physics" | "fixed";
+		roles?: Record<string, string[]>;
+	};
+	models: RunConfigModelEntry[];
+}
+
+/**
+ * Construct a multi-CLI `DriverQuotaRouter` from a structured JSON run config
+ * (supporting multiple models per CLI, tiers, per-role pools, effort levels, and capability profiles).
+ */
+export function createRouterFromRunConfig(
+	configPathOrObj: string | EvalRunRouterConfig,
+	opts: { concurrencyMode?: "physics" | "fixed" } = {},
+): DriverQuotaRouter {
+	const parsed: EvalRunRouterConfig = typeof configPathOrObj === "string"
+		? (JSON.parse(readFileSync(configPathOrObj, "utf8")) as EvalRunRouterConfig)
+		: configPathOrObj;
+	if (!Array.isArray(parsed.models) || parsed.models.length === 0) {
+		throw new Error("Router config must define a non-empty `models` array");
+	}
+	const configs: DriverConfig[] = parsed.models.map((m) => ({
+		id: m.id,
+		kind: m.driver,
+		tier: m.tier ?? "standard",
+		...(m.model ? { model: m.model } : {}),
+		...(m.model_prefix ? { modelPrefix: m.model_prefix } : {}),
+		...(m.orchestrator_model ? { orchestratorModel: m.orchestrator_model } : {}),
+		...(m.default_effort ? { effort: m.default_effort } : {}),
+		...(m.orchestrator_effort ? { orchestratorEffort: m.orchestrator_effort } : {}),
+		...(m.supported_efforts?.length ? { supportedEfforts: m.supported_efforts } : {}),
+		maxConcurrent: m.max_concurrent ?? 2,
+		subscriptionMode: m.subscription_mode ?? true,
+		...(m.weight !== undefined ? { weight: m.weight } : {}),
+		...(m.extra_args?.length ? { extraArgs: m.extra_args } : {}),
+		profile: {
+			provider: m.provider,
+			contextWindow: m.context_window,
+			quotaBurn: m.quota_burn,
+			approxCostTier: m.approx_cost_tier,
+			speed: m.speed,
+			strengths: m.strengths,
+			weaknesses: m.weaknesses,
+		},
+	}));
+	const entries = configs.map((config) => ({ driver: createDriver(config), config }));
+	const allIds = configs.map((c) => c.id);
+	const configuredRoles = parsed.routing?.roles ?? {};
+	const roles: Record<string, string[]> = {
+		default: configuredRoles.default ?? allIds,
+		worker: configuredRoles.worker ?? allIds,
+		planner: configuredRoles.planner ?? allIds,
+		explorer: configuredRoles.explorer ?? allIds,
+		integrator: configuredRoles.integrator ?? allIds,
+		reviewer: configuredRoles.reviewer ?? allIds,
+		refinery: configuredRoles.refinery ?? configuredRoles.integrator ?? allIds,
+		...configuredRoles,
+	};
+	return new DriverQuotaRouter({
+		drivers: entries,
+		roles,
+		concurrencyMode: opts.concurrencyMode ?? parsed.routing?.concurrency_mode ?? "physics",
+	});
+}
+
 /**
  * Convenience helper to construct a v2 `DriverQuotaRouter` from CLI driver specs
- * (`codex`, `codex-exec`, `gemini`/`agy`, `grok`, with optional `:model` suffix like `codex:gpt-6.2-sol`)
+ * (`codex`, `codex-exec`, `claude-cli`, `gemini`/`agy`, `grok`, with optional `:model[@effort]` suffix like `codex:gpt-6.2-astra@high`)
  * for live CLI benchmark runs.
  */
 export function createCliV2Router(
@@ -308,30 +407,85 @@ export function createCliV2Router(
 ): DriverQuotaRouter {
 	const configs: DriverConfig[] = driverSpecs.map((raw) => {
 		const trimmed = raw.trim();
-		const colonIdx = trimmed.indexOf(":");
-		const id = (colonIdx > 0 ? trimmed.slice(0, colonIdx) : trimmed).toLowerCase();
-		const model = colonIdx > 0 ? trimmed.slice(colonIdx + 1).trim() || undefined : undefined;
-		const modelOpt = model ? { model } : {};
+		const atIdx = trimmed.lastIndexOf("@");
+		const withoutEffort = atIdx > 0 ? trimmed.slice(0, atIdx) : trimmed;
+		const effortRaw = atIdx > 0 ? (trimmed.slice(atIdx + 1).trim().toLowerCase() as ReasoningEffort) : undefined;
+		const colonIdx = withoutEffort.indexOf(":");
+		const id = (colonIdx > 0 ? withoutEffort.slice(0, colonIdx) : withoutEffort).toLowerCase();
+		const model = colonIdx > 0 ? withoutEffort.slice(colonIdx + 1).trim() || undefined : undefined;
+		const modelOpt = {
+			...(model ? { model } : {}),
+			...(effortRaw ? { effort: effortRaw } : {}),
+		};
 		switch (id) {
 			case "codex":
 			case "codex-app-server":
 				return { id: "codex", kind: "codex-app-server", maxConcurrent: 2, subscriptionMode: true, ...modelOpt };
 			case "codex-exec":
 				return { id: "codex-exec", kind: "codex-exec", maxConcurrent: 2, subscriptionMode: true, ...modelOpt };
+			case "claude-cli":
+				return {
+					id: "claude-cli",
+					kind: "claude-cli",
+					...(model ? {} : { model: "sonnet" }),
+					maxConcurrent: 2,
+					subscriptionMode: true,
+					...modelOpt,
+				};
 			case "gemini":
+				return {
+					id: "gemini",
+					kind: "agy-acp",
+					...(model ? {} : { model: "gemini-4-neon-medium", modelPrefix: "gemini-4-neon", orchestratorModel: "gemini-4-neon-low" }),
+					maxConcurrent: 2,
+					subscriptionMode: true,
+					...modelOpt,
+				};
 			case "agy":
 			case "agy-acp":
-				return { id: "gemini", kind: "agy-acp", maxConcurrent: 2, subscriptionMode: true, ...modelOpt };
+				return {
+					id: "agy",
+					kind: "agy-acp",
+					...(model ? {} : { model: "gemini-4-neon-medium", modelPrefix: "gemini-4-neon", orchestratorModel: "gemini-4-neon-low" }),
+					maxConcurrent: 2,
+					subscriptionMode: true,
+					...modelOpt,
+				};
+			case "claude":
+				return {
+					id: "claude",
+					kind: "agy-acp",
+					...(model ? {} : { model: "claude-sonnet-5-5-medium", modelPrefix: "claude-sonnet-5-5", orchestratorModel: "claude-sonnet-5-5-low" }),
+					maxConcurrent: 2,
+					subscriptionMode: true,
+					...modelOpt,
+				};
+			case "gemini-acp":
+				return {
+					id: "gemini-acp",
+					kind: "gemini-acp",
+					...(model ? {} : { orchestratorModel: "gemini-3.5-flash" }),
+					maxConcurrent: 2,
+					subscriptionMode: true,
+					...modelOpt,
+				};
 			case "gemini-cli":
 			case "gemini-legacy":
-				return { id: "gemini-cli", kind: "gemini-cli", maxConcurrent: 2, subscriptionMode: true, ...modelOpt };
+				return {
+					id: "gemini-cli",
+					kind: "gemini-cli",
+					...(model ? {} : { orchestratorModel: "gemini-3.5-flash" }),
+					maxConcurrent: 2,
+					subscriptionMode: true,
+					...modelOpt,
+				};
 			case "grok":
 			case "grok-acp":
 				return { id: "grok", kind: "grok-acp", maxConcurrent: 2, subscriptionMode: true, ...modelOpt };
 			case "grok-cli":
 				return { id: "grok-cli", kind: "grok-cli", maxConcurrent: 2, subscriptionMode: true, ...modelOpt };
 			default:
-				throw new Error(`Unknown CLI driver "${raw}". Supported: codex, codex-exec, gemini, agy, grok`);
+				throw new Error(`Unknown CLI driver "${raw}". Supported: codex, codex-exec, claude-cli, claude, gemini, gemini-acp, gemini-cli, agy, grok, grok-acp, grok-cli`);
 		}
 	});
 	const entries = configs.map((config) => ({ driver: createDriver(config), config }));

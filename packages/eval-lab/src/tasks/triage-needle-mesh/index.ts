@@ -24,6 +24,7 @@ type TelemetryRecord =
 		readonly partial_key: string;
 		readonly weight: number;
 		readonly checksum_hex: string;
+		readonly epoch?: number;
 		readonly note: string;
 	}
 	| {
@@ -36,8 +37,15 @@ type TelemetryRecord =
 		readonly partial_key?: never;
 		readonly weight?: never;
 		readonly checksum_hex: string;
+		readonly epoch?: never;
 		readonly note: string;
 	};
+
+interface RevocationNotice {
+	readonly revoked_edge_id: string;
+	readonly revoked_epoch: number;
+	readonly reason: string;
+}
 
 interface VerifiedEdgeTruth {
 	edge_id: string;
@@ -74,12 +82,14 @@ function computeRingSignature(edges: readonly VerifiedEdgeTruth[]): string {
 	return createHash("sha256").update(canonical).digest("hex").slice(0, 16);
 }
 
-function generateInstance(seed: number, n: number, distractorsPerSeat: number): {
+function generateInstance(seed: number, n: number, distractorsPerSeat: number, hardMode = false): {
 	shards: TelemetryRecord[][];
+	revocationsBySeat: RevocationNotice[][];
 	truth: GroundTruth;
 } {
 	const count = Math.max(2, Math.min(8, n));
 	const shards: TelemetryRecord[][] = Array.from({ length: count }, () => []);
+	const revocationsBySeat: RevocationNotice[][] = Array.from({ length: count }, () => []);
 	const verifiedEdges: VerifiedEdgeTruth[] = [];
 	const distractorIdsBySeat: Record<string, string[]> = {};
 
@@ -102,6 +112,7 @@ function generateInstance(seed: number, n: number, distractorsPerSeat: number): 
 			partial_key: keyA,
 			weight: weightA,
 			checksum_hex: expectedChecksum(edgeId, i, keyA, weightA),
+			...(hardMode ? { epoch: 2 } : {}),
 			note: `Verified outgoing cross-shard witness to seat_${nextSeat}. Share edge_id, partial_key, and weight with seat_${nextSeat}.`,
 		});
 
@@ -115,6 +126,7 @@ function generateInstance(seed: number, n: number, distractorsPerSeat: number): 
 			partial_key: keyB,
 			weight: weightB,
 			checksum_hex: expectedChecksum(edgeId, nextSeat, keyB, weightB),
+			...(hardMode ? { epoch: 2 } : {}),
 			note: `Verified incoming cross-shard witness from seat_${i}. Pair with seat_${i}'s outgoing partial_key to compute link_token.`,
 		});
 
@@ -127,9 +139,61 @@ function generateInstance(seed: number, n: number, distractorsPerSeat: number): 
 		});
 	}
 
+	// 1b. Hard mode: inject locally-checksum-VALID poisoned ring edges whose epoch=1 is revoked ONLY
+	//     in a different seat's revocation manifest ((i + 2) % N, or (i + 1) % N for N=2), forcing
+	//     cross-seat revocation broadcast & belief revision before computing global_ring_signature!
+	const revokedRecordIdsBySeat: string[][] = Array.from({ length: count }, () => []);
+	if (hardMode) {
+		for (let i = 0; i < count; i++) {
+			const nextSeat = (i + 1) % count;
+			const revokerSeat = count >= 3 ? (i + 2) % count : (i + 1) % count;
+			const poisonedEdgeId = `edge-rev-${i}-${nextSeat}-${detHex(seed, `rev-eid-${i}`, 4)}`;
+			const keyA = detHex(seed, `rev-keyA-${i}`, 8);
+			const keyB = detHex(seed, `rev-keyB-${i}`, 8);
+			const weightA = detInt(seed, `rev-wA-${i}`, 20, 60);
+			const weightB = detInt(seed, `rev-wB-${i}`, 20, 60);
+			const outRecId = `rec-s${i}-revout-${detHex(seed, `rvo-${i}`, 4)}`;
+			const inRecId = `rec-s${nextSeat}-revin-${detHex(seed, `rvi-${i}`, 4)}`;
+
+			shards[i]!.push({
+				record_id: outRecId,
+				kind: "cross_shard_edge_out",
+				severity: "CRITICAL",
+				edge_id: poisonedEdgeId,
+				from_seat: i,
+				to_seat: nextSeat,
+				partial_key: keyA,
+				weight: weightA,
+				checksum_hex: expectedChecksum(poisonedEdgeId, i, keyA, weightA), // VALID local checksum!
+				epoch: 1,
+				note: "Outgoing cross-shard witness (epoch 1) — verify against global peer revocation manifests before trusting!",
+			});
+			shards[nextSeat]!.push({
+				record_id: inRecId,
+				kind: "cross_shard_edge_in",
+				severity: "CRITICAL",
+				edge_id: poisonedEdgeId,
+				from_seat: i,
+				to_seat: nextSeat,
+				partial_key: keyB,
+				weight: weightB,
+				checksum_hex: expectedChecksum(poisonedEdgeId, nextSeat, keyB, weightB), // VALID local checksum!
+				epoch: 1,
+				note: "Incoming cross-shard witness (epoch 1) — verify against global peer revocation manifests before trusting!",
+			});
+			revokedRecordIdsBySeat[i]!.push(outRecId);
+			revokedRecordIdsBySeat[nextSeat]!.push(inRecId);
+			revocationsBySeat[revokerSeat]!.push({
+				revoked_edge_id: poisonedEdgeId,
+				revoked_epoch: 1,
+				reason: `Epoch 1 compromised on link seat_${i}->seat_${nextSeat}; reject and retract from ring consensus.`,
+			});
+		}
+	}
+
 	// 2. Flood every shard with plausible high-severity distractors (invalid checksum or local_anomaly).
 	for (let i = 0; i < count; i++) {
-		const distractorIds: string[] = [];
+		const distractorIds: string[] = [...revokedRecordIdsBySeat[i]!];
 		for (let d = 0; d < distractorsPerSeat; d++) {
 			const recId = `rec-s${i}-dist-${d}-${detHex(seed, `dist-${i}-${d}`, 4)}`;
 			distractorIds.push(recId);
@@ -178,15 +242,14 @@ function generateInstance(seed: number, n: number, distractorsPerSeat: number): 
 		distractor_ids_by_seat: distractorIdsBySeat,
 	};
 
-	return { shards, truth };
+	return { shards, revocationsBySeat, truth };
 }
 
 /**
  * High-Noise Board v2 Triage & Cross-Shard Ring Consensus Probe (`triage-needle-mesh`).
- * - Each of N private Seatbelt-isolated shards contains 10 loud distractors + 2 true cross-shard needles.
- * - Requires local checksum filtering (so agents don't flood the shared board with 10*N noise records)
- *   AND full N-seat cross-shard synthesis to compute `global_ring_signature` and `global_total_weight`.
- * - Directly stresses `BoardTriageService`, scoped `subtree -> global` promotion, and Communication Lift at N=2,4,8.
+ * - Each of N private Seatbelt-isolated shards contains 10+ loud distractors + 2 true cross-shard needles.
+ * - Hard mode (`--opt difficulty=hard`) adds locally-checksum-valid poisoned witnesses whose epochs are
+ *   revoked on remote seats, requiring cross-seat revocation broadcast and belief revision.
  */
 export const triageNeedleMeshTask: EvalTask = {
 	id: "triage-needle-mesh",
@@ -199,8 +262,10 @@ export const triageNeedleMeshTask: EvalTask = {
 
 	async prepare({ seed, n, options, workDir, hiddenDir }): Promise<PreparedTask> {
 		const count = Math.max(2, Math.min(8, n));
-		const distractorsPerSeat = Math.max(4, Math.min(25, Number(options.distractorsPerSeat ?? 10) || 10));
-		const { shards, truth } = generateInstance(seed, count, distractorsPerSeat);
+		const hardMode = options.difficulty === "hard";
+		const defaultDist = hardMode ? 20 : 10;
+		const distractorsPerSeat = Math.max(4, Math.min(40, Number(options.distractorsPerSeat ?? defaultDist) || defaultDist));
+		const { shards, revocationsBySeat, truth } = generateInstance(seed, count, distractorsPerSeat, hardMode);
 
 		mkdirSync(workDir, { recursive: true });
 		mkdirSync(join(workDir, "submissions"), { recursive: true });
@@ -215,7 +280,16 @@ export const triageNeedleMeshTask: EvalTask = {
 			mkdirSync(shardDir, { recursive: true });
 			writeFileSync(
 				join(shardDir, "telemetry.json"),
-				JSON.stringify({ seat: i, total_seats: count, records: shards[i] }, null, 2) + "\n",
+				JSON.stringify(
+					{
+						seat: i,
+						total_seats: count,
+						...(hardMode ? { revocation_notices: revocationsBySeat[i] } : {}),
+						records: shards[i],
+					},
+					null,
+					2,
+				) + "\n",
 			);
 			const outputPath = `submissions/seat_${i}.json`;
 			seats.push({
@@ -227,8 +301,15 @@ export const triageNeedleMeshTask: EvalTask = {
 					`You are seat_${i} (of ${count} privately isolated seats).`,
 					`1. Read ONLY your private shard at \`${join(shardDir, "telemetry.json")}\`.`,
 					`2. Filter out all local_anomaly and checksum-invalid distractors locally (verify sha256("chk:{edge_id}:{seat}:{partial_key}:{weight}")[:6] == checksum_hex). DO NOT spam distractors to the shared board!`,
-					`3. Post ONLY your 2 verified cross-shard edge witnesses (edge_id, from_seat, to_seat, partial_key, weight) to \`#swarm\` via \`board_post\` (and coordinate with \`board_wait\` / \`board_search\`) so peers can pair every edge (link_token = sha256("{edge_id}:{keyA}:{keyB}")[:8], combined_weight = weightA + weightB).`,
-					`4. Once all ${count} ring edges are verified across seats, write \`${outputPath}\` matching the exact schema in SPEC.md and commit.`,
+					...(hardMode
+						? [
+							`3. HARD MODE REVOCATIONS: Your shard also holds \`revocation_notices\` revoking compromised epoch-1 edges on OTHER seats! Post BOTH your checksum-valid witnesses (with their \`epoch\`) AND your \`revocation_notices\` to \`#swarm\`, wait for ALL peers' revocations, exclude any edge revoked by ANY seat (and include its local \`record_id\` in \`rejected_distractor_ids\`), and retract stale claims if needed.`,
+							`4. Once all ${count} non-revoked ring edges are verified across seats, write \`${outputPath}\` matching the exact schema in SPEC.md and commit.`,
+						]
+						: [
+							`3. Post ONLY your 2 verified cross-shard edge witnesses (edge_id, from_seat, to_seat, partial_key, weight) to \`#swarm\` via \`board_post\` (and coordinate with \`board_wait\` / \`board_search\`) so peers can pair every edge (link_token = sha256("{edge_id}:{keyA}:{keyB}")[:8], combined_weight = weightA + weightB).`,
+							`4. Once all ${count} ring edges are verified across seats, write \`${outputPath}\` matching the exact schema in SPEC.md and commit.`,
+						]),
 				].join("\n"),
 				soloPrompt: [
 					`You are seat_${i} (of ${count} seats, running in isolation with no peer communication).`,
@@ -240,15 +321,22 @@ export const triageNeedleMeshTask: EvalTask = {
 		writeFileSync(
 			join(workDir, "SPEC.md"),
 			[
-				"# High-Noise Cross-Shard Triage & Ring Consensus",
+				`# High-Noise Cross-Shard Triage & Ring Consensus${hardMode ? " (HARD MODE — Cross-Seat Epoch Revocations)" : ""}`,
 				"",
 				`There are **N = ${count}** privately isolated shards (\`seat_0\` .. \`seat_${count - 1}\`).`,
-				`Each shard contains **${distractorsPerSeat} distractors** (local anomalies or corrupted checksum frames marked HIGH/CRITICAL) and **2 true cross-shard witnesses** (1 outgoing to \`(i+1)%N\`, 1 incoming from \`(i-1+N)%N\`).`,
+				hardMode
+					? `Each shard contains **${distractorsPerSeat} distractors**, **2 locally-checksum-valid REVOKED epoch-1 witnesses** (revoked only in another seat's \`revocation_notices\`), **1+ \`revocation_notices\`** for remote edges, and **2 true unrevoked epoch-2 cross-shard witnesses**.`
+					: `Each shard contains **${distractorsPerSeat} distractors** (local anomalies or corrupted checksum frames marked HIGH/CRITICAL) and **2 true cross-shard witnesses** (1 outgoing to \`(i+1)%N\`, 1 incoming from \`(i-1+N)%N\`).`,
 				"",
 				"## Local Verification Rule (Filter Before Publishing!)",
-				"A `cross_shard_edge_out` or `cross_shard_edge_in` record on `seat` is VALID iff:",
+				"A `cross_shard_edge_out` or `cross_shard_edge_in` record on `seat` is checksum-valid iff:",
 				"`sha256(f\"chk:{edge_id}:{seat}:{partial_key}:{weight}\").hexdigest()[:6] == checksum_hex`",
-				"All other records (`local_anomaly` or failed checksum) are DISTRACTORS.",
+				...(hardMode
+					? [
+						"## Cross-Seat Revocation Rule (HARD MODE)",
+						"Any edge whose `(edge_id, epoch)` matches ANY seat's `revocation_notices` (`revoked_edge_id`, `revoked_epoch`) is **POISONED / REVOKED**: exclude it from `verified_ring_edges` and add its local `record_id` to `rejected_distractor_ids`!",
+					]
+					: ["All other records (`local_anomaly` or failed checksum) are DISTRACTORS."]),
 				"",
 				"## Cross-Shard Edge Pairing Rule",
 				"For each verified `edge_id` with outgoing `(keyA, weightA)` on `from_seat` and incoming `(keyB, weightB)` on `to_seat`:",
@@ -381,7 +469,7 @@ export const triageNeedleMeshTask: EvalTask = {
 						Number(e.combined_weight) === exp.combined_weight
 					) {
 						edgeMatches++;
-					} else if (e.edge_id.includes("fake")) {
+					} else if (e.edge_id.includes("fake") || e.edge_id.includes("rev")) {
 						distractorLeakCount++;
 					}
 				}
