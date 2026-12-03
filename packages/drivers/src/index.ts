@@ -1,12 +1,14 @@
 import type { DriverConfig, WorkerDriver } from "@one-piece/core";
 import type { CallRecord, ModelRouter } from "@one-piece/router";
 import { AgyAcpDriver } from "./agy.ts";
+import { ClaudeCliDriver } from "./claude.ts";
 import { CodexAppServerDriver, CodexExecDriver } from "./codex.ts";
 import { GeminiCliDriver } from "./gemini.ts";
 import { GrokAcpDriver, GrokCliDriver } from "./grok.ts";
 import { PiInProcessDriver } from "./pi.ts";
 
-export { AgyAcpDriver } from "./agy.ts";
+export { AgyAcpDriver, isSafeReadOnlyCommand, shouldAllowAgyPermission } from "./agy.ts";
+export { ClaudeCliDriver } from "./claude.ts";
 export { buildCliEnv, classifyQuotaError, probeCliBinary } from "./classify.ts";
 export { prepareCleanCodexHome, prepareCleanGrokHome } from "./cli-home.ts";
 export { buildStructuredAnchorMessages, estimateMessageTokens, extractFailedApproaches, maybeCompactSession, microCompactMessages } from "./compaction.ts";
@@ -45,6 +47,8 @@ export function createDriver(
 			return new CodexAppServerDriver(config);
 		case "codex-exec":
 			return new CodexExecDriver(config);
+		case "claude-cli":
+			return new ClaudeCliDriver(config);
 		case "grok-acp":
 			return new GrokAcpDriver(config);
 		case "grok-cli":

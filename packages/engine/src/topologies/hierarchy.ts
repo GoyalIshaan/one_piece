@@ -1,9 +1,10 @@
 import type { JsonSchema, SwarmOsApi, TopologyOutcome, TopologyPlugin } from "@one-piece/core";
+import { IntegrationPipeline } from "../integration.ts";
 
 export interface HierarchyTopologyOptions {
 	maxWorkers?: number;
 	maxWorkerTurns?: number;
-	/** Allow the Planner to recursively spawn additional Planners/Workers dynamically (default false for classic 1-level hierarchy). */
+	/** Allow the Planner to recursively spawn additional Planners/Workers dynamically (default true). */
 	recursive?: boolean;
 }
 
@@ -32,7 +33,7 @@ interface PlanSubtask {
 	description: string;
 }
 
-function parsePlan(text: string, fallbackGoal: string, maxWorkers: number): PlanSubtask[] {
+function extractPlan(text: string, maxWorkers: number): PlanSubtask[] | undefined {
 	const match = /\{[\s\S]*\}/.exec(text);
 	if (match) {
 		try {
@@ -47,7 +48,11 @@ function parsePlan(text: string, fallbackGoal: string, maxWorkers: number): Plan
 			// Fall back to single subtask.
 		}
 	}
-	return [{ title: "Execute goal", description: fallbackGoal }];
+	return undefined;
+}
+
+function parsePlan(text: string, fallbackGoal: string, maxWorkers: number): PlanSubtask[] {
+	return extractPlan(text, maxWorkers) ?? [{ title: "Execute goal", description: fallbackGoal }];
 }
 
 /**
@@ -64,14 +69,20 @@ export function hierarchyTopology(opts: HierarchyTopologyOptions = {}): Topology
 	return {
 		name: "hierarchy",
 		description: "Lean Planner decomposes goal (with optional recursive sub-topologies) -> parallel leaf workers -> single-writer Integrator.",
-		async run(os: SwarmOsApi, { goal, rubric, signal }): Promise<TopologyOutcome> {
+		async run(os: SwarmOsApi, { goal, rubric, signal, closeoutSignal }): Promise<TopologyOutcome> {
 			if ((await os.waitIfPaused?.(signal)) === "coalescing") {
 				return { status: "stopped", summary: "Hierarchy coalesced before planning." };
 			}
-			// Phase 1: Lean Planning
+			const preExistingAgentIds = new Set(os.store.list("agents", { runId: os.runId }).map((a) => a.id));
+			const baseDepth = os.depth ?? 0;
+			const plannerSubtree = os.subtreeId ? `${os.subtreeId}/hierarchy-planner` : "hierarchy-planner";
+
+			// Phase 1: Lean Planning (with optional recursive sub-agents / sub-topologies)
 			os.bus.emit(os.runId, "phase.changed", { to: "plan", reason: "Decomposing goal into subtasks" });
 			const planner = await os.spawnWorker({
 				role: "planner",
+				subtreeId: plannerSubtree,
+				depth: baseDepth,
 				readOnly: !recursive,
 				canSpawn: recursive,
 				requireOutputSchema: !recursive,
@@ -79,6 +90,8 @@ export function hierarchyTopology(opts: HierarchyTopologyOptions = {}): Topology
 				toolScope: {
 					board: "read-write",
 					defaultChannel: "swarm",
+					defaultPostVisibility: "global",
+					subtreeId: plannerSubtree,
 					artifacts: true,
 					findings: false,
 					tasks: false,
@@ -91,18 +104,66 @@ export function hierarchyTopology(opts: HierarchyTopologyOptions = {}): Topology
 				},
 				systemPrompt: [
 					"You are a concise engineering lead. Decompose the goal into disjoint, testable subtasks and share cross-cutting insights on `#swarm` via `board_post`.",
-					recursive ? "You may also call `spawn_topology` or `spawn_agents` for complex subproblems, or return a JSON subtask plan directly." : "",
+					recursive ? "You may also call `spawn_topology` or `spawn_agents` + `await_agents` for complex subproblems, or return a JSON subtask plan directly." : "",
 					'Respond with JSON: {"subtasks":[{"title":"...","description":"..."}]}',
 				].filter(Boolean).join("\n"),
 			});
 
 			let subtasks: PlanSubtask[];
+			let plannerSummary = "";
+			const plannerDescendantBranches: Array<{
+				handle: string;
+				branch: string;
+				agentId: string;
+				driverId: string;
+				summary: string;
+				findingId?: string;
+				bestScore?: number;
+				accepted: number;
+			}> = [];
 			try {
 				const planRes = await planner.runTurn(
 					`Goal: ${goal}\n${rubric ? `Rubric: ${rubric}\n` : ""}Produce up to ${maxWorkers} disjoint subtasks with clear file boundaries.`,
-					{ signal, outputSchema: PLAN_SCHEMA },
+					{ signal, ...(recursive ? {} : { outputSchema: PLAN_SCHEMA }) },
 				);
-				subtasks = parsePlan(planRes.finalText, goal, maxWorkers);
+				plannerSummary = planRes.finalText.slice(0, 800);
+				if (recursive) {
+					os.worktrees.commitWip(planner.workspace, "one-piece(hierarchy-planner)");
+					const allFindings = os.store.list("findings", { runId: os.runId });
+					const seenBranches = new Set<string>();
+					for (const ag of os.store.list("agents", { runId: os.runId })) {
+						if (preExistingAgentIds.has(ag.id) || !ag.branch || seenBranches.has(ag.branch)) continue;
+						if (ag.role === "integrator" || ag.role === "reviewer" || ag.role === "explorer") continue;
+						if (ag.subtreeId && ag.subtreeId !== plannerSubtree && !ag.subtreeId.startsWith(`${plannerSubtree}/`)) continue;
+						const headSha = ag.workspace ? os.worktrees.headSha(ag.workspace) : undefined;
+						const hasDiff = headSha
+							? headSha !== os.worktrees.baseSha
+							: Boolean(os.worktrees.diffRefs?.(os.worktrees.baseSha, ag.branch, { maxChars: 64 }).trim());
+						if (!hasDiff) continue;
+						seenBranches.add(ag.branch);
+						const agFindings = allFindings.filter((f) => f.authorAgentId === ag.id);
+						const bestScore = agFindings.reduce((m, f) => Math.max(m, f.score ?? f.confidence ?? 0), -Infinity);
+						const accepted = agFindings.some((f) => f.status === "accepted") ? 1 : 0;
+						plannerDescendantBranches.push({
+							handle: ag.handle,
+							branch: ag.branch,
+							agentId: ag.id,
+							driverId: ag.driverId,
+							summary: ag.summary?.slice(0, 800) ?? "",
+							findingId: agFindings[0]?.id,
+							bestScore: Number.isFinite(bestScore) ? bestScore : undefined,
+							accepted,
+						});
+					}
+				}
+				const extracted = extractPlan(planRes.finalText, maxWorkers);
+				if (extracted) {
+					subtasks = extracted;
+				} else if (recursive && plannerDescendantBranches.length > 0) {
+					subtasks = [];
+				} else {
+					subtasks = parsePlan(planRes.finalText, goal, maxWorkers);
+				}
 			} finally {
 				await planner.close();
 			}
@@ -115,7 +176,9 @@ export function hierarchyTopology(opts: HierarchyTopologyOptions = {}): Topology
 			if ((await os.waitIfPaused?.(signal)) === "coalescing") {
 				return { status: "stopped", summary: "Hierarchy coalesced before worker execution." };
 			}
-			os.bus.emit(os.runId, "phase.changed", { from: "plan", to: "execute", reason: `Dispatching ${createdTasks.length} bounded leaf workers` });
+			if (createdTasks.length > 0) {
+				os.bus.emit(os.runId, "phase.changed", { from: "plan", to: "execute", reason: `Dispatching ${createdTasks.length} bounded leaf workers` });
+			}
 			const workerResults = await Promise.all(
 				createdTasks.map(async (task) => {
 					if (os.isInCloseoutReserve() || signal.aborted) {
@@ -178,11 +241,48 @@ export function hierarchyTopology(opts: HierarchyTopologyOptions = {}): Topology
 				}),
 			);
 
-			// Phase 3: Single-Writer Integration (when multiple subtasks ran)
+			// Phase 3: Single-Writer Integration (when multiple subtasks/branches ran, or planner delegated via recursive children)
 			if ((await os.waitIfPaused?.(signal)) === "coalescing") {
 				return { status: "stopped", summary: "Hierarchy coalesced before integration." };
 			}
-			if (workerResults.length > 1 && !signal.aborted) {
+			if (workerResults.length === 0 && plannerDescendantBranches.length > 0 && !signal.aborted) {
+				os.bus.emit(os.runId, "phase.changed", { from: "plan", to: "integrate", reason: `Assembling ${plannerDescendantBranches.length} recursive descendant branch(es)` });
+				const integration = os.integration ?? new IntegrationPipeline(os);
+				const assembled = await integration.assembleBranches({
+					branches: plannerDescendantBranches.map((b) => ({
+						handle: b.handle,
+						branch: b.branch,
+						agentId: b.agentId,
+						driverId: b.driverId,
+						bestScore: b.bestScore,
+						accepted: b.accepted,
+						summary: b.summary,
+					})),
+					goal,
+					actorName: "hierarchy-trunk",
+					cachePrefix: `${os.runId}:hierarchy`,
+					totalExpectedBranches: plannerDescendantBranches.length,
+					enableConflictResolution: true,
+					enableSemanticRepair: true,
+					signal,
+					closeoutSignal: closeoutSignal ?? os.closeoutSignal,
+				});
+				if (assembled.trunkFinding && assembled.trunkAccepted) {
+					const rev = assembled.trunkFinding.submissions.at(-1)?.revision ?? 1;
+					os.nominate(assembled.trunkFinding.id, rev, false);
+					return {
+						status: signal.aborted ? "stopped" : "done",
+						summary: `Hierarchy assembled ${assembled.mergedCount}/${plannerDescendantBranches.length} recursive branches. ${plannerSummary}`.trim(),
+						nominatedFindingId: assembled.trunkFinding.id,
+						nominatedRevision: rev,
+					};
+				}
+				return {
+					status: signal.aborted ? "stopped" : "done",
+					summary: plannerSummary || `Hierarchy assembled ${assembled.mergedCount}/${plannerDescendantBranches.length} recursive branches.`,
+				};
+			}
+			if (workerResults.length + plannerDescendantBranches.length > 1 && !signal.aborted) {
 				os.bus.emit(os.runId, "phase.changed", { from: "execute", to: "integrate", reason: "Synthesizing verified leaf branches" });
 				const integrator = await os.spawnWorker({
 					role: "integrator",
@@ -203,9 +303,14 @@ export function hierarchyTopology(opts: HierarchyTopologyOptions = {}): Topology
 					].join("\n"),
 				});
 				try {
-					const branchReport = workerResults
-						.map((r) => `- Task ${r.task.id} (${r.task.title}): branch=${r.branch ?? "none"}, finding=${r.findingId ?? "none"}\n  Summary: ${r.summary}`)
-						.join("\n");
+					const branchReport = [
+						...plannerDescendantBranches.map(
+							(b) => `- Recursive child ${b.handle}: branch=${b.branch}, finding=${b.findingId ?? "none"}\n  Summary: ${b.summary}`,
+						),
+						...workerResults.map(
+							(r) => `- Task ${r.task.id} (${r.task.title}): branch=${r.branch ?? "none"}, finding=${r.findingId ?? "none"}\n  Summary: ${r.summary}`,
+						),
+					].join("\n");
 					const res = await integrator.runTurn(
 						`Goal: ${goal}\n\nCompleted leaf worker branches:\n${branchReport}\n\nMerge or integrate these changes cleanly in your worktree, run full tests, and call report_finding + nominate.`,
 						{ signal },
@@ -221,7 +326,10 @@ export function hierarchyTopology(opts: HierarchyTopologyOptions = {}): Topology
 								claim: `Integrated solution for: ${goal.slice(0, 120)}`,
 								summary: res.finalText.slice(0, 1500),
 								level: "empirical",
-								buildsOn: workerResults.map((r) => r.findingId).filter((id): id is string => Boolean(id)),
+								buildsOn: [
+									...plannerDescendantBranches.map((b) => b.findingId),
+									...workerResults.map((r) => r.findingId),
+								].filter((id): id is string => Boolean(id)),
 							},
 							signal,
 						);

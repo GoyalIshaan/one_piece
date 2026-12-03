@@ -9,6 +9,7 @@ export const WORKTREE_EXCLUDE_PATTERNS: readonly string[] = [
 	".gemini/settings.json",
 	".grok/config.toml",
 	".one_piece/",
+	"ISSUE.md",
 	".eval-exec",
 	".eval-tmp/",
 	".onepiece-eval.patch",
@@ -145,12 +146,14 @@ export class GitWorktreeManager implements WorktreeManager {
 				const st = lstatSync(src);
 				if (st.isSymbolicLink()) {
 					symlinkSync(readlinkSync(src), dst);
-				} else if (name === ".eval-exec" && st.isFile()) {
+				} else if ((name === ".eval-exec" || name === "ISSUE.md") && st.isFile()) {
 					copyFileSync(src, dst);
-					try {
-						chmodSync(dst, 0o755);
-					} catch {
-						// Ignore chmod failure on non-POSIX filesystems.
+					if (name === ".eval-exec") {
+						try {
+							chmodSync(dst, 0o755);
+						} catch {
+							// Ignore chmod failure on non-POSIX filesystems.
+						}
 					}
 				}
 			}

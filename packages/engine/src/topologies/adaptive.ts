@@ -40,7 +40,7 @@ export interface AdaptiveTopologyOptions {
 	/** Researcher checkpoint policy. */
 	checkpointPolicy?: CheckpointPolicy;
 	onHumanCheckpoint?: HumanCheckpointHandler;
-	/** Minimum Jev confidence required to accept its routing choice over structural fallback (default 0.55). */
+	/** Minimum Jev confidence required to accept its routing choice over structural fallback (defaults: 0.25 for 6-way topology choice, 0.55 for binary noul/morph gates). */
 	minDecisionConfidence?: number;
 }
 
@@ -369,14 +369,14 @@ const VALID_DELEGATES = new Set<AdaptiveDelegateName>([
 	"hierarchy",
 ]);
 
-/** Strictly neutral, structure-only descriptions (zero task-domain biasing!). */
+/** Strictly neutral, structure-only descriptions (zero task-domain biasing!). All delegates run recursively under adaptive. */
 export const NEUTRAL_TOPOLOGY_CRITERIA = {
-	"elastic-phase": "Four-stage sequential width schedule: 1 scout partitions work into lanes -> K parallel isolated workers execute lanes -> context reset/consolidation -> 1 integrator merges branches and repairs.",
-	evolution: "Asynchronous Director-led genetic search over a shared verified git archive: optional serial Phase-0 2-tier Roofline analysis -> seeds distinct parallel families -> supports recursive child family directors, pruning, and code-level branch crossover/merging.",
+	"elastic-phase": "Four-stage recursive width schedule: 1 recursive scout partitions work into lanes -> K parallel recursive lane leads execute or spawn child agents/sub-topologies -> context reset/consolidation -> 1 integrator merges branches and repairs.",
+	evolution: "Asynchronous Director-led recursive genetic search over a shared verified git archive: optional serial Phase-0 2-tier Roofline analysis -> seeds distinct parallel families -> supports recursive child family directors/sub-topologies, pruning, and code-level branch crossover/merging.",
 	"recursive-planners": "Dynamic two-role Planner/Worker tree: root planner recursively spawns child planners, leaf workers, and nested sub-topologies over shared board channels, assembling committed branches at closeout.",
-	"substrate-peers": "Flat symmetric communicating peers in isolated worktrees coordinating directly over a shared message board, followed by mechanical trunk assembly.",
-	"pull-refinery": "Upfront dependency-DAG task queue with atomic ticket leasing by parallel workers and a serialized one-by-one merge refinery.",
-	hierarchy: "Planner decomposes work into subtasks (optionally spawning recursive sub-topologies), parallel leaf workers execute, and a single integrator synthesizes results.",
+	"substrate-peers": "Symmetric communicating recursive peer leads in isolated worktrees coordinating directly over a shared message board (each able to spawn child agents/sub-topologies), followed by mechanical trunk assembly.",
+	"pull-refinery": "Upfront recursive dependency-DAG task queue with atomic ticket leasing by parallel recursive ticket leads (able to spawn child agents/sub-topologies) and a serialized one-by-one merge refinery.",
+	hierarchy: "Recursive planner decomposes work into subtasks (able to spawn child agents/sub-topologies), parallel leaf workers execute, and a single integrator synthesizes results.",
 } as const;
 
 /**
@@ -397,6 +397,9 @@ export async function resolveAdaptiveExecutionPlan(
 ): Promise<AdaptiveExecutionPlan> {
 	const fallback = classifyAdaptiveRegime(params);
 	const minConf = params.minConfidence ?? 0.55;
+	// 6-way choice has uniform baseline 1/6 (~0.167), so calibrated Jev confidence for a decisive 6-way
+	// split sits in ~0.25-0.45; respect explicit caller overrides while avoiding constant fallback to static heuristics.
+	const minTopologyConf = params.minConfidence ?? 0.25;
 
 	if (!os.decisionClient) {
 		return {
@@ -405,7 +408,7 @@ export async function resolveAdaptiveExecutionPlan(
 			delegate: fallback.delegate,
 			dreamingMode: "deterministic",
 			enableBoard: true,
-			estimateBounds: false,
+			estimateBounds: fallback.regime === "scalar-optimization",
 			widthMultiplier: 1,
 			confidence: 0.7,
 			reason: fallback.reason,
@@ -475,12 +478,15 @@ export async function resolveAdaptiveExecutionPlan(
 		const fgAns = getNoulAnswer(res.answers, "enable_wave1_field_guide");
 		const dreamAns = getNoulAnswer(res.answers, "enable_llm_dreaming");
 		const boardAns = getNoulAnswer(res.answers, "enable_board");
+		const boundAns = getNoulAnswer(res.answers, "estimate_first_principles_bound");
 		const widthAns = getChoiceAnswer(res.answers, "initial_width_tier");
 
-		let delegate: AdaptiveDelegateName =
-			topoAns && VALID_DELEGATES.has(topoAns.choice as AdaptiveDelegateName) && topoAns.confidence >= minConf
-				? (topoAns.choice as AdaptiveDelegateName)
-				: fallback.delegate;
+		const acceptedTopologyChoice = Boolean(
+			topoAns && VALID_DELEGATES.has(topoAns.choice as AdaptiveDelegateName) && topoAns.confidence >= minTopologyConf,
+		);
+		let delegate: AdaptiveDelegateName = acceptedTopologyChoice
+			? (topoAns!.choice as AdaptiveDelegateName)
+			: fallback.delegate;
 
 		if (params.hasSeatConfigs && delegate !== "elastic-phase" && delegate !== "substrate-peers") {
 			delegate = "elastic-phase";
@@ -501,9 +507,12 @@ export async function resolveAdaptiveExecutionPlan(
 			dreamAns && dreamAns.confidence >= minConf && dreamAns.p >= 0.65 ? "llm" : "deterministic";
 		const enableBoard =
 			params.hasSeatConfigs || (boardAns && boardAns.confidence >= minConf ? boardAns.p >= 0.5 : delegate !== "evolution");
-		const estimateBounds = false;
+		const estimateBounds =
+			delegate === "evolution" &&
+			(fallback.regime === "scalar-optimization" ||
+				Boolean(boundAns && boundAns.confidence >= minConf && boundAns.p >= 0.6));
 
-		const usedDecisionModel = Boolean(topoAns && topoAns.confidence >= minConf);
+		const usedDecisionModel = acceptedTopologyChoice;
 		return {
 			source: usedDecisionModel ? "decision-model" : "structural-heuristic",
 			regime: fallback.regime,
@@ -516,7 +525,7 @@ export async function resolveAdaptiveExecutionPlan(
 			confidence: topoAns?.confidence ?? 0.5,
 			reason: usedDecisionModel
 				? `Jev Meta-Router selected ${delegate} (conf=${topoAns!.confidence.toFixed(2)}, wave1FG=${enableWave1FieldGuide ?? "default"}, dream=${dreamingMode}, bound=${estimateBounds})`
-				: `Low Jev confidence (${(topoAns?.confidence ?? 0).toFixed(2)} < ${minConf}) -> fallback: ${fallback.reason}`,
+				: `Low Jev confidence (${(topoAns?.confidence ?? 0).toFixed(2)} < ${minTopologyConf}) -> fallback: ${fallback.reason}`,
 		};
 	} catch {
 		return {
@@ -525,7 +534,7 @@ export async function resolveAdaptiveExecutionPlan(
 			delegate: fallback.delegate,
 			dreamingMode: "deterministic",
 			enableBoard: fallback.delegate !== "evolution",
-			estimateBounds: false,
+			estimateBounds: fallback.regime === "scalar-optimization",
 			widthMultiplier: 1,
 			confidence: 0.5,
 			reason: `Decision model error -> fallback: ${fallback.reason}`,
@@ -570,12 +579,14 @@ async function runDelegateTopology(
 				rounds: opts.seatConfigs?.length ? 1 : 2,
 				seatConfigs: opts.seatConfigs,
 				enableSemanticRepair: opts.enableSemanticRepair,
-				allowPeerSpawning: !opts.seatConfigs?.length,
+				allowPeerSpawning: true,
+				recursive: true,
 			}).run(os, input);
 		case "pull-refinery":
 			return pullRefineryTopology({
 				concurrency: scaledWidth,
 				enableSemanticRepair: opts.enableSemanticRepair,
+				recursive: true,
 			}).run(os, input);
 		case "elastic-phase": {
 			const elasticOpts: ElasticPhaseOptions = {
@@ -584,6 +595,7 @@ async function runDelegateTopology(
 				seatConfigs: opts.seatConfigs,
 				enableDreaming: opts.enableDreaming,
 				enableSemanticRepair: opts.enableSemanticRepair,
+				recursive: true,
 			};
 			return elasticPhaseTopology(elasticOpts).run(os, input);
 		}
@@ -838,7 +850,7 @@ export function adaptiveTopology(opts: AdaptiveTopologyOptions = {}): TopologyPl
 						const morphedOut = await runDelegateTopology(
 							decision.target,
 							os,
-							{ ...opts, generations: decision.target === "evolution" ? 1 : opts.generations },
+							{ ...opts, generations: opts.generations ?? "unbounded" },
 							{ ...plan, delegate: decision.target },
 							{ goal, rubric, signal, closeoutSignal },
 						);

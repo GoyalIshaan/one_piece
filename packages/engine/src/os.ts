@@ -8,8 +8,10 @@ import {
 	type BoardService,
 	type BoundOverride,
 	type BudgetVector,
+	clampReasoningEffort,
 	type DecisionModelClient,
 	type DriverTier,
+	escalateReasoningEffort,
 	EventBus,
 	type ExecutionControlMode,
 	FileArtifactStore,
@@ -19,6 +21,7 @@ import {
 	type JsonSchema,
 	newId,
 	type QuotaPoolRouter,
+	type ReasoningEffort,
 	Redactor,
 	type ReviewLens,
 	type Role,
@@ -2132,6 +2135,7 @@ export class SwarmOS implements SwarmOsApi {
 		);
 
 		const parentOs = this;
+		const inheritedDeniedReadPaths = this.activeHandles.get(req.parentAgentId)?.deniedReadPaths ?? [];
 		const scopedOs: SwarmOsApi = {
 			runId: this.runId,
 			runDir: this.runDir,
@@ -2170,12 +2174,17 @@ export class SwarmOS implements SwarmOsApi {
 					defaultChannel: opts?.defaultChannel ?? `team-${req.subtreeId}`,
 				}),
 			spawnWorker: async (spawnReq) => {
+				const mergedDenied =
+					inheritedDeniedReadPaths.length || spawnReq.deniedReadPaths?.length
+						? [...new Set([...inheritedDeniedReadPaths, ...(spawnReq.deniedReadPaths ?? [])])]
+						: undefined;
 				const handle = await parentOs.spawnWorker({
 					...spawnReq,
 					parentAgentId: spawnReq.parentAgentId ?? req.parentAgentId,
 					subtreeId: spawnReq.subtreeId ?? req.subtreeId,
 					depth: spawnReq.depth ?? req.depth,
 					baseRef: spawnReq.baseRef ?? req.baseRef,
+					...(mergedDenied ? { deniedReadPaths: mergedDenied } : {}),
 				} as SpawnWorkerRequest);
 				subAgentIds.add(handle.agent.id);
 				if (!rootAgentCaptured) {
@@ -2202,10 +2211,15 @@ export class SwarmOS implements SwarmOsApi {
 			runSubTopology: (nested) => this.runSubTopology(nested),
 		};
 
-		const plugin = createTopology(req.topology, {
+		const isAdaptiveRun =
+			this.currentRun.topology === "adaptive" ||
+			(this.lifecycle.kind === "executing" && this.lifecycle.topology === "adaptive");
+		const subOptions: Record<string, unknown> = {
+			...(isAdaptiveRun ? { recursive: true, allowPeerSpawning: true } : {}),
 			...(req.options ?? {}),
 			controlMode: this.controlMode,
-		});
+		};
+		const plugin = createTopology(req.topology, subOptions);
 		const outcome = await plugin.run(scopedOs, {
 			goal: req.goal,
 			rubric: req.rubric,
@@ -2298,7 +2312,8 @@ export class SwarmOS implements SwarmOsApi {
 			throw new Error(`Cannot spawn ${req.role}: run is coalescing`);
 		}
 		const agentId = newId("agt");
-		const effectiveDeniedReadPaths = [...new Set([...this.runDeniedReadPaths, ...(req.deniedReadPaths ?? [])])];
+		const parentDeniedReadPaths = req.parentAgentId ? (this.activeHandles.get(req.parentAgentId)?.deniedReadPaths ?? []) : [];
+		const effectiveDeniedReadPaths = [...new Set([...this.runDeniedReadPaths, ...parentDeniedReadPaths, ...(req.deniedReadPaths ?? [])])];
 		const isCriticalPathOrchestrator =
 			req.role === "planner" || req.role === "integrator" || req.role === "root";
 		const useFastOrchestrator = req.preferFastOrchestrator ?? isCriticalPathOrchestrator;
@@ -2307,6 +2322,14 @@ export class SwarmOS implements SwarmOsApi {
 			const cfg = this.router.getDriverConfig?.(driverId);
 			if (useFastOrchestrator && cfg?.orchestratorModel) return cfg.orchestratorModel;
 			return undefined;
+		};
+		const resolveEffortForDriver = (driverId: string, escalateFrom?: ReasoningEffort): ReasoningEffort | undefined => {
+			const cfg = this.router.getDriverConfig?.(driverId);
+			if (escalateFrom) {
+				return escalateReasoningEffort(escalateFrom, cfg?.supportedEfforts);
+			}
+			const rawEffort = req.effort ?? (useFastOrchestrator && cfg?.orchestratorEffort ? cfg.orchestratorEffort : cfg?.effort);
+			return clampReasoningEffort(rawEffort, cfg?.supportedEfforts);
 		};
 		let selection = await this.trackProviderWait(() =>
 			this.router.acquireForRole(req.role, {
@@ -2384,7 +2407,10 @@ export class SwarmOS implements SwarmOsApi {
 			this.fieldGuideState.status === "enabled" && this.fieldGuideState.snapshot && req.role !== "reviewer" && req.handle !== "dreamer"
 				? this.fieldGuideState.snapshot.trim()
 				: "";
-		const composedSystemPrompt = [req.systemPrompt, fieldGuideBlock, staticSkills, onDemandCatalog, extendedToolsHint]
+		const offlineHint = this.networkOffWorkers
+			? "Offline sandbox policy: outbound internet access is disabled. Solve strictly from the local workspace and provided tools; do not attempt web searches, curl/wget, remote git fetches, or external API calls."
+			: "";
+		const composedSystemPrompt = [req.systemPrompt, offlineHint, fieldGuideBlock, staticSkills, onDemandCatalog, extendedToolsHint]
 			.filter((s): s is string => Boolean(s && s.trim()))
 			.join("\n\n") || undefined;
 
@@ -2415,6 +2441,7 @@ export class SwarmOS implements SwarmOsApi {
 
 		const now = Date.now();
 		const initialSpawnModel = resolveModelForDriver(selection.driver.id, true);
+		let currentEffort = resolveEffortForDriver(selection.driver.id);
 		const loggedSpawnModel = initialSpawnModel ?? this.router.getDriverConfig?.(selection.driver.id)?.model;
 		let agent: AgentRecord = {
 			id: agentId,
@@ -2445,6 +2472,7 @@ export class SwarmOS implements SwarmOsApi {
 				role: req.role,
 				driverId: selection.driver.id,
 				model: loggedSpawnModel,
+				...(currentEffort ? { effort: currentEffort } : {}),
 				taskId: req.taskId,
 				workspace,
 				waitedMs: selection.waitedMs || undefined,
@@ -2493,8 +2521,12 @@ export class SwarmOS implements SwarmOsApi {
 				};
 				this.bus.save("agents", agent, agentId);
 			} else if (ev.type === "tool_call") {
-				const cleanArgs = ev.argsPreview ? this.bus.redactor.redactText(ev.argsPreview).slice(0, 240) : undefined;
-				lastToolSig = `${ev.name}:${cleanArgs ?? ""}`.slice(0, 120);
+				const rawPreview = ev.argsPreview ? this.bus.redactor.redactText(ev.argsPreview) : undefined;
+				// Strip verbose absolute worktree prefix so mid-turn loop detection & traces distinguish sibling files cleanly.
+				const cleanArgs = rawPreview
+					? rawPreview.replaceAll(`${workspace}/`, "./").replaceAll(workspace, ".").slice(0, 512)
+					: undefined;
+				lastToolSig = `${ev.name}:${cleanArgs ?? ""}`.slice(0, 200);
 				this.recordRecentTool(agentId, ev.name, false);
 				turnToolLog.push({ ts: Date.now(), kind: "call", tool: ev.name, isMcp: ev.isMcp, argsPreview: cleanArgs });
 				this.bus.emit(
@@ -2543,9 +2575,11 @@ export class SwarmOS implements SwarmOsApi {
 				workspace,
 				systemPrompt: composedSystemPrompt,
 				model: initialSpawnModel,
+				effort: currentEffort,
 				maxTurns: req.maxTurns,
 				readOnly: req.readOnly,
 				deniedReadPaths: effectiveDeniedReadPaths,
+				networkOff: this.networkOffWorkers,
 				cacheKeyPrefix,
 				compaction: compactionPolicy,
 				mcp: mcpReg.connection,
@@ -2718,6 +2752,10 @@ export class SwarmOS implements SwarmOsApi {
 			);
 
 			try {
+				currentEffort = resolveEffortForDriver(
+					selection.driver.id,
+					params.reasonKind === "stall_escalation" ? currentEffort : undefined,
+				);
 				session = await selection.driver.spawn({
 					runId: this.runId,
 					agentId,
@@ -2725,9 +2763,11 @@ export class SwarmOS implements SwarmOsApi {
 					workspace,
 					systemPrompt: composedSystemPrompt,
 					model: resolveModelForDriver(selection.driver.id, !switchedDriver),
+					effort: currentEffort,
 					maxTurns: req.maxTurns,
 					readOnly: req.readOnly,
 					deniedReadPaths: effectiveDeniedReadPaths,
+					networkOff: this.networkOffWorkers,
 					cacheKeyPrefix,
 					compaction: compactionPolicy,
 					mcp: mcpReg.connection,
@@ -3075,6 +3115,7 @@ export class SwarmOS implements SwarmOsApi {
 								);
 
 								try {
+									currentEffort = resolveEffortForDriver(selection.driver.id);
 									session = await selection.driver.spawn({
 										runId: this.runId,
 										agentId,
@@ -3082,9 +3123,11 @@ export class SwarmOS implements SwarmOsApi {
 										workspace,
 										systemPrompt: composedSystemPrompt,
 										model: resolveModelForDriver(selection.driver.id, false),
+										effort: currentEffort,
 										maxTurns: req.maxTurns,
 										readOnly: req.readOnly,
 										deniedReadPaths: effectiveDeniedReadPaths,
+										networkOff: this.networkOffWorkers,
 										cacheKeyPrefix,
 										compaction: compactionPolicy,
 										mcp: mcpReg.connection,

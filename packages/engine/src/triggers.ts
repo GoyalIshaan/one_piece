@@ -138,7 +138,7 @@ export class TriggerEngine {
 			this.toolLoopTrackers.delete(agentId);
 			return;
 		}
-		const sig = `${tool}::${argsPreview.slice(0, 160)}`;
+		const sig = `${tool}::${argsPreview.slice(0, 512)}`;
 		const prev = this.toolLoopTrackers.get(agentId);
 		if (prev && prev.state === "tracking" && prev.sig === sig) {
 			const nextCount = prev.count + 1;

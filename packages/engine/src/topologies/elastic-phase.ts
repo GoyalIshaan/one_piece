@@ -13,6 +13,8 @@ export interface ElasticPhaseOptions {
 	enableDreaming?: boolean;
 	/** Disable Phase-4 semantic repair for ablation studies (default true). */
 	enableSemanticRepair?: boolean;
+	/** Allow Scout and Wide-Phase lane leads to recursively spawn child planners/workers (`spawn_agents`) and nested sub-topologies (`spawn_topology`) (default false; always enabled under `adaptive`). */
+	recursive?: boolean;
 }
 
 const PARTITION_SCHEMA: JsonSchema = {
@@ -65,7 +67,7 @@ function tryParseLanes(raw: string): ExploreLane[] | undefined {
 	}
 }
 
-function parseExploreLanes(text: string, goal: string, maxLanes: number): ExploreLane[] {
+function extractExploreLanes(text: string, maxLanes: number): ExploreLane[] | undefined {
 	const direct = tryParseLanes(text.trim());
 	if (direct) return direct.slice(0, maxLanes);
 	for (const m of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
@@ -97,7 +99,11 @@ function parseExploreLanes(text: string, goal: string, maxLanes: number): Explor
 			}
 		}
 	}
-	return [{ title: "Full implementation", description: goal }];
+	return undefined;
+}
+
+function parseExploreLanes(text: string, goal: string, maxLanes: number): ExploreLane[] {
+	return extractExploreLanes(text, maxLanes) ?? [{ title: "Full implementation", description: goal }];
 }
 
 /**
@@ -114,43 +120,110 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 	const targetPeers = Math.max(2, opts.peers ?? opts.maxWorkers ?? opts.seatConfigs?.length ?? 3);
 	const enableDreaming = opts.enableDreaming ?? true;
 	const enableSemanticRepair = opts.enableSemanticRepair ?? true;
+	const recursive = opts.recursive ?? false;
 
 	return {
 		name: "elastic-phase",
-		description: "Dynamic N(t) phase-switching: Scout (N=1) -> Wide Parallel Explore (N=K) -> Dream & Reset -> Narrow Verified Integration & Semantic Repair (N=1).",
+		description: "Dynamic N(t) phase-switching: Scout (N=1) -> Wide Parallel Explore (N=K, optionally recursive) -> Dream & Reset -> Narrow Verified Integration & Semantic Repair (N=1).",
 		async run(os: SwarmOsApi, { goal, rubric, signal, closeoutSignal }): Promise<TopologyOutcome> {
 			const hasSeatConfigs = Boolean(opts.seatConfigs && opts.seatConfigs.length > 0);
+			const preExistingAgentIds = new Set(os.store.list("agents", { runId: os.runId }).map((a) => a.id));
+			const baseDepth = os.depth ?? 0;
+			const scoutSubtree = os.subtreeId ? `${os.subtreeId}/scout` : "scout";
 			let lanes: ExploreLane[] = [];
+			let scoutHandledDirectly = false;
+
+			const peerBranches: Array<{
+				handle: string;
+				laneIdx?: number;
+				agentId: string;
+				driverId: string;
+				branch?: string;
+				bestScore: number;
+				accepted: number;
+				summary: string;
+			}> = [];
+			const seenBranches = new Set<string>();
+			const laneSubtrees: Array<{ laneIdx: number; subtreeId: string }> = [];
+
+			const collectDescendantBranches = (): number => {
+				const allAgents = os.store.list("agents", { runId: os.runId });
+				const allFindings = os.store.list("findings", { runId: os.runId });
+				let added = 0;
+				for (const ag of allAgents) {
+					if (preExistingAgentIds.has(ag.id)) continue;
+					if (ag.role === "integrator" || ag.role === "reviewer" || ag.role === "explorer") continue;
+					if (!ag.branch || seenBranches.has(ag.branch)) continue;
+					if (os.subtreeId && ag.subtreeId && ag.subtreeId !== os.subtreeId && !ag.subtreeId.startsWith(`${os.subtreeId}/`)) {
+						continue;
+					}
+					const headSha = ag.workspace ? os.worktrees.headSha(ag.workspace) : undefined;
+					const hasDiff = headSha
+						? headSha !== os.worktrees.baseSha
+						: Boolean(os.worktrees.diffRefs?.(os.worktrees.baseSha, ag.branch, { maxChars: 64 }).trim());
+					if (!hasDiff) continue;
+					seenBranches.add(ag.branch);
+					const agFindings = allFindings.filter((f) => f.authorAgentId === ag.id);
+					const bestScore = agFindings.reduce((m, f) => Math.max(m, f.score ?? f.confidence ?? 0), -Infinity);
+					const accepted = agFindings.some((f) => f.status === "accepted") ? 1 : 0;
+					const matchedLane = ag.subtreeId
+						? laneSubtrees.find((lt) => ag.subtreeId === lt.subtreeId || ag.subtreeId!.startsWith(`${lt.subtreeId}/`))
+						: undefined;
+					peerBranches.push({
+						handle: ag.handle,
+						...(matchedLane !== undefined ? { laneIdx: matchedLane.laneIdx } : {}),
+						agentId: ag.id,
+						driverId: ag.driverId,
+						branch: ag.branch,
+						bestScore,
+						accepted,
+						summary: ag.summary?.slice(0, 400) ?? "",
+					});
+					added += 1;
+				}
+				return added;
+			};
 
 			// --- Phase 1: Scout & Contract Partition (N=1, skipped on pre-sharded tasks) ---
 			if ((await os.waitIfPaused?.(signal)) === "coalescing") {
 				return { status: "stopped", summary: "Elastic-Phase coalesced before scouting." };
 			}
 			if (!hasSeatConfigs && !signal.aborted && !os.isInCloseoutReserve()) {
-				os.bus.emit(os.runId, "phase.changed", { to: "elastic-scout", reason: `Scouting & partitioning into <= ${targetPeers} parallel lanes` });
+				os.bus.emit(os.runId, "phase.changed", { to: "elastic-scout", reason: `Scouting & partitioning into <= ${targetPeers} parallel lanes${recursive ? " (recursive)" : ""}` });
 				const scout = await os.spawnWorker({
 					role: "planner",
 					handle: "scout",
-					readOnly: true,
-					canSpawn: false,
-					requireOutputSchema: true,
+					subtreeId: scoutSubtree,
+					depth: baseDepth,
+					readOnly: !recursive,
+					canSpawn: recursive,
+					requireOutputSchema: !recursive,
 					cacheKeyPrefix: `${os.runId}:elastic-scout`,
 					toolScope: {
 						board: "read-write",
 						defaultChannel: "swarm",
+						defaultPostVisibility: "global",
+						subtreeId: scoutSubtree,
 						artifacts: true,
 						findings: false,
 						tasks: false,
 						nominate: false,
-						scheduler: "never",
+						scheduler: recursive ? "auto" : "never",
 						skills: false,
+						canSpawn: recursive,
+						spawnAgents: recursive,
+						spawnTopology: recursive,
 					},
 					systemPrompt: [
 						"You are a fast Scout & Architect for an elastic-phase swarm.",
 						"Be FAST (read ONLY the spec doc like SPEC.md / FEATURES.md / TASK.md — the Field Guide already lists the repo layout).",
 						"Identify cross-module invariants/contracts that parallel workers must preserve so merged code won't break, and partition the goal into clean parallel lanes immediately.",
+						recursive
+							? "You also have recursive spawning tools (`spawn_agents` + `await_agents` and `spawn_topology`) if you want to delegate specialized subproblems or nested sub-topologies directly; otherwise return the JSON lane partition for Phase 2 (where each lane lead can also spawn recursively)."
+							: "",
+						"If any shell command or lookup is restricted, DO NOT abort — still return your best JSON partition from the spec/files you read.",
 						'Respond ONLY with JSON: {"lanes":[{"title":"...","description":"...","owned_paths":["..."],"cross_contracts":["..."]}]}',
-					].join("\n"),
+					].filter(Boolean).join("\n"),
 				});
 				try {
 					const scoutPrompt = [
@@ -158,8 +231,23 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 						rubric ? `Rubric: ${rubric}` : "",
 						`Read the spec quickly (at most 2 file reads) and partition into 2 to ${targetPeers} disjoint parallel lanes with explicit cross_contracts (invariants every lane must preserve).`,
 					].filter(Boolean).join("\n\n");
-					const res = await scout.runTurn(scoutPrompt, { signal, outputSchema: PARTITION_SCHEMA });
-					lanes = parseExploreLanes(res.finalText, goal, targetPeers);
+					const res = await scout.runTurn(scoutPrompt, {
+						signal,
+						...(recursive ? {} : { outputSchema: PARTITION_SCHEMA }),
+					});
+					if (recursive) {
+						os.worktrees.commitWip(scout.workspace, "elastic(scout)");
+					}
+					const extracted = extractExploreLanes(res.finalText, targetPeers);
+					const scoutCommits = recursive ? collectDescendantBranches() : 0;
+					if (extracted) {
+						lanes = extracted;
+					} else if (recursive && scoutCommits > 0) {
+						lanes = [];
+						scoutHandledDirectly = true;
+					} else {
+						lanes = parseExploreLanes(res.finalText, goal, targetPeers);
+					}
 					const contracts = [...new Set(lanes.flatMap((l) => l.cross_contracts ?? []))];
 					if (contracts.length) {
 						os.board.publish({
@@ -181,47 +269,32 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 			if ((await os.waitIfPaused?.(signal)) === "coalescing") {
 				return { status: "stopped", summary: "Elastic-Phase coalesced before wide exploration." };
 			}
-			const wideCount = hasSeatConfigs ? opts.seatConfigs!.length : Math.max(1, lanes.length);
-			os.bus.emit(os.runId, "phase.changed", {
-				from: hasSeatConfigs ? undefined : "elastic-scout",
-				to: "elastic-wide-explore",
-				reason: `Launching ${wideCount} parallel isolated exploration workers`,
-			});
+			const wideCount = scoutHandledDirectly ? 0 : hasSeatConfigs ? opts.seatConfigs!.length : Math.max(1, lanes.length);
+			if (wideCount > 0) {
+				os.bus.emit(os.runId, "phase.changed", {
+					from: hasSeatConfigs ? undefined : "elastic-scout",
+					to: "elastic-wide-explore",
+					reason: `Launching ${wideCount} parallel isolated exploration ${recursive ? "recursive lane planners" : "workers"}`,
+				});
 
-			const peerBranches: Array<{
-				handle: string;
-				laneIdx: number;
-				agentId: string;
-				driverId: string;
-				branch?: string;
-				bestScore: number;
-				accepted: number;
-				summary: string;
-			}> = [];
-
-			const workers = await Promise.all(
-				Array.from({ length: wideCount }, (_, idx) => {
-					const seatCfg = opts.seatConfigs?.[idx];
-					const lane = lanes[idx];
-					const handle = seatCfg?.handle ?? `lane-${idx + 1}`;
-					const task = lane
-						? os.createTask({
-							title: lane.title,
-							description: lane.description,
-							ownedPaths: lane.owned_paths,
-							acceptanceCriteria: lane.cross_contracts,
-							createdBy: "scout",
-						})
-						: undefined;
-					return os.spawnWorker({
-						role: "worker",
-						handle,
-						taskId: task?.id,
-						canSpawn: false,
-						deniedReadPaths: seatCfg?.deniedReadPaths,
-						cacheKeyPrefix: `${os.runId}:elastic-worker`,
-						toolScope: {
-							board: "read-write",
+				const workers = await Promise.all(
+					Array.from({ length: wideCount }, (_, idx) => {
+						const seatCfg = opts.seatConfigs?.[idx];
+						const lane = lanes[idx];
+						const handle = seatCfg?.handle ?? `lane-${idx + 1}`;
+						const laneSubtree = os.subtreeId ? `${os.subtreeId}/${handle}` : handle;
+						laneSubtrees.push({ laneIdx: idx, subtreeId: laneSubtree });
+						const task = lane
+							? os.createTask({
+								title: lane.title,
+								description: lane.description,
+								ownedPaths: lane.owned_paths,
+								acceptanceCriteria: lane.cross_contracts,
+								createdBy: "scout",
+							})
+							: undefined;
+						const sharedScope = {
+							board: "read-write" as const,
 							defaultChannel: "swarm",
 							artifacts: true,
 							// When running multiple parallel lanes, individual 1/K branches are partial;
@@ -230,94 +303,129 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 							findings: wideCount <= 1 && !hasSeatConfigs,
 							tasks: false,
 							nominate: false,
-							scheduler: "auto",
-						},
-						systemPrompt: [
-							"You are a focused specialist engineer in the Wide Exploration phase of an elastic swarm.",
-							"Work cleanly in your isolated git worktree, share key contracts/discoveries/subtotals on `#swarm` via `board_post`, wait for sibling data via `board_wait` when needed, preserve all cross-module invariants, verify locally, and exit cleanly.",
-						].join("\n"),
-					});
-				}),
-			);
-
-			try {
-				await Promise.all(
-					workers.map(async (worker, idx) => {
-						if (signal.aborted) return;
-						const seatCfg = opts.seatConfigs?.[idx];
-						const lane = lanes[idx];
-						const pulse = os.board.digest(os.runId);
-						const prompt = seatCfg?.seatPrompt
-							? [
-								`Goal: ${goal}`,
-								rubric ? `Rubric: ${rubric}` : "",
-								`You are ${worker.agent.handle} (${idx + 1}/${wideCount}).`,
-								pulse,
-								seatCfg.seatPrompt,
-							].filter(Boolean).join("\n\n")
-							: [
-								`Goal: ${goal}`,
-								rubric ? `Rubric: ${rubric}` : "",
-								`Lane ${idx + 1}/${wideCount}: ${lane?.title ?? "Implement goal"}`,
-								lane?.description ?? goal,
-								lane?.owned_paths?.length ? `Owned paths (avoid unnecessary edits outside): ${lane.owned_paths.join(", ")}` : "",
-								lane?.cross_contracts?.length
-									? `Cross-module contracts to preserve:\n${lane.cross_contracts.map((c) => `- ${c}`).join("\n")}`
+							scheduler: "auto" as const,
+							...(recursive ? { subtreeId: laneSubtree, defaultPostVisibility: "global" as const } : {}),
+						};
+						const baseReq = {
+							handle,
+							taskId: task?.id,
+							...(recursive ? { subtreeId: laneSubtree, depth: baseDepth } : {}),
+							deniedReadPaths: seatCfg?.deniedReadPaths,
+							cacheKeyPrefix: `${os.runId}:elastic-worker`,
+							systemPrompt: [
+								recursive
+									? "You are a recursive lane lead in the Wide Exploration phase of an elastic swarm."
+									: "You are a focused specialist engineer in the Wide Exploration phase of an elastic swarm.",
+								"Work cleanly in your isolated git worktree, share key contracts/discoveries/subtotals on `#swarm` via `board_post`, wait for sibling data via `board_wait` when needed, preserve all cross-module invariants, verify locally, and exit cleanly.",
+								recursive
+									? "For straightforward lanes, implement directly; for complex or multi-part lanes, you may recursively spawn child `planner`/`worker` agents via `spawn_agents` + `await_agents` or compose any nested sub-topology via `spawn_topology` (all committed branches in your subtree are assembled in Phase 4)."
 									: "",
-								pulse,
-								"Implement your lane cleanly, coordinate interfaces on the board if needed, run tests, and finish promptly so Phase 4 trunk assembly verifies the integrated codebase.",
-							].filter(Boolean).join("\n\n");
-
-						const res = await worker.runTurn(prompt, { signal });
-						os.worktrees.commitWip(worker.workspace, `elastic(${worker.agent.handle})`);
-						const headSha = os.worktrees.headSha(worker.workspace);
-						const hasCommits = Boolean(worker.branch && headSha && headSha !== os.worktrees.baseSha);
-
-						const workerFindings = os.store.list("findings", { runId: os.runId }).filter((f) => f.authorAgentId === worker.agent.id);
-						if (!workerFindings.length && res.status === "completed" && hasCommits && wideCount <= 1 && !hasSeatConfigs && !signal.aborted) {
-							const f = await os.trust.submitFinding(
-								{
-									agentId: worker.agent.id,
-									driverId: worker.agent.driverId,
-									workspace: worker.workspace,
-									claim: `${worker.agent.handle}: ${lane?.title ?? goal.slice(0, 80)}`,
-									summary: res.finalText.slice(0, 1000) || "Lane completed.",
-									level: "empirical",
-								},
-								signal,
-							);
-							workerFindings.push(f);
-						}
-
-						const bestScore = workerFindings.reduce((m, f) => Math.max(m, f.score ?? f.confidence ?? 0), -Infinity);
-						const accepted = workerFindings.some((f) => f.status === "accepted") ? 1 : 0;
-						if (hasCommits) {
-							peerBranches.push({
-								handle: worker.agent.handle,
-								laneIdx: idx,
-								agentId: worker.agent.id,
-								driverId: worker.agent.driverId,
-								branch: worker.branch,
-								bestScore,
-								accepted,
-								summary: res.finalText.slice(0, 400),
+							].filter(Boolean).join("\n"),
+						};
+						return recursive
+							? os.spawnWorker({
+								...baseReq,
+								role: "planner",
+								canSpawn: true,
+								preferInProcess: false,
+								preferFastOrchestrator: false,
+								toolScope: { ...sharedScope, canSpawn: true, spawnAgents: true, spawnTopology: true },
+							})
+							: os.spawnWorker({
+								...baseReq,
+								role: "worker",
+								canSpawn: false,
+								toolScope: sharedScope,
 							});
-						} else if (!hasSeatConfigs && res.status === "interrupted" && !signal.aborted) {
-							os.bus.emit(
-								os.runId,
-								"agent.stalled",
-								{
-									agentId: worker.agent.id,
-									reason: `Wide lane ${worker.agent.handle} timed out with zero committed edits (${worker.agent.driverId})`,
-								},
-								worker.agent.id,
-							);
-						}
 					}),
 				);
-			} finally {
-				// --- Phase 3: Context Reset (close all wide-phase workers) + Wave-Boundary Dreaming ---
-				await Promise.allSettled(workers.map((w) => w.close()));
+
+				try {
+					await Promise.all(
+						workers.map(async (worker, idx) => {
+							if (signal.aborted) return;
+							const seatCfg = opts.seatConfigs?.[idx];
+							const lane = lanes[idx];
+							const pulse = os.board.digest(os.runId);
+							const prompt = seatCfg?.seatPrompt
+								? [
+									`Goal: ${goal}`,
+									rubric ? `Rubric: ${rubric}` : "",
+									`You are ${worker.agent.handle} (${idx + 1}/${wideCount}).`,
+									pulse,
+									seatCfg.seatPrompt,
+								].filter(Boolean).join("\n\n")
+								: [
+									`Goal: ${goal}`,
+									rubric ? `Rubric: ${rubric}` : "",
+									`Lane ${idx + 1}/${wideCount}: ${lane?.title ?? "Implement goal"}`,
+									lane?.description ?? goal,
+									lane?.owned_paths?.length ? `Owned paths (avoid unnecessary edits outside): ${lane.owned_paths.join(", ")}` : "",
+									lane?.cross_contracts?.length
+										? `Cross-module contracts to preserve:\n${lane.cross_contracts.map((c) => `- ${c}`).join("\n")}`
+										: "",
+									pulse,
+									recursive
+										? "Implement your lane cleanly (or recursively delegate complex subproblems via `spawn_agents` / `spawn_topology` + `await_agents`), coordinate interfaces on the board if needed, run tests, and finish promptly so Phase 4 trunk assembly verifies the integrated codebase."
+										: "Implement your lane cleanly, coordinate interfaces on the board if needed, run tests, and finish promptly so Phase 4 trunk assembly verifies the integrated codebase.",
+								].filter(Boolean).join("\n\n");
+
+							const res = await worker.runTurn(prompt, { signal });
+							os.worktrees.commitWip(worker.workspace, `elastic(${worker.agent.handle})`);
+							const headSha = os.worktrees.headSha(worker.workspace);
+							const hasCommits = Boolean(worker.branch && headSha && headSha !== os.worktrees.baseSha);
+
+							const workerFindings = os.store.list("findings", { runId: os.runId }).filter((f) => f.authorAgentId === worker.agent.id);
+							if (!workerFindings.length && res.status === "completed" && hasCommits && wideCount <= 1 && !hasSeatConfigs && !signal.aborted) {
+								const f = await os.trust.submitFinding(
+									{
+										agentId: worker.agent.id,
+										driverId: worker.agent.driverId,
+										workspace: worker.workspace,
+										claim: `${worker.agent.handle}: ${lane?.title ?? goal.slice(0, 80)}`,
+										summary: res.finalText.slice(0, 1000) || "Lane completed.",
+										level: "empirical",
+									},
+									signal,
+								);
+								workerFindings.push(f);
+							}
+
+							const bestScore = workerFindings.reduce((m, f) => Math.max(m, f.score ?? f.confidence ?? 0), -Infinity);
+							const accepted = workerFindings.some((f) => f.status === "accepted") ? 1 : 0;
+							if (hasCommits && worker.branch) {
+								seenBranches.add(worker.branch);
+								peerBranches.push({
+									handle: worker.agent.handle,
+									laneIdx: idx,
+									agentId: worker.agent.id,
+									driverId: worker.agent.driverId,
+									branch: worker.branch,
+									bestScore,
+									accepted,
+									summary: res.finalText.slice(0, 400),
+								});
+							} else if (!hasSeatConfigs && res.status === "interrupted" && !signal.aborted) {
+								os.bus.emit(
+									os.runId,
+									"agent.stalled",
+									{
+										agentId: worker.agent.id,
+										reason: `Wide lane ${worker.agent.handle} timed out with zero committed edits (${worker.agent.driverId})`,
+									},
+									worker.agent.id,
+								);
+							}
+						}),
+					);
+				} finally {
+					// --- Phase 3: Context Reset (close all wide-phase workers) + Wave-Boundary Dreaming ---
+					await Promise.allSettled(workers.map((w) => w.close()));
+				}
+			}
+
+			if (recursive) {
+				collectDescendantBranches();
 			}
 
 			if (enableDreaming && !signal.aborted) {

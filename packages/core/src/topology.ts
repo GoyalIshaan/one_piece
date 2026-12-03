@@ -1,5 +1,5 @@
 import type { DecisionModelClient } from "./decision.ts";
-import type { DriverPoolSelection, DriverTier, McpConnectionInfo, QuotaPoolRouter, WorkerSession, WorkerTurnResult } from "./driver.ts";
+import type { DriverPoolSelection, DriverTier, McpConnectionInfo, QuotaPoolRouter, ReasoningEffort, WorkerSession, WorkerTurnResult } from "./driver.ts";
 import type { EventBus } from "./events.ts";
 import type { FindingVerifier, ResourceScheduler, SecretBroker } from "./services.ts";
 import type { BoardPostLabelResult, Store } from "./store.ts";
@@ -362,6 +362,8 @@ interface SpawnWorkerRequestBase {
 	readOnly?: boolean;
 	systemPrompt?: string;
 	model?: string;
+	/** Optional reasoning effort level for this worker (clamped to driver's supported levels). */
+	effort?: ReasoningEffort;
 	maxTurns?: number;
 	/** Explicit tool menu exposed to this worker via MCP / in-process bridge. */
 	tools?: ToolDefinition[];

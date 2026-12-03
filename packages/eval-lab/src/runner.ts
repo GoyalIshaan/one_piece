@@ -82,12 +82,14 @@ function cloneWorkspaceForSeat(srcWorkspace: string, dstWorkspace: string): void
 				const st = lstatSync(src);
 				if (st.isSymbolicLink()) {
 					symlinkSync(readlinkSync(src), dst);
-				} else if (name === ".eval-exec" && st.isFile()) {
+				} else if ((name === ".eval-exec" || name === "ISSUE.md") && st.isFile()) {
 					copyFileSync(src, dst);
-					try {
-						chmodSync(dst, 0o755);
-					} catch {
-						// Ignore chmod errors.
+					if (name === ".eval-exec") {
+						try {
+							chmodSync(dst, 0o755);
+						} catch {
+							// Ignore chmod errors.
+						}
 					}
 				}
 			}

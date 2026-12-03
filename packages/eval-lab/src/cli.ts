@@ -3,7 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDecisionClientFromEnv } from "@one-piece/drivers";
 import { createMockAdapter } from "./adapters/mock.ts";
-import { createCliV2Router, createV2Adapter } from "./adapters/v2.ts";
+import { createCliV2Router, createRouterFromRunConfig, createV2Adapter } from "./adapters/v2.ts";
 import { runTaskCalibration } from "./calibration.ts";
 import type { BudgetMode, ControlRung, Scorecard } from "./contracts.ts";
 import {
@@ -196,19 +196,25 @@ async function main(): Promise<void> {
 		const topology = parseFlag(rest, "--topology") ?? "pull-refinery";
 		const swarmTopologies = topologiesArg ? topologiesArg.split(",").map((s) => s.trim()).filter(Boolean) : [topology];
 		const driversArg = parseFlag(rest, "--drivers") ?? "codex";
+		const routerConfigPath = parseFlag(rest, "--router-config");
 		const explicitNoFieldGuide = rest.includes("--no-field-guide");
 		const explicitFieldGuide = rest.includes("--field-guide");
 		const enableFieldGuide = !explicitNoFieldGuide;
 		const enableSemanticRepair = !rest.includes("--no-semantic-repair");
 		const decisionArg = (parseFlag(rest, "--decision-model") ?? "none") as "jev" | "auto" | "none";
-		const concurrencyMode = (parseFlag(rest, "--concurrency") ?? "fixed") as "physics" | "fixed";
+		const concurrencyRaw = parseFlag(rest, "--concurrency");
+		const concurrencyMode = concurrencyRaw as "physics" | "fixed" | undefined;
 		const generationsRaw = parseFlag(rest, "--generations");
 		const generations = generationsRaw === "unbounded"
 			? ("unbounded" as const)
 			: generationsRaw !== undefined
 				? Number(generationsRaw)
 				: undefined;
-		const estimateBounds = rest.includes("--bound-analyst") ? true : undefined;
+		const estimateBounds = rest.includes("--no-bound-analyst")
+			? false
+			: rest.includes("--bound-analyst") || task.family === "scalar-optimization"
+				? true
+				: undefined;
 		const checkpointPolicy = (parseFlag(rest, "--checkpoint-policy") ?? "coalesce") as "coalesce" | "interactive";
 		const decisionClient = createDecisionClientFromEnv({ provider: decisionArg, cwd: REPO_ROOT });
 
@@ -232,7 +238,9 @@ async function main(): Promise<void> {
 		const adapter =
 			adapterArg === "v2"
 				? createV2Adapter({
-						router: createCliV2Router(driversArg.split(","), { concurrencyMode }),
+						router: routerConfigPath
+							? createRouterFromRunConfig(resolve(routerConfigPath), { concurrencyMode })
+							: createCliV2Router(driversArg.split(","), { concurrencyMode: concurrencyMode ?? "fixed" }),
 						task,
 						enableFieldGuide,
 						decisionClient,

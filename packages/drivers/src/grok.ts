@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
+	clampReasoningEffort,
 	type DriverCapabilities,
 	type DriverConfig,
 	type DriverHealth,
@@ -18,19 +19,23 @@ import { prepareCleanGrokHome } from "./cli-home.ts";
 import { normalizeStrictJsonSchema } from "./schema.ts";
 import { bindTurnCancellation, killProcessTreeNow } from "./supervisor.ts";
 
-function resolveWorkerGrokHome(cleanWorkerEnv: boolean | undefined, resumeSessionId: string | undefined): {
+function resolveWorkerGrokHome(
+	cleanWorkerEnv: boolean | undefined,
+	resumeSessionId: string | undefined,
+	networkOff: boolean | undefined,
+): {
 	grokHome?: string;
 	cleanup: () => void;
 } {
-	if (cleanWorkerEnv === false || process.env.GROK_HOME) {
+	if (!networkOff && (cleanWorkerEnv === false || process.env.GROK_HOME)) {
 		return { cleanup: () => {} };
 	}
 	if (resumeSessionId) {
-		return { grokHome: prepareCleanGrokHome(), cleanup: () => {} };
+		return { grokHome: prepareCleanGrokHome({ networkOff }), cleanup: () => {} };
 	}
 	let tempDir: string | undefined = mkdtempSync(join(tmpdir(), "onepiece-grok-home-"));
 	return {
-		grokHome: prepareCleanGrokHome({ baseDir: tempDir }),
+		grokHome: prepareCleanGrokHome({ baseDir: tempDir, networkOff }),
 		cleanup: () => {
 			if (!tempDir) return;
 			try {
@@ -99,7 +104,7 @@ export class GrokCliDriver implements WorkerDriver {
 		writeGrokMcpConfig(spec);
 		const binary = this.config.binary ?? "grok";
 		const extraEnv: Record<string, string> = {};
-		const grokHome = resolveWorkerGrokHome(this.config.cleanWorkerEnv, spec.resumeSessionId);
+		const grokHome = resolveWorkerGrokHome(this.config.cleanWorkerEnv, spec.resumeSessionId, spec.networkOff);
 		if (grokHome.grokHome) extraEnv.GROK_HOME = grokHome.grokHome;
 		const env = this.config.subscriptionMode === false
 			? buildCliEnv([], extraEnv)
@@ -130,6 +135,7 @@ export class GrokCliDriver implements WorkerDriver {
 				}
 				const startedAt = Date.now();
 				const model = spec.model ?? config.model;
+				const effort = clampReasoningEffort(spec.effort ?? config.effort, config.supportedEfforts);
 				const args = [
 					"-p", prompt,
 					"--cwd", spec.workspace,
@@ -141,6 +147,7 @@ export class GrokCliDriver implements WorkerDriver {
 						? ["--json-schema", JSON.stringify(normalizeStrictJsonSchema(opts.outputSchema))]
 						: ["--output-format", "streaming-json"]),
 					...(model ? ["-m", model] : []),
+					...(effort ? ["--reasoning-effort", effort] : []),
 					...(spec.maxTurns ? ["--max-turns", String(spec.maxTurns)] : []),
 					...(spec.systemPrompt ? ["--rules", spec.systemPrompt] : []),
 					...(currentSessionId ? ["-r", currentSessionId] : []),
@@ -331,18 +338,21 @@ export class GrokAcpDriver implements WorkerDriver {
 	async spawn(spec: WorkerSpawnSpec): Promise<WorkerSession> {
 		const binary = this.config.binary ?? "grok";
 		const extraEnv: Record<string, string> = { GROK_SUBAGENTS: "0", GROK_MEMORY: "0" };
-		const grokHome = resolveWorkerGrokHome(this.config.cleanWorkerEnv, spec.resumeSessionId);
+		const grokHome = resolveWorkerGrokHome(this.config.cleanWorkerEnv, spec.resumeSessionId, spec.networkOff);
 		if (grokHome.grokHome) extraEnv.GROK_HOME = grokHome.grokHome;
 		const cleanupTempGrokHome = grokHome.cleanup;
 		const env = this.config.subscriptionMode === false
 			? buildCliEnv([], extraEnv)
 			: buildCliEnv(["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"], extraEnv);
 		const model = spec.model ?? this.config.model;
+		const effort = clampReasoningEffort(spec.effort ?? this.config.effort, this.config.supportedEfforts);
 		const args = [
+			"--disable-web-search",
 			"agent",
 			"--no-leader",
 			...(spec.readOnly ? [] : ["--always-approve"]),
 			...(model ? ["-m", model] : []),
+			...(effort ? ["--reasoning-effort", effort] : []),
 			...(this.config.extraArgs ?? []),
 			"stdio",
 		];
@@ -556,7 +566,7 @@ export class GrokAcpDriver implements WorkerDriver {
 					}
 					const rawArgs = update.rawInput?.tool_input ?? update.rawInput;
 					const argsPreview = rawArgs !== undefined
-						? (typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs)).slice(0, 240)
+						? (typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs)).slice(0, 1024)
 						: undefined;
 					spec.onActivity?.({ type: "tool_call", name: toolName, argsPreview, isMcp: isMcpToolName(toolName) });
 				} else if (update?.sessionUpdate === "tool_call_update" && (update.status === "completed" || update.status === "failed")) {

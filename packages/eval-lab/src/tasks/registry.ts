@@ -1,5 +1,7 @@
 import type { EvalTask } from "../contracts.ts";
 import { adversarialSpecForgeTask } from "./adversarial-spec-forge/index.ts";
+import { aleBenchAhcTask } from "./ale-bench-ahc/index.ts";
+import { anthropicVliwTakehomeTask } from "./anthropic-vliw-takehome/index.ts";
 import { causalIncidentMeshTask } from "./causal-incident-mesh/index.ts";
 import { coupledReactorDiscoveryTask } from "./coupled-reactor-discovery/index.ts";
 import { horizonRepoMigrationTask } from "./horizon-repo-migration/index.ts";
@@ -9,6 +11,7 @@ import { miniOptPackTask } from "./mini-opt-pack/index.ts";
 import { mleBenchLiteTask } from "./mle-bench-lite/index.ts";
 import { proofInvariantForgeTask } from "./proof-invariant-forge/index.ts";
 import { siloJoinMicroTask } from "./silo-join-micro/index.ts";
+import { sweBenchProMaxTask } from "./swe-bench-promax/index.ts";
 import { sweBenchVerifiedTask } from "./swe-bench-verified/index.ts";
 import { terminalBenchTask } from "./terminal-bench/index.ts";
 import { triageNeedleMeshTask } from "./triage-needle-mesh/index.ts";
@@ -29,11 +32,14 @@ export const EVAL_TASKS: readonly EvalTask[] = [
 	proofInvariantForgeTask,
 ];
 
-/** Strict Docker-only industry-standard external benchmarks (require running Docker daemon + upstream dataset/images). */
+/** External industry-standard benchmarks (Docker-backed or native macOS upstream datasets). */
 export const EXTERNAL_EVAL_TASKS: readonly EvalTask[] = [
 	sweBenchVerifiedTask,
+	sweBenchProMaxTask,
 	mleBenchLiteTask,
 	terminalBenchTask,
+	anthropicVliwTakehomeTask,
+	aleBenchAhcTask,
 ];
 
 export const ALL_EVAL_TASKS: readonly EvalTask[] = [...EVAL_TASKS, ...EXTERNAL_EVAL_TASKS];

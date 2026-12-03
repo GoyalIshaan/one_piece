@@ -6,6 +6,7 @@ import { EventBus, MemoryStore, Redactor, type WorkerDriver } from "@one-piece/c
 import {
 	AgyAcpDriver,
 	buildCliEnv,
+	ClaudeCliDriver,
 	classifyQuotaError,
 	CodexAppServerDriver,
 	CodexExecDriver,
@@ -920,6 +921,106 @@ describe("drivers & 3-class quota classification", () => {
 			expect(existsSync(okMeta.grokHome)).toBe(false);
 		} finally {
 			if (prevGrokHome !== undefined) process.env.GROK_HOME = prevGrokHome;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves deduplicated per-message assistant token usage when ClaudeCliDriver is aborted before type=result", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "op-drv-claude-abort-"));
+		try {
+			// Fake claude-cli that streams two frames for msg_1 (deduplicated via max), one frame for msg_2, then hangs until cancelled.
+			const fakeClaudeAbort = makeFakeBinary(
+				dir,
+				"fake-claude-abort",
+				`
+				console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "cl-s1", model: "claude-sonnet-5-5" }));
+				console.log(JSON.stringify({
+					type: "assistant",
+					session_id: "cl-s1",
+					message: {
+						id: "msg_1",
+						model: "claude-sonnet-5-5",
+						content: [{ type: "thinking", thinking: "plan" }],
+						usage: { input_tokens: 100, cache_read_input_tokens: 2000, cache_creation_input_tokens: 500, output_tokens: 10, output_tokens_details: { thinking_tokens: 10 } }
+					}
+				}));
+				console.log(JSON.stringify({
+					type: "assistant",
+					session_id: "cl-s1",
+					message: {
+						id: "msg_1",
+						model: "claude-sonnet-5-5",
+						content: [{ type: "tool_use", id: "tu_1", name: "Bash", input: { command: "echo hi" } }],
+						usage: { input_tokens: 100, cache_read_input_tokens: 2000, cache_creation_input_tokens: 500, output_tokens: 45, output_tokens_details: { thinking_tokens: 10 } }
+					}
+				}));
+				console.log(JSON.stringify({
+					type: "assistant",
+					session_id: "cl-s1",
+					message: {
+						id: "msg_2",
+						model: "claude-sonnet-5-5",
+						content: [{ type: "text", text: "still working..." }],
+						usage: { input_tokens: 50, cache_read_input_tokens: 2600, cache_creation_input_tokens: 0, output_tokens: 30 }
+					}
+				}));
+				setTimeout(() => {}, 60000);
+				`,
+			);
+			const drv = new ClaudeCliDriver({ id: "claude-sonnet", kind: "claude-cli", binary: fakeClaudeAbort, model: "sonnet" });
+			const sess = await drv.spawn({ runId: "r-cl", agentId: "a-cl", role: "worker", workspace: dir });
+			const ac = new AbortController();
+			setTimeout(() => ac.abort(new Error("straggler cancel")), 180);
+			const res = await sess.runTurn("optimize kernel", { signal: ac.signal });
+			expect(res.status).toBe("interrupted");
+			expect(res.sessionId).toBe("cl-s1");
+			// msg_1: 100 + 2000 + 500 = 2600 input, 45 output (max of 10 & 45); msg_2: 50 + 2600 = 2650 input, 30 output
+			expect(res.usage?.inputTokens).toBe(5250);
+			expect(res.usage?.cachedTokens).toBe(4600);
+			expect(res.usage?.cacheWriteTokens).toBe(500);
+			expect(res.usage?.outputTokens).toBe(75);
+			expect(res.usage?.reasoningTokens).toBe(10);
+			expect(res.usage?.totalTokens).toBe(5325);
+			expect(res.usage?.cacheReadReported).toBe(true);
+			expect(res.usage?.cacheWriteReported).toBe(true);
+			await sess.close();
+
+			// Completed turn sums all models in result.modelUsage and prefers authoritative result usage over stream frames
+			const fakeClaudeDone = makeFakeBinary(
+				dir,
+				"fake-claude-done",
+				`
+				console.log(JSON.stringify({
+					type: "assistant",
+					session_id: "cl-s2",
+					message: { id: "msg_a", model: "claude-opus-5-5", content: [{ type: "text", text: "done" }], usage: { input_tokens: 1, output_tokens: 1 } }
+				}));
+				console.log(JSON.stringify({
+					type: "result",
+					session_id: "cl-s2",
+					result: "done",
+					duration_ms: 420,
+					total_cost_usd: 0.15,
+					modelUsage: {
+						"claude-opus-5-5": { inputTokens: 20, cacheReadInputTokens: 1000, cacheCreationInputTokens: 200, outputTokens: 80, thinkingTokens: 30 },
+						"claude-haiku-4-5": { inputTokens: 10, cacheReadInputTokens: 100, cacheCreationInputTokens: 0, outputTokens: 15, thinkingTokens: 0 }
+					}
+				}));
+				`,
+			);
+			const drvDone = new ClaudeCliDriver({ id: "claude-opus", kind: "claude-cli", binary: fakeClaudeDone, model: "opus" });
+			const sessDone = await drvDone.spawn({ runId: "r-cl2", agentId: "a-cl2", role: "worker", workspace: dir });
+			const doneRes = await sessDone.runTurn("finish");
+			expect(doneRes.status).toBe("completed");
+			expect(doneRes.usage?.inputTokens).toBe(1330);
+			expect(doneRes.usage?.cachedTokens).toBe(1100);
+			expect(doneRes.usage?.cacheWriteTokens).toBe(200);
+			expect(doneRes.usage?.outputTokens).toBe(95);
+			expect(doneRes.usage?.reasoningTokens).toBe(30);
+			expect(doneRes.usage?.totalTokens).toBe(1425);
+			expect(doneRes.usage?.usd).toBe(0.15);
+			await sessDone.close();
+		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});

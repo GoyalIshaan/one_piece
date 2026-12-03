@@ -15,6 +15,8 @@ export interface SubstratePeersOptions {
 	enableSemanticRepair?: boolean;
 	/** Allow peers to act as Planner-capable peers that can dynamically spawn child Planners/Workers (default false for classic flat peers). */
 	allowPeerSpawning?: boolean;
+	/** Alias for `allowPeerSpawning` for uniform recursive option across topologies (always enabled under `adaptive`). */
+	recursive?: boolean;
 }
 
 /**
@@ -38,30 +40,40 @@ export function substratePeersTopology(opts: SubstratePeersOptions = {}): Topolo
 			os.bus.emit(os.runId, "phase.changed", { to: "peer-explore", reason: `Launching ${peerCount} peers over Board v3 #swarm substrate` });
 
 			const isSharded = Boolean(opts.seatConfigs && opts.seatConfigs.length > 0);
-			const peerSpawning = Boolean(opts.allowPeerSpawning && !isSharded);
+			const peerSpawning = Boolean(opts.allowPeerSpawning || opts.recursive);
+			const preExistingAgentIds = new Set(os.store.list("agents", { runId: os.runId }).map((a) => a.id));
+			const baseDepth = os.depth ?? 0;
+			const peerSubtrees: Array<{ laneIdx: number; subtreeId: string }> = [];
 			const handles = await Promise.all(
 				Array.from({ length: peerCount }, (_, idx) => {
 					const seatCfg = opts.seatConfigs?.[idx];
 					const peerHandle = seatCfg?.handle ?? `peer-${idx + 1}`;
+					const peerSubtree = os.subtreeId ? `${os.subtreeId}/${peerHandle}` : peerHandle;
+					if (peerSpawning) peerSubtrees.push({ laneIdx: idx, subtreeId: peerSubtree });
 					const baseReq = {
 						handle: peerHandle,
 						// Strictly flat #swarm board when peerSpawning is false (zero artificial per-peer subtree hierarchy!)
-						...(peerSpawning ? { subtreeId: peerHandle } : {}),
-						depth: 0,
+						...(peerSpawning ? { subtreeId: peerSubtree } : {}),
+						depth: baseDepth,
 						deniedReadPaths: seatCfg?.deniedReadPaths,
 						cacheKeyPrefix: `${os.runId}:substrate-peer`,
 						systemPrompt: [
-							"You are a peer engineer in a flat substrate swarm working in an isolated git worktree.",
+							peerSpawning
+								? "You are a recursive peer lead in a substrate swarm working in an isolated git worktree."
+								: "You are a peer engineer in a flat substrate swarm working in an isolated git worktree.",
 							"Coordinate cleanly with peers on `#swarm` using the 5 simple board tools:",
 							"- `board_post(text, title?, channel?, topic?, reply_to?, quote_post_id?)` to publish results, reply in a thread, or quote/build on a peer's post.",
 							"- `board_edit(post_id, text?, outdated?, reason?)` to update a post or mark an obsolete claim outdated.",
 							"- `board_search(query?, channel?, topic?, after?)` to read peer notes (omit query to list latest posts + topics).",
 							"- `board_wait(channel?, topic?, after?, min_posts?, timeout_seconds?)` to wait reactively (up to 25s, zero polling) for peers to publish.",
 							"- `board_visit(post_id)` to read full untruncated posts and replies.",
+							peerSpawning
+								? "For complex subproblems, you may also recursively spawn child `planner`/`worker` agents via `spawn_agents` + `await_agents` or compose any nested sub-topology via `spawn_topology` (all committed branches in your subtree are assembled onto trunk at closeout)."
+								: "",
 							isSharded
 								? "Quote or reply to useful peer post IDs via `quote_post_id` / `reply_to`, write ONLY your seat deliverable cleanly, and exit once verified — trunk assembly verifies the combined N-seat output."
 								: "Quote or reply to useful peer post IDs via `quote_post_id` / `reply_to`, avoid overwriting peers' files unnecessarily, and call `report_finding` when your worktree has a verified deliverable.",
-						].join("\n"),
+						].filter(Boolean).join("\n"),
 					};
 					const sharedScope = {
 						board: "read-write" as const,
@@ -73,7 +85,7 @@ export function substratePeersTopology(opts: SubstratePeersOptions = {}): Topolo
 						tasks: false,
 						nominate: false,
 						scheduler: "auto" as const,
-						...(peerSpawning ? { subtreeId: peerHandle } : {}),
+						...(peerSpawning ? { subtreeId: peerSubtree } : {}),
 						defaultPostVisibility: "global" as const,
 					};
 					return peerSpawning
@@ -81,6 +93,8 @@ export function substratePeersTopology(opts: SubstratePeersOptions = {}): Topolo
 							...baseReq,
 							role: "planner",
 							canSpawn: true,
+							preferInProcess: false,
+							preferFastOrchestrator: false,
 							toolScope: { ...sharedScope, canSpawn: true, spawnAgents: true, spawnTopology: true },
 						})
 						: os.spawnWorker({
@@ -152,26 +166,64 @@ export function substratePeersTopology(opts: SubstratePeersOptions = {}): Topolo
 				// to the shared OS IntegrationPipeline (always runs under closeoutSignal even after work abort).
 				os.bus.emit(os.runId, "phase.changed", { to: "trunk-assembly", reason: "Assembling committed peer branches onto trunk" });
 				const findings = os.store.list("findings", { runId: os.runId });
-				const peerCandidates = handles
-					.map((worker, idx) => {
-						os.worktrees.commitWip(worker.workspace, `${worker.agent.handle} final`);
-						const headSha = os.worktrees.headSha(worker.workspace);
-						const hasCommits = Boolean(worker.branch && headSha && headSha !== os.worktrees.baseSha);
-						const peerFindings = findings.filter((f) => f.authorAgentId === worker.agent.id);
-						const bestScore = peerFindings.reduce((max, f) => Math.max(max, f.score ?? f.confidence ?? 0), -Infinity);
-						const accepted = peerFindings.some((f) => f.status === "accepted") ? 1 : 0;
-						return {
-							handle: worker.agent.handle,
-							branch: worker.branch ?? "",
-							agentId: worker.agent.id,
-							driverId: worker.agent.driverId,
-							laneIdx: idx,
-							hasCommits,
+				const seenBranches = new Set<string>();
+				const peerCandidates: Array<{
+					handle: string;
+					branch: string;
+					agentId: string;
+					driverId: string;
+					laneIdx?: number;
+					bestScore: number;
+					accepted: number;
+				}> = [];
+				for (let idx = 0; idx < handles.length; idx++) {
+					const worker = handles[idx]!;
+					os.worktrees.commitWip(worker.workspace, `${worker.agent.handle} final`);
+					const headSha = os.worktrees.headSha(worker.workspace);
+					const hasCommits = Boolean(worker.branch && headSha && headSha !== os.worktrees.baseSha);
+					if (!hasCommits || !worker.branch || seenBranches.has(worker.branch)) continue;
+					seenBranches.add(worker.branch);
+					const peerFindings = findings.filter((f) => f.authorAgentId === worker.agent.id);
+					const bestScore = peerFindings.reduce((max, f) => Math.max(max, f.score ?? f.confidence ?? 0), -Infinity);
+					const accepted = peerFindings.some((f) => f.status === "accepted") ? 1 : 0;
+					peerCandidates.push({
+						handle: worker.agent.handle,
+						branch: worker.branch,
+						agentId: worker.agent.id,
+						driverId: worker.agent.driverId,
+						laneIdx: idx,
+						bestScore,
+						accepted,
+					});
+				}
+				if (peerSpawning) {
+					for (const ag of os.store.list("agents", { runId: os.runId })) {
+						if (preExistingAgentIds.has(ag.id) || !ag.branch || seenBranches.has(ag.branch)) continue;
+						if (ag.role === "integrator" || ag.role === "reviewer" || ag.role === "explorer") continue;
+						const matched = ag.subtreeId
+							? peerSubtrees.find((ps) => ag.subtreeId === ps.subtreeId || ag.subtreeId!.startsWith(`${ps.subtreeId}/`))
+							: undefined;
+						if (!matched) continue;
+						const headSha = ag.workspace ? os.worktrees.headSha(ag.workspace) : undefined;
+						const hasDiff = headSha
+							? headSha !== os.worktrees.baseSha
+							: Boolean(os.worktrees.diffRefs?.(os.worktrees.baseSha, ag.branch, { maxChars: 64 }).trim());
+						if (!hasDiff) continue;
+						seenBranches.add(ag.branch);
+						const agFindings = findings.filter((f) => f.authorAgentId === ag.id);
+						const bestScore = agFindings.reduce((max, f) => Math.max(max, f.score ?? f.confidence ?? 0), -Infinity);
+						const accepted = agFindings.some((f) => f.status === "accepted") ? 1 : 0;
+						peerCandidates.push({
+							handle: ag.handle,
+							branch: ag.branch,
+							agentId: ag.id,
+							driverId: ag.driverId,
+							laneIdx: matched.laneIdx,
 							bestScore,
 							accepted,
-						};
-					})
-					.filter((c) => c.hasCommits);
+						});
+					}
+				}
 
 				const integration = os.integration ?? new IntegrationPipeline(os);
 				const assembled = await integration.assembleBranches({

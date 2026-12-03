@@ -29,8 +29,11 @@ export interface DockerRunOptions {
 	/** Hard offline isolation (`--network=none`, default true). */
 	readonly networkDisabled?: boolean;
 	readonly memoryLimit?: string;
+	readonly memorySwap?: string;
 	readonly cpus?: string;
 	readonly pidsLimit?: number;
+	readonly hostname?: string;
+	readonly addHosts?: readonly string[];
 	readonly platform?: string;
 	readonly timeoutMs?: number;
 	readonly maxOutputBytes?: number;
@@ -224,7 +227,12 @@ export function buildDockerRunArgs(opts: DockerRunOptions, containerName: string
 	const args: string[] = ["run", "--rm", "--name", containerName];
 	if (opts.networkDisabled !== false) args.push("--network=none");
 	if (opts.platform) args.push("--platform", opts.platform);
+	if (opts.hostname) args.push("--hostname", opts.hostname);
+	for (const h of opts.addHosts ?? []) {
+		args.push("--add-host", h);
+	}
 	if (opts.memoryLimit) args.push("--memory", opts.memoryLimit);
+	if (opts.memorySwap) args.push("--memory-swap", opts.memorySwap);
 	if (opts.cpus) args.push("--cpus", opts.cpus);
 	args.push("--pids-limit", String(opts.pidsLimit ?? 512));
 	if (opts.workdir) args.push("-w", opts.workdir);
@@ -237,6 +245,14 @@ export function buildDockerRunArgs(opts: DockerRunOptions, containerName: string
 	}
 	args.push(opts.image, ...opts.command);
 	return args;
+}
+
+export function removeDockerImage(image: string): boolean {
+	const res = spawnSync("docker", ["rmi", "-f", image], {
+		encoding: "utf8",
+		timeout: 60_000,
+	});
+	return res.status === 0;
 }
 
 /**
@@ -323,7 +339,7 @@ export function copyFromDockerImage(image: string, containerSrcPath: string, hos
 	const created = execFileSync("docker", createArgs, { encoding: "utf8", timeout: 30_000 }).trim();
 	try {
 		execFileSync("docker", ["cp", `${created}:${containerSrcPath}/.`, resolve(hostDestDir)], {
-			timeout: 120_000,
+			timeout: 600_000,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 	} finally {
@@ -384,9 +400,10 @@ export function scrubGitRepoHistory(repoDir: string, baseCommit?: string): void 
 	// Completely destroy original .git object database so no future commit objects exist on disk!
 	rmSync(join(absDir, ".git"), { recursive: true, force: true });
 	execFileSync("git", ["init", "-q"], { cwd: absDir, stdio: "ignore" });
+	execFileSync("git", ["config", "core.filemode", "false"], { cwd: absDir, stdio: "ignore" });
 	execFileSync("git", ["config", "user.email", "eval-base@onepiece.dev"], { cwd: absDir, stdio: "ignore" });
 	execFileSync("git", ["config", "user.name", "EvalBase"], { cwd: absDir, stdio: "ignore" });
-	execFileSync("git", ["add", "-A"], { cwd: absDir, stdio: "ignore" });
+	execFileSync("git", ["-c", "core.filemode=false", "add", "-A"], { cwd: absDir, stdio: "ignore" });
 	execFileSync("git", ["commit", "-q", "-m", `Base snapshot${baseCommit ? ` (${baseCommit.slice(0, 12)})` : ""}`], {
 		cwd: absDir,
 		stdio: "ignore",
@@ -412,8 +429,33 @@ export function ensureScrubbedDockerRepoCache(opts: {
 	const tmpDir = `${absCache}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
 	mkdirSync(tmpDir, { recursive: true });
 	try {
-		copyFromDockerImage(opts.image, opts.containerSrcPath, tmpDir, opts.platform);
-		scrubGitRepoHistory(tmpDir, opts.baseCommit);
+		let extractedViaArchive = false;
+		if (opts.baseCommit) {
+			// Fast anti-cheat extraction: `git archive <baseCommit>` exports ONLY tracked files at baseCommit
+			// with zero git history and zero multi-GB untracked build caches (node_modules, target/, build/).
+			const archiveArgs = ["run", "--rm", "--network=none"];
+			if (opts.platform) archiveArgs.push("--platform", opts.platform);
+			archiveArgs.push(opts.image, "git", "-c", "safe.directory=*", "-C", opts.containerSrcPath, "archive", opts.baseCommit);
+			const archiveRes = spawnSync("docker", archiveArgs, {
+				timeout: 300_000,
+				maxBuffer: 512 * 1024 * 1024,
+			});
+			if (archiveRes.status === 0 && archiveRes.stdout && archiveRes.stdout.length > 0) {
+				const untarRes = spawnSync("tar", ["-xf", "-", "-C", tmpDir], {
+					input: archiveRes.stdout,
+					timeout: 300_000,
+				});
+				if (untarRes.status === 0) {
+					extractedViaArchive = true;
+				}
+			}
+		}
+		if (extractedViaArchive) {
+			scrubGitRepoHistory(tmpDir, undefined);
+		} else {
+			copyFromDockerImage(opts.image, opts.containerSrcPath, tmpDir, opts.platform);
+			scrubGitRepoHistory(tmpDir, opts.baseCommit);
+		}
 		if (!existsSync(join(absCache, ".git", "HEAD"))) {
 			renameSync(tmpDir, absCache);
 		} else {
@@ -445,6 +487,7 @@ export function extractFullGitPatch(
 		".onepiece-eval.patch",
 		".onepiece-snapshot.json",
 	],
+	opts: { binary?: boolean } = {},
 ): string {
 	const abs = resolve(repoDir);
 	if (!existsSync(join(abs, ".git"))) {
@@ -465,20 +508,28 @@ export function extractFullGitPatch(
 	const env = { ...process.env, GIT_INDEX_FILE: tmpIndex };
 	const excludeSpecs = excludePaths.map((p) => `:(exclude)${p}`);
 	try {
-		execFileSync("git", ["read-tree", "HEAD"], { cwd: abs, env, timeout: 15_000, stdio: "ignore" });
-		execFileSync("git", ["add", "-A", "--", "."], { cwd: abs, env, timeout: 30_000, stdio: "ignore" });
-		return execFileSync(
-			"git",
-			["diff", "--cached", baseSha, "--", ".", ...excludeSpecs],
-			{
-				cwd: abs,
-				env,
-				encoding: "utf8",
-				timeout: 20_000,
-				maxBuffer: 32 * 1024 * 1024,
-				stdio: ["ignore", "pipe", "pipe"],
-			},
-		);
+		execFileSync("git", ["-c", "core.filemode=false", "read-tree", "HEAD"], { cwd: abs, env, timeout: 15_000, stdio: "ignore" });
+		execFileSync("git", ["-c", "core.filemode=false", "add", "-A", "--", "."], { cwd: abs, env, timeout: 30_000, stdio: "ignore" });
+		const diffArgs = [
+			"-c",
+			"core.filemode=false",
+			"diff",
+			"--cached",
+			"--ignore-submodules=dirty",
+			...(opts.binary ? ["--binary"] : []),
+			baseSha,
+			"--",
+			".",
+			...excludeSpecs,
+		];
+		return execFileSync("git", diffArgs, {
+			cwd: abs,
+			env,
+			encoding: "utf8",
+			timeout: 20_000,
+			maxBuffer: 32 * 1024 * 1024,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
 	} finally {
 		rmSync(tmpIndex, { force: true });
 	}

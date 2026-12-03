@@ -103,6 +103,7 @@ export function prepareCleanCodexHome(opts: {
 export function prepareCleanGrokHome(opts: {
 	baseDir?: string;
 	sourceGrokDir?: string;
+	networkOff?: boolean;
 } = {}): string {
 	const home = homedir();
 	const sourceDir = opts.sourceGrokDir ?? join(home, ".grok");
@@ -116,6 +117,47 @@ export function prepareCleanGrokHome(opts: {
 
 	ensureAuthSymlink(join(sourceDir, "auth.json"), join(dir, "auth.json"));
 
+	const permissionBlock = opts.networkOff
+		? [
+			`[permission]`,
+			`deny = [`,
+			`  "WebFetch(*)",`,
+			`  "WebSearch(*)",`,
+			`  "Bash(curl *)",`,
+			`  "Bash(*curl *)",`,
+			`  "Bash(*curl\\t*)",`,
+			`  "Bash(wget *)",`,
+			`  "Bash(*wget *)",`,
+			`  "Bash(*https://*)",`,
+			`  "Bash(*http://*)",`,
+			`  "Bash(gh *)",`,
+			`  "Bash(*gh *)",`,
+			`  "Bash(*git fetch*)",`,
+			`  "Bash(*git pull*)",`,
+			`  "Bash(*git clone*)",`,
+			`  "Bash(*git ls-remote*)",`,
+			`  "Bash(*urllib*)",`,
+			`  "Bash(*http.client*)",`,
+			`  "Bash(*requests.get*)",`,
+			`  "Bash(*requests.post*)",`,
+			`  "Bash(*requests.request*)",`,
+			`  "Bash(*httpx*)",`,
+			`  "Bash(*aiohttp*)",`,
+			`  "Bash(*api.github.com*)",`,
+			`  "Bash(*raw.githubusercontent.com*)",`,
+			`  "Bash(*docker pull*)",`,
+			`  "Bash(*docker login*)",`,
+			`  "Bash(*docker search*)",`,
+			`  "Bash(nc *)",`,
+			`  "Bash(*ncat *)",`,
+			`  "Bash(*socat *)",`,
+			`  "Bash(ssh *)",`,
+			`  "Bash(scp *)",`,
+			`]`,
+			``,
+		]
+		: [];
+
 	const toml = [
 		`# Auto-generated clean worker GROK_HOME by one_piece`,
 		`[cli]`,
@@ -124,6 +166,7 @@ export function prepareCleanGrokHome(opts: {
 		`[features]`,
 		`telemetry = false`,
 		``,
+		...permissionBlock,
 		`[compat.claude]`,
 		`skills = false`,
 		`rules = false`,
