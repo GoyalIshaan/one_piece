@@ -214,8 +214,8 @@ export function createStoreTraceNavBackend(opts: {
 				return {
 					id: p.id,
 					authorAgentId: p.authorAgentId,
-					title: p.topic || p.summary,
-					body: p.body || p.summary,
+					title: p.summary || p.topic,
+					body: p.body || p.summary || "",
 					visibility: p.visibility,
 					parentIds: cited.size ? [...cited] : undefined,
 					createdAt: p.createdAt,

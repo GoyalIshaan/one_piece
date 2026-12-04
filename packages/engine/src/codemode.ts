@@ -48,16 +48,20 @@ export const swarm = {
       }
       return SNAP.posts
         .map((post) => {
-          const hay = tokenize(post.topic + " " + post.summary + " " + post.body);
+          const hay = tokenize(post.topic + " " + (post.kind || "") + " " + (post.summary || "") + " " + post.body);
           let hits = 0;
           for (const tok of q) if (hay.includes(tok)) hits++;
           const citations = (citeMap.get(post.id)?.size) || 0;
-          return { post, citations, score: hits * (1 + 0.5 * Math.log1p(citations)) };
+          const reacts = (post.reactions?.confirm?.length || 0) * 2 + (post.reactions?.useful?.length || 0);
+          return { post, citations, score: hits * (1 + 0.5 * Math.log1p(citations + reacts)) };
         })
         .filter((x) => x.score > 0)
         .sort((a, b) => b.score - a.score)
         .slice(0, k);
     },
+  },
+  dms: {
+    list() { return SNAP.dms || []; },
   },
   findings: {
     list() { return SNAP.findings; },
@@ -118,6 +122,7 @@ export function createCodeModeTool(deps: CodeModeDeps): ToolDefinition {
 			try {
 				const run = deps.store.get("runs", deps.runId);
 				const posts = deps.store.list("posts", { runId: deps.runId });
+				const dms = deps.store.list("dms", { runId: deps.runId });
 				const findings = deps.store.list("findings", { runId: deps.runId });
 				const tasks = deps.store.list("tasks", { runId: deps.runId });
 				const agents = deps.store.list("agents", { runId: deps.runId });
@@ -147,6 +152,7 @@ export function createCodeModeTool(deps: CodeModeDeps): ToolDefinition {
 					JSON.stringify({
 						run: run ? { id: run.id, topology: run.topology, goal: run.goal, baseCommitSha: run.baseCommitSha } : { id: deps.runId },
 						posts,
+						dms,
 						findings,
 						tasks,
 						agents: agents.map((a) => ({ id: a.id, role: a.role, driverId: a.driverId, model: a.model, branch: a.branch, status: a.status, turns: a.turns })),

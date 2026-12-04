@@ -3,10 +3,14 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
 	applyBoardPostLabels,
+	applyBoardPostReaction,
 	type BoardPost,
 	type BoardPostLabelResult,
 	type BoardPostLabelUpdate,
+	type BoardPostReactionResult,
+	type BoardPostReactionUpdate,
 	type Collection,
+	type DirectMessage,
 	type Documents,
 	type EventQuery,
 	type HarnessEvent,
@@ -66,6 +70,9 @@ export class SqliteStore implements Store {
 			CREATE INDEX IF NOT EXISTS docs_posts_board
 				ON docs (run_id, coalesce(json_extract(data, '$.board'), '${DEFAULT_BOARD}'))
 				WHERE collection = 'posts';
+			CREATE INDEX IF NOT EXISTS docs_dms_conv
+				ON docs (run_id, json_extract(data, '$.conversationKey'))
+				WHERE collection = 'dms';
 		`);
 		this.insertEvent = this.db.prepare(
 			"INSERT INTO events (ts, run_id, type, node_id, causal_parents, idempotency_key, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -168,6 +175,53 @@ export class SqliteStore implements Store {
 			const res = applyBoardPostLabels(this.get("posts", postId), update);
 			if (res.ok) this.put("posts", res.post);
 			return res;
+		});
+	}
+
+	updateBoardPostReaction(postId: string, update: BoardPostReactionUpdate): BoardPostReactionResult {
+		return this.withWriteTransaction(() => {
+			const res = applyBoardPostReaction(this.get("posts", postId), update);
+			if (res.ok && res.changed) this.put("posts", res.post);
+			return res;
+		});
+	}
+
+	listDirectMessages(runId: string, opts: { participantAgentId?: string; conversationKey?: string } = {}): DirectMessage[] {
+		const where = ["collection = 'dms'", "run_id = ?"];
+		const params: string[] = [runId];
+		if (opts.conversationKey) {
+			where.push("json_extract(data, '$.conversationKey') = ?");
+			params.push(opts.conversationKey);
+		}
+		if (opts.participantAgentId) {
+			where.push(
+				"(json_extract(data, '$.fromAgentId') = ? OR EXISTS (SELECT 1 FROM json_each(docs.data, '$.toAgentIds') AS r WHERE r.value = ?))",
+			);
+			params.push(opts.participantAgentId, opts.participantAgentId);
+		}
+		const rows = this.db
+			.prepare(`SELECT data FROM docs WHERE ${where.join(" AND ")} ORDER BY CAST(json_extract(data, '$.seq') AS INTEGER), updated_at`)
+			.all(...params) as Array<{ data: string }>;
+		return rows.map((r) => JSON.parse(r.data) as DirectMessage);
+	}
+
+	markDirectMessagesRead(dmIds: readonly string[], readerAgentId: string): number {
+		if (!dmIds.length) return 0;
+		return this.withWriteTransaction(() => {
+			let updatedCount = 0;
+			for (const id of dmIds) {
+				const dm = this.get("dms", id);
+				if (!dm) continue;
+				if (dm.fromAgentId === readerAgentId) continue;
+				if (dm.readBy?.includes(readerAgentId)) continue;
+				const next: DirectMessage = {
+					...dm,
+					readBy: [...(dm.readBy ?? []), readerAgentId],
+				};
+				this.put("dms", next);
+				updatedCount += 1;
+			}
+			return updatedCount;
 		});
 	}
 

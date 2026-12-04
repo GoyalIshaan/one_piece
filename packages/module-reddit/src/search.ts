@@ -1,4 +1,4 @@
-import type { BoardPost, BoardSearchHit } from "@one-piece/core";
+import type { BoardPost, BoardSearchHit, BoardSortMode } from "@one-piece/core";
 
 export function tokenizeBoardText(text: string): string[] {
 	return text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
@@ -78,6 +78,43 @@ export function computeCitationCounts(allPosts: readonly BoardPost[]): Map<strin
 	return out;
 }
 
+export interface PostSignalSummary {
+	readonly citations: number;
+	readonly useful: number;
+	readonly confirms: number;
+	readonly disputes: number;
+	readonly verified: boolean;
+	readonly signalScore: number;
+}
+
+function distinctPeerReactionCount(post: BoardPost, list: readonly string[] | undefined): number {
+	if (!list?.length) return 0;
+	const unique = new Set<string>();
+	for (const id of list) {
+		if (id && id !== post.authorAgentId) unique.add(id);
+	}
+	return unique.size;
+}
+
+/**
+ * Compute unified peer signal for every post combining distinct-peer citations,
+ * lightweight reactions (`useful`, `confirm`, `dispute`), and OS verification badges.
+ */
+export function computePostSignals(allPosts: readonly BoardPost[]): Map<string, PostSignalSummary> {
+	const citationsMap = computeCitationCounts(allPosts);
+	const out = new Map<string, PostSignalSummary>();
+	for (const post of allPosts) {
+		const citations = citationsMap.get(post.id) ?? 0;
+		const useful = distinctPeerReactionCount(post, post.reactions?.useful);
+		const confirms = distinctPeerReactionCount(post, post.reactions?.confirm);
+		const disputes = distinctPeerReactionCount(post, post.reactions?.dispute);
+		const verified = post.labels?.["os:verified"] === "true";
+		const signalScore = citations * 2 + confirms * 2 + useful + (verified ? 2 : 0) - disputes;
+		out.set(post.id, { citations, useful, confirms, disputes, verified, signalScore });
+	}
+	return out;
+}
+
 function postOrderKey(post: BoardPost): number {
 	return post.seq ?? post.createdAt;
 }
@@ -88,31 +125,55 @@ export interface RankedBoardResult {
 }
 
 /**
- * ScaleMAS-inspired bounded search with prefix/stem fallback, real citation counts on all
- * queries (including empty queries), supersede down-ranking, and offset pagination.
+ * Swarm Reddit bounded search & ranking with prefix/stem fallback, distinct-peer citations,
+ * lightweight reactions (`useful` / `confirm` / `dispute`), `os:verified` boost,
+ * `hot` / `top` / `new` browse modes, outdated down-ranking, and offset pagination.
  */
 export function rankedBoardPostsDetailed(
 	posts: readonly BoardPost[],
 	allPostsForCitations: readonly BoardPost[],
 	query: string,
-	opts: { limit?: number; offset?: number } = {},
+	opts: { limit?: number; offset?: number; sort?: BoardSortMode; now?: number } = {},
 ): RankedBoardResult {
 	const limit = Math.max(1, Math.floor(opts.limit ?? 8));
 	const offset = Math.max(0, Math.floor(opts.offset ?? 0));
-	const citationMap = computeCitationCounts(allPostsForCitations);
+	const sort: BoardSortMode = opts.sort ?? "new";
+	const now = opts.now ?? Date.now();
+	const signalsMap = computePostSignals(allPostsForCitations);
 	const terms = [...new Set(tokenizeBoardText(query))];
 
 	if (!terms.length) {
 		const ordered = [...posts]
 			.map((post) => {
-				const citations = citationMap.get(post.id) ?? 0;
+				const sig = signalsMap.get(post.id) ?? {
+					citations: 0,
+					useful: 0,
+					confirms: 0,
+					disputes: 0,
+					verified: false,
+					signalScore: 0,
+				};
 				const penalty = post.supersededBy || post.outdated ? 0.25 : 1;
-				const score = ((0.5 * citations) / (citations + 1)) * penalty;
-				return { post, score, citations };
+				const ageHours = Math.max(0, (now - post.createdAt) / 3_600_000);
+				const score =
+					sort === "top"
+						? sig.signalScore * penalty
+						: sort === "hot"
+							? ((Math.max(0, sig.signalScore) + 1) / Math.pow(ageHours + 0.5, 1.3)) * penalty
+							: ((0.5 * Math.max(0, sig.signalScore)) / (Math.max(0, sig.signalScore) + 2)) * penalty;
+				return { post, score, citations: sig.citations, signalScore: sig.signalScore };
 			})
-			.sort((a, b) => postOrderKey(b.post) - postOrderKey(a.post) || b.post.createdAt - a.post.createdAt);
+			.sort((a, b) => {
+				if (sort === "top") {
+					return b.score - a.score || postOrderKey(b.post) - postOrderKey(a.post) || b.post.createdAt - a.post.createdAt;
+				}
+				if (sort === "hot") {
+					return b.score - a.score || postOrderKey(b.post) - postOrderKey(a.post) || b.post.createdAt - a.post.createdAt;
+				}
+				return postOrderKey(b.post) - postOrderKey(a.post) || b.post.createdAt - a.post.createdAt;
+			});
 		return {
-			hits: ordered.slice(offset, offset + limit),
+			hits: ordered.slice(offset, offset + limit).map(({ post, score, citations }) => ({ post, score, citations })),
 			totalMatches: ordered.length,
 		};
 	}
@@ -126,7 +187,9 @@ export function rankedBoardPostsDetailed(
 				.map(([k, v]) => `${k} ${v}`)
 				.join(" ")
 			: "";
-		const tokens = tokenizeBoardText(`${post.channel ?? post.board ?? ""} ${post.topic} ${post.summary} ${post.body} ${labelText}`);
+		const tokens = tokenizeBoardText(
+			`${post.channel ?? post.board ?? ""} ${post.kind ?? ""} ${post.topic} ${post.summary ?? ""} ${post.body} ${labelText}`,
+		);
 		for (const token of tokens) {
 			if (termSet.has(token)) {
 				counts.set(token, (counts.get(token) ?? 0) + 1);
@@ -153,14 +216,23 @@ export function rankedBoardPostsDetailed(
 				const idf = Math.log1p((documents.length - df + 0.5) / (df + 0.5));
 				relevance += (idf * (count * 2.2)) / (count + lengthPenalty);
 			}
-			return { post, relevance, citations: citationMap.get(post.id) ?? 0, score: 0 };
+			const sig = signalsMap.get(post.id);
+			return {
+				post,
+				relevance,
+				citations: sig?.citations ?? 0,
+				signalScore: sig?.signalScore ?? 0,
+				score: 0,
+			};
 		});
 
 	if (!matches.length) return { hits: [], totalMatches: 0 };
 
 	const bestRelevance = matches.reduce((best, m) => Math.max(best, m.relevance), 0) || 1;
 	for (const match of matches) {
-		const rawScore = match.relevance / bestRelevance + (0.5 * match.citations) / (match.citations + 1);
+		const posSig = Math.max(0, match.signalScore);
+		const negPenalty = match.signalScore < 0 ? Math.max(0.5, 1 + 0.1 * match.signalScore) : 1;
+		const rawScore = (match.relevance / bestRelevance + (0.5 * posSig) / (posSig + 2)) * negPenalty;
 		match.score = match.post.supersededBy || match.post.outdated ? rawScore * 0.25 : rawScore;
 	}
 
@@ -171,7 +243,7 @@ export function rankedBoardPostsDetailed(
 	};
 }
 
-/** Backwards-compatible bounded BM25 x distinct-peer citation search. */
+/** Backwards-compatible bounded BM25 x peer-signal search. */
 export function rankedBoardPosts(
 	posts: BoardPost[],
 	query: string,

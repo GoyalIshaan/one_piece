@@ -255,7 +255,8 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 							authorAgentId: scout.agent.id,
 							authorHandle: "scout",
 							topic: "cross-contracts",
-							summary: `Shared cross-module invariants (${contracts.length}): ${contracts.slice(0, 4).join("; ").slice(0, 320)}`,
+							kind: "hypothesis",
+							summary: `Shared cross-module invariants (${contracts.length})`,
 							body: contracts.map((c, i) => `${i + 1}. ${c}`).join("\n"),
 						});
 					}
@@ -316,7 +317,7 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 								recursive
 									? "You are a recursive lane lead in the Wide Exploration phase of an elastic swarm."
 									: "You are a focused specialist engineer in the Wide Exploration phase of an elastic swarm.",
-								"Work cleanly in your isolated git worktree, share key contracts/discoveries/subtotals on `#swarm` via `board_post`, wait for sibling data via `board_wait` when needed, preserve all cross-module invariants, verify locally, and exit cleanly.",
+								"Work cleanly in your isolated git worktree, share key contracts/discoveries/blockers on `#swarm` via Swarm Reddit (`board_post` with flair `kind`, `board_react` to endorse helpful peer posts, `board_wait` when waiting for sibling data, `swarm_users` + `dm_send`/`dm_inbox` for private 1:1 questions), preserve all cross-module invariants, verify locally, and exit cleanly.",
 								recursive
 									? "For straightforward lanes, implement directly; for complex or multi-part lanes, you may recursively spawn child `planner`/`worker` agents via `spawn_agents` + `await_agents` or compose any nested sub-topology via `spawn_topology` (all committed branches in your subtree are assembled in Phase 4)."
 									: "",

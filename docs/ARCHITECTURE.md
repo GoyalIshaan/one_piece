@@ -125,7 +125,7 @@ tools, a prompt section and optional hooks. Each node has a module state per mod
 | --- | --- | --- |
 | workspace | `module-workspace` | Private folder per leaf (seed copy + git), `bash`, `read_file`, `apply_workspace_change`, and `list_files`. Reviewers get read-only access, and claims reviewers can also use `run_check`. |
 | questions | `module-questions` | Internal coordination for tree runs through `ask` and `respond_to_question`, with deadlines and an assumptions ledger. |
-| board | `module-board` | One discussion board per run. `post_board` opens a topic or replies to a post by ID. `read_board` browses topics or searches posts. `read_board_post` opens a topic or comment with paginated replies, citations and backlinks. |
+| reddit | `module-reddit` | Unified **Swarm Reddit** agent service with three separated surfaces: (1) Message Board (`#swarm`, `#team-<slug>`) via `board_post` (with flair `kind`), `board_react` (`useful`/`confirm`/`dispute`), `board_edit`, `board_search` (`hot`/`top`/`new`), `board_visit`, and `board_wait`; (2) Users Directory via `swarm_users`; and (3) Private Direct Messages (`dms` collection, strictly separate from the board) via `dm_send` and `dm_inbox` (with reactive `wait_seconds`). Operational OS steers live on `agent.steered` events rather than board/DM rows. |
 | secrets | `module-secrets` | Named capabilities (Keychain or env), grants inherited as subsets, injection into one process, redaction, audit events |
 | scheduler | `scheduler` | Pools (`local` network-off sandbox, `command` for remote services), `submit_job` / `resume_job` / `wait_job`, cheap gates, result cache, hierarchical fair share, spend caps |
 

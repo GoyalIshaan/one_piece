@@ -64,7 +64,7 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 					"You may:",
 					"1. Spawn multiple `planner` and/or `worker` agents in parallel or back-to-back via `spawn_agents(agents=[...])`, or compose any registered sub-topology via `spawn_topology(topology, goal)`.",
 					"2. Collect child results reactively with `await_agents(mode='all'|'any')` and redirect/prune branches with `steer_or_cancel_agent`.",
-					"3. Share discoveries and dead-ends via `board_post` (`#swarm` for global, `#team-<subtree>` for local); crosspost verified child findings from `#team-X` up to `#swarm` with `board_post(quote_post_id=..., channel='swarm')`, and mark stale claims `outdated: true` via `board_edit`.",
+					"3. Share discoveries, blockers, and dead-ends via Swarm Reddit (`board_post` with flair `kind` on `#swarm` or `#team-<subtree>`, `board_react` to endorse helpful peer posts, `swarm_users` to inspect teammates, and `dm_send`/`dm_inbox` for private 1:1 questions); crosspost verified child findings from `#team-X` up to `#swarm` with `board_post(quote_post_id=..., channel='swarm')`, and mark stale claims `outdated: true` via `board_edit`.",
 					"4. Solve compact tasks directly in your own worktree when decomposition is unnecessary.",
 					"All committed branches across your forest are automatically snapshotted, verified, and mechanically assembled onto trunk at closeout.",
 				].join("\n"),
@@ -78,7 +78,7 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 					`Goal: ${goal}`,
 					rubric ? `Rubric: ${rubric}` : "",
 					pulse,
-					"Decide the best search/execution structure for this problem: solve directly if compact, or spawn parallel child Planners/Workers for independent search subtrees or modules, coordinate via Board v3 (`board_post`/`board_search`/`board_wait`), and await them before concluding.",
+					"Decide the best search/execution structure for this problem: solve directly if compact, or spawn parallel child Planners/Workers for independent search subtrees or modules, coordinate via Swarm Reddit (`board_post`/`board_react`/`board_search`/`board_wait`, `swarm_users`, `dm_send`/`dm_inbox`), and await them before concluding.",
 				].filter(Boolean).join("\n\n");
 				const res = await root.runTurn(prompt, { signal });
 				rootRawText = res.finalText;

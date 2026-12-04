@@ -398,6 +398,12 @@ export interface BoardMechanismTelemetry {
 	citationYield: number;
 	supersededCount: number;
 	outdatedCount?: number;
+	/** Swarm Reddit private direct messages sent (outside public channels). */
+	dmCount?: number;
+	/** Lightweight peer reactions (`useful`/`confirm`/`dispute`) recorded on public posts. */
+	reactionCount?: number;
+	/** Operational OS live steers delivered via `agent.steered` (outside board & DMs). */
+	steerCount?: number;
 }
 
 export interface ForestMechanismTelemetry {

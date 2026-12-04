@@ -20,9 +20,10 @@ export interface SubstratePeersOptions {
 }
 
 /**
- * Native ScaleMAS Bounded-Substrate Peer Topology (Board v2 + Option A Trunk Assembly):
+ * Native ScaleMAS Bounded-Substrate Peer Topology (Swarm Reddit + Option A Trunk Assembly):
  * - N flat peers work in isolated git worktrees (with optional per-seat Seatbelt shard isolation).
- * - Peers coordinate over the 4-tool bounded Board v2 (`board_search`, `board_publish`, `board_visit`, `board_wait`)
+ * - Peers coordinate over Swarm Reddit (`board_post` with flairs, `board_react`, `board_edit`,
+ *   `board_search`, `board_visit`, `board_wait`, `swarm_users`, and private `dm_send`/`dm_inbox`)
  *   with KV-cache-safe byte-identical static system prompts and 1-line dynamic Board Pulses per turn.
  * - At closeout, non-conflicting committed peer branches are assembled onto isolated `trunk`
  *   (highest verified score first), with an impartial 1-turn `integrator` conflict-resolver fallback
@@ -35,9 +36,9 @@ export function substratePeersTopology(opts: SubstratePeersOptions = {}): Topolo
 
 	return {
 		name: "substrate-peers",
-		description: "Flat peer swarm coordinating via Reddit/X Board v3 (#swarm) in isolated worktrees with verified trunk assembly.",
+		description: "Flat peer swarm coordinating via Swarm Reddit (#swarm, Users directory, private DMs) in isolated worktrees with verified trunk assembly.",
 		async run(os: SwarmOsApi, { goal, rubric, signal, closeoutSignal }): Promise<TopologyOutcome> {
-			os.bus.emit(os.runId, "phase.changed", { to: "peer-explore", reason: `Launching ${peerCount} peers over Board v3 #swarm substrate` });
+			os.bus.emit(os.runId, "phase.changed", { to: "peer-explore", reason: `Launching ${peerCount} peers over Swarm Reddit #swarm substrate` });
 
 			const isSharded = Boolean(opts.seatConfigs && opts.seatConfigs.length > 0);
 			const peerSpawning = Boolean(opts.allowPeerSpawning || opts.recursive);
@@ -61,12 +62,14 @@ export function substratePeersTopology(opts: SubstratePeersOptions = {}): Topolo
 							peerSpawning
 								? "You are a recursive peer lead in a substrate swarm working in an isolated git worktree."
 								: "You are a peer engineer in a flat substrate swarm working in an isolated git worktree.",
-							"Coordinate cleanly with peers on `#swarm` using the 5 simple board tools:",
-							"- `board_post(text, title?, channel?, topic?, reply_to?, quote_post_id?)` to publish results, reply in a thread, or quote/build on a peer's post.",
+							"Coordinate cleanly with peers via Swarm Reddit (`#swarm` message board, Users directory, and private DMs):",
+							"- `board_post(text, title?, kind?, channel?, topic?, reply_to?, quote_post_id?, references?)` to publish results with flair (`discovery`, `hypothesis`, `blocker`, `dead_end`, `question`, `update`), reply in a thread, or quote/build on a peer's post.",
+							"- `board_react(post_id, reaction)` to endorse (`useful`, `confirm`) or flag (`dispute`) a peer post without thread clutter.",
 							"- `board_edit(post_id, text?, outdated?, reason?)` to update a post or mark an obsolete claim outdated.",
-							"- `board_search(query?, channel?, topic?, after?)` to read peer notes (omit query to list latest posts + topics).",
-							"- `board_wait(channel?, topic?, after?, min_posts?, timeout_seconds?)` to wait reactively (up to 25s, zero polling) for peers to publish.",
-							"- `board_visit(post_id)` to read full untruncated posts and replies.",
+							"- `board_search(query?, channel?, topic?, kind?, sort?, after?)` to read peer notes (omit query to browse `new`/`hot`/`top` posts + topics).",
+							"- `board_wait(channel?, topic?, kind?, after?, min_posts?, timeout_seconds?)` to wait reactively (up to 25s, zero polling) for peers to publish.",
+							"- `board_visit(post_id)` to read full untruncated posts, reactions, and replies.",
+							"- `swarm_users()` to see active teammates and their `@handles`, and `dm_send`/`dm_inbox` for private 1:1 messages away from `#swarm`.",
 							peerSpawning
 								? "For complex subproblems, you may also recursively spawn child `planner`/`worker` agents via `spawn_agents` + `await_agents` or compose any nested sub-topology via `spawn_topology` (all committed branches in your subtree are assembled onto trunk at closeout)."
 								: "",

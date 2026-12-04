@@ -187,7 +187,7 @@ export function createV2Adapter(options: V2AdapterOptions): HarnessAdapter {
 					return [
 						`Seat assignment: You are Seat ${seatIdx} of ${totalSeats} (seats 0..${totalSeats - 1}).`,
 						`Your private shard directory is: ${shardDir} (primary file: ${shardFile})`,
-						"Other seats' private shards are kernel-denied by the sandbox — coordinate with peers strictly via the shared message board (`board_post`, `board_edit`, `board_wait`, `board_search`, `board_visit`)!",
+						"Other seats' private shards are kernel-denied by the sandbox — coordinate with peers via Swarm Reddit (`board_post`, `board_react`, `board_edit`, `board_wait`, `board_search`, `board_visit`, `swarm_users`, `dm_send`, `dm_inbox`)!",
 						`Read ONLY your own shard, publish concise findings promptly, wait for all ${totalSeats} seats with \`board_wait\`, and write your seat deliverable cleanly in your worktree.`,
 					].join("\n");
 				};

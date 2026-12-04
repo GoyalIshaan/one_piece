@@ -490,6 +490,9 @@ export function extractTraceWindows(
 			(e) =>
 				e.type === "board.posted" ||
 				e.type === "board.promoted" ||
+				e.type === "board.reacted" ||
+				e.type === "dm.sent" ||
+				e.type === "agent.steered" ||
 				e.type === "peer.conflict_detected" ||
 				e.type === "peer.conflict_resolved" ||
 				e.type === "refinery.conflict_resolved" ||
@@ -502,7 +505,7 @@ export function extractTraceWindows(
 		);
 		digestLines.push("--- CROSS-PEER TIMELINE ---");
 		for (const ev of peerEvents.slice(0, 90)) {
-			if (ev.type.startsWith("board.") || ev.type.includes("conflict") || ev.type === "finding.reported") {
+			if (ev.type.startsWith("board.") || ev.type.startsWith("dm.") || ev.type === "agent.steered" || ev.type.includes("conflict") || ev.type === "finding.reported") {
 				anchorSeqs.push(ev.seq);
 			}
 			digestLines.push(formatCompactTraceEvent(ev, 200));

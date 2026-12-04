@@ -1,8 +1,11 @@
 import {
-	type BoardPost,
+	assertNever,
+	BOARD_POST_KINDS,
+	type BoardPostKind,
 	type EvolutionOperator,
 	type ExecutionControlMode,
 	type Finding,
+	type IncomingAgentEnvelope,
 	newId,
 	type SwarmOsApi,
 	type ToolDefinition,
@@ -68,7 +71,7 @@ interface ActiveEvolutionJob {
 		readonly summary: string;
 	}>;
 	readonly cancel: () => void;
-	readonly steer: (msg: string) => Promise<void>;
+	readonly steer: (msg: string, opts?: { sourcePostId?: string; steerType?: "director" | "insight_fanout" }) => Promise<void>;
 }
 
 /**
@@ -133,6 +136,32 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 			const archive = new EvolutionArchiveService({
 				initialBound: currentBound,
 				higherIsBetter: currentBound?.higherIsBetter ?? true,
+			});
+
+			const familyDisplayName = (familyId: string): string => {
+				if (familyId === "all") return "all families";
+				return archive.getFamily(familyId)?.name ?? familyId;
+			};
+
+			const unregisterFamilyResolver = os.registerFamilyResolver?.({
+				resolveFamilyMeta: (subtreeId) => {
+					const rawId = subtreeId.includes("/") ? subtreeId.split("/").at(-1)! : subtreeId;
+					const fam = archive.getFamily(subtreeId) ?? archive.getFamily(rawId);
+					if (!fam) return undefined;
+					const best = archive.bestElite(fam.id);
+					return {
+						name: fam.name,
+						channel: fam.channel,
+						hypothesis: fam.hypothesis,
+						nicheTag: fam.nicheTag,
+						bestScore: best?.score,
+					};
+				},
+				resolveSubtreeByChannel: (channel) => {
+					const fam = archive.getFamilyByChannel(channel);
+					if (!fam) return undefined;
+					return ownSubtreeId === "root" ? fam.id : `${ownSubtreeId}/${fam.id}`;
+				},
 			});
 
 			// Live agent -> family/operator registry so ANY verified finding (from leaf workers,
@@ -353,6 +382,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 									authorHandle: "roofline-governor",
 									channel: "swarm",
 									topic: "paradigm-shift",
+									kind: "hypothesis",
 									summary: `PARADIGM SHIFT [${ckpt.targetAssumption.id}]: ${ckpt.targetAssumption.assumption}`,
 									body: ckpt.directive,
 									isOsActor: true,
@@ -455,7 +485,8 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 							},
 							systemPrompt: [
 								"You are an asynchronous evolutionary mutator in an isolated git worktree (cannot spawn sub-agents).",
-								"Build a COMPLETE, self-contained, end-to-end verifiable candidate (or code-level crossover merge), test it rigorously, call `report_finding` with a numeric `score` when measurable, and post concise insights/dead-ends via `board_post`.",
+								"Build a COMPLETE, self-contained, end-to-end verifiable candidate (or code-level crossover merge), test it rigorously, and call `report_finding` with a numeric `score` when measurable (pass `credited_post_ids` if peer posts helped).",
+								"Use Swarm Reddit to collaborate: post concise insights/blockers/dead-ends via `board_post` with flair `kind`, endorse helpful peer posts via `board_react`, browse teammates via `swarm_users`, and ask private 1:1 questions away from the board via `dm_send`/`dm_inbox`.",
 							].join("\n"),
 						});
 						runningHandle = worker;
@@ -528,6 +559,11 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 
 						let score: number | undefined;
 						let accepted = false;
+						const alreadyPostedForFinding = (findingId: string): boolean =>
+							os.store
+								.list("posts", { runId: os.runId })
+								.some((p) => p.labels?.["os:finding"] === findingId);
+
 						if (finding && worker.branch) {
 							const rec = archive.recordCandidate({
 								finding,
@@ -543,12 +579,108 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 							});
 							score = rec.elite?.score ?? finding.score;
 							accepted = finding.status === "accepted";
+
+							// Auto-project high-signal candidate milestones into `#team-<family-slug>` so subtrees stay populated & searchable
+							if (enableBoard && !alreadyPostedForFinding(finding.id)) {
+								const famLabel = familyDisplayName(params.familyId);
+								const scoreStr = score !== undefined && Number.isFinite(score) ? score.toFixed(4) : "n/a";
+								const shouldPostWin = accepted && (explicitlyReported || rec.improvedFamily || rec.improvedGlobal);
+								const shouldPostFailure = !accepted;
+								if (shouldPostWin) {
+									const bestTag = rec.improvedGlobal
+										? " [NEW GLOBAL BEST]"
+										: rec.improvedFamily
+											? " [NEW FAMILY BEST]"
+											: "";
+									try {
+										os.board.publish({
+											runId: os.runId,
+											authorAgentId: worker.agent.id,
+											authorHandle: worker.agent.handle,
+											channel,
+											subtreeId: workerSubtreeId,
+											topic: params.operator === "crossover" ? "crossover-win" : "candidate-win",
+											kind: "discovery",
+											summary: `${params.operator} in ${famLabel}: score=${scoreStr}${bestTag}`,
+											body: [
+												finding.claim ? `Claim: ${finding.claim}` : "",
+												finding.summary || res.finalText.slice(0, 400),
+												diffStat ? `Diff stat:\n${diffStat.slice(0, 320)}` : "",
+											].filter(Boolean).join("\n\n"),
+											labels: {
+												"os:auto": "true",
+												"os:verified": "true",
+												"os:finding": finding.id,
+												"os:family": params.familyId,
+												"os:operator": params.operator,
+												...(score !== undefined && Number.isFinite(score) ? { "os:score": String(score) } : {}),
+											},
+											isOsActor: true,
+										});
+									} catch {
+										// Non-fatal board projection.
+									}
+								} else if (shouldPostFailure) {
+									const reasonMsg = finding.rounds.at(-1)?.message ?? `Finding ${finding.id} status=${finding.status}`;
+									try {
+										os.board.publish({
+											runId: os.runId,
+											authorAgentId: worker.agent.id,
+											authorHandle: worker.agent.handle,
+											channel,
+											subtreeId: workerSubtreeId,
+											topic: "dead-end",
+											kind: "dead_end",
+											summary: `Rejected ${params.operator} in ${famLabel} (status=${finding.status}, score=${scoreStr})`,
+											body: [
+												finding.claim ? `Attempted: ${finding.claim}` : "",
+												`Outcome: ${reasonMsg}`,
+												finding.summary ? `Notes: ${finding.summary.slice(0, 320)}` : "",
+											].filter(Boolean).join("\n\n"),
+											labels: {
+												"os:auto": "true",
+												"os:finding": finding.id,
+												"os:family": params.familyId,
+												"os:operator": params.operator,
+											},
+											isOsActor: true,
+										});
+									} catch {
+										// Non-fatal board projection.
+									}
+								}
+							}
 						} else {
+							const failReason = res.error ?? "Worker exited without verifiable edits";
 							archive.recordNegativeMemory(
 								params.familyId,
 								params.prompt.slice(0, 140),
-								res.error ?? "Worker exited without verifiable edits",
+								failReason,
 							);
+							if (enableBoard && worker) {
+								const famLabel = familyDisplayName(params.familyId);
+								try {
+									os.board.publish({
+										runId: os.runId,
+										authorAgentId: worker.agent.id,
+										authorHandle: worker.agent.handle,
+										channel,
+										subtreeId: workerSubtreeId,
+										topic: "dead-end",
+										kind: "dead_end",
+										summary: `Dead-end ${params.operator} in ${famLabel}: ${failReason.slice(0, 110)}`,
+										body: `Worker @${worker.agent.handle} (${params.operator}) exited without verifiable edits.\nReason: ${failReason}`,
+										labels: {
+											"os:auto": "true",
+											"os:family": params.familyId,
+											"os:operator": params.operator,
+										},
+										isOsActor: true,
+									});
+								} catch {
+									// Non-fatal board projection.
+								}
+							}
 						}
 
 						if (params.crossoverMeta) {
@@ -616,16 +748,17 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 						jobAbort.abort(new Error(`Cancelled ${params.handle}`));
 						void runningHandle?.interrupt?.().catch(() => {});
 					},
-					steer: async (msg: string) => {
+					steer: async (msg: string, steerOpts?: { sourcePostId?: string; steerType?: "director" | "insight_fanout" }) => {
 						if (runningHandle) {
-							os.board.publish({
-								runId: os.runId,
-								authorAgentId: params.directorAgentId,
-								to: runningHandle.agent.id,
-								topic: "director-steer",
-								summary: msg.slice(0, 240),
-								body: msg,
-							});
+							if (os.deliverSteer) {
+								os.deliverSteer(params.directorAgentId, runningHandle.agent.id, {
+									steerType: steerOpts?.steerType ?? "director",
+									body: msg,
+									sourcePostId: steerOpts?.sourcePostId,
+								});
+							} else {
+								await runningHandle.steer?.(msg).catch(() => {});
+							}
 						}
 					},
 				};
@@ -797,12 +930,36 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 									familyId: fam.id,
 									directorAgentId: ctx.agentId,
 									name: fam.name,
+									channel: fam.channel,
 									hypothesis: fam.hypothesis,
 									nicheTag: fam.nicheTag,
 									depth: fam.depth,
 								},
 								ctx.agentId,
 							);
+							if (enableBoard) {
+								const famSubtree = ownSubtreeId === "root" ? fam.id : `${ownSubtreeId}/${fam.id}`;
+								try {
+									os.board.publish({
+										runId: os.runId,
+										authorAgentId: ctx.agentId,
+										channel: fam.channel,
+										subtreeId: famSubtree,
+										topic: "family-charter",
+										kind: "hypothesis",
+										summary: `Family charter: ${fam.name} (${fam.nicheTag})`,
+										body: `Hypothesis: ${fam.hypothesis}\nNiche: ${fam.nicheTag}\nBase ref: ${resolvedBase.slice(0, 12)}`,
+										labels: {
+											"os:auto": "true",
+											"os:family": fam.id,
+											"os:niche": fam.nicheTag,
+										},
+										isOsActor: true,
+									});
+								} catch {
+									// Non-fatal board projection.
+								}
+							}
 
 							const rooflineBlock = archive.roofline
 								? `Roofline (${archive.roofline.metricName}): Tier-1 Hard=${archive.roofline.hardCeiling ?? "unbounded"} | Tier-2 Paradigm=${archive.roofline.paradigmCeiling ?? "open"} | Bottleneck: ${archive.roofline.activeBottleneck}`
@@ -829,7 +986,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 									shiftBlock,
 									negBlock,
 									seedPrompt,
-									`Verify rigorously, call report_finding with a numeric score, and post key findings/dead-ends to #${fam.channel} (or DM your director via board_post(to="${os.store.get("agents", ctx.agentId)?.handle ?? ctx.agentId}", ...)) via board_post.`,
+									`Verify rigorously, call report_finding with a numeric score, post key findings/dead-ends to #${fam.channel} via board_post(kind=...), and if you need private guidance from your director send dm_send(to="@${os.store.get("agents", ctx.agentId)?.handle ?? ctx.agentId}", text="...").`,
 								].filter(Boolean).join("\n\n"),
 							});
 							return {
@@ -890,7 +1047,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 									`Parent Summary: ${parent.summary}`,
 									`Mutation Directive: ${directive}`,
 									negBlock,
-									"Verify strictly, beat the parent score, and call `report_finding` with a numeric `score`.",
+									`Verify strictly, beat the parent score, and call \`report_finding\` with a numeric \`score\`. Post insights/dead-ends to #${fam.channel} via \`board_post(kind=...)\`, endorse helpful peer posts via \`board_react\`, or DM @${os.store.get("agents", ctx.agentId)?.handle ?? ctx.agentId} privately via \`dm_send\`.`,
 								].filter(Boolean).join("\n\n"),
 							});
 							return {
@@ -986,7 +1143,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 									`Your writable worktree starts on Parent A (${eliteA.branch}).`,
 									refPath ? `Read-only full source checkout of Parent B (${eliteB.branch}) is mounted at: ${refPath}` : "",
 									`## Parent B Actual Git Diff (${os.worktrees.baseSha.slice(0, 8)}..${eliteB.branch})\n\`\`\`diff\n${parentDiffB}\n\`\`\``,
-									`Target Acceptance Bar: Combine the complementary mechanisms of A and B cleanly so the verified score beats ${parentMaxScore.toFixed(4)} (or passes the union of checks), then call \`report_finding\` with a numeric \`score\`.`,
+									`Target Acceptance Bar: Combine the complementary mechanisms of A and B cleanly so the verified score beats ${parentMaxScore.toFixed(4)} (or passes the union of checks), then call \`report_finding\` with a numeric \`score\`. Post integration lessons/dead-ends to #${archive.getFamily(famId)?.channel ?? `team-${famId}`} via \`board_post(kind=...)\` or DM your director via \`dm_send\`.`,
 								].filter(Boolean).join("\n\n"),
 							});
 							return {
@@ -1027,32 +1184,64 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 								{ familyId: famId, reason, bestScore: pruned.bestScore },
 								ctx.agentId,
 							);
+							const famName = familyDisplayName(famId);
+							const famChannel = pruned.family?.channel ?? `team-${famId}`;
+							const famSubtree = ownSubtreeId === "root" ? famId : `${ownSubtreeId}/${famId}`;
 							const transfer = typeof args.transfer_summary === "string" && args.transfer_summary.trim() ? args.transfer_summary.trim() : undefined;
-							if (transfer) {
-								os.board.publish({
-									runId: os.runId,
-									authorAgentId: ctx.agentId,
-									channel: "swarm",
-									topic: "family-lessons",
-									summary: `Pruned family ${famId}: ${transfer.slice(0, 260)}`,
-									body: `Reason: ${reason}\n\nLessons for other families:\n${transfer}`,
-								});
+							if (enableBoard) {
+								let teamPostId: string | undefined;
+								try {
+									const teamPost = os.board.publish({
+										runId: os.runId,
+										authorAgentId: ctx.agentId,
+										channel: famChannel,
+										subtreeId: famSubtree,
+										topic: "family-pruned",
+										kind: "dead_end",
+										summary: `Pruned ${famName}`,
+										body: [
+											`Reason: ${reason}`,
+											pruned.bestScore !== undefined ? `Best score reached: ${pruned.bestScore.toFixed(4)}` : "",
+											transfer ? `Lessons for other families:\n${transfer}` : "",
+										].filter(Boolean).join("\n\n"),
+										labels: { "os:family": famId },
+										isOsActor: true,
+									});
+									teamPostId = teamPost.id;
+								} catch {
+									// Non-fatal.
+								}
+								if (transfer) {
+									os.board.publish({
+										runId: os.runId,
+										authorAgentId: ctx.agentId,
+										channel: "swarm",
+										topic: "family-lessons",
+										kind: "dead_end",
+										quotedPostId: teamPostId,
+										summary: `Lessons from pruned ${famName}`,
+										body: `Reason: ${reason}\n\n${transfer}`,
+										labels: { "os:from_family": famId },
+										isOsActor: true,
+									});
+								}
 							}
 							return {
-								text: `Pruned family ${famId} (cancelled ${cancelledCount} active job(s)).`,
-								data: { familyId: famId, cancelledCount },
+								text: `Pruned family ${famName} (${famId}; cancelled ${cancelledCount} active job(s)).`,
+								data: { familyId: famId, familyName: famName, cancelledCount },
 							};
 						},
 					},
 					{
 						name: "evo_transfer_insight",
-						description: "Transfer a verified discovery or dead-end across families via Board v3 crossposting (#team -> #swarm or target #team) and live worker steering.",
+						description: "Transfer a verified discovery or dead-end across families via 1 canonical Swarm Reddit board post (#swarm or target #team-<slug>) plus live OS steer fanout to active workers (zero duplicate DM posts).",
 						inputSchema: {
 							type: "object",
 							properties: {
 								from_family_id: { type: "string" },
-								to_family_id_or_all: { type: "string", description: "'all' (crossposts to #swarm + steers active workers) or a specific target family ID" },
+								to_family_id_or_all: { type: "string", description: "'all' (posts once to #swarm + steers active workers) or a specific target family ID" },
 								summary: { type: "string" },
+								kind: { type: "string", enum: [...BOARD_POST_KINDS], description: "Optional flair (default 'discovery')" },
 								quote_post_id: { type: "string", description: "Optional source board post ID to quote/crosspost" },
 							},
 							required: ["from_family_id", "to_family_id_or_all", "summary"],
@@ -1061,29 +1250,50 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 							const fromFam = String(args.from_family_id ?? "").trim();
 							const target = String(args.to_family_id_or_all ?? "all").trim();
 							const summary = String(args.summary ?? "").trim();
+							const rawKind = typeof args.kind === "string" ? args.kind.trim() : undefined;
+							const kind: BoardPostKind = rawKind && (BOARD_POST_KINDS as readonly string[]).includes(rawKind)
+								? (rawKind as BoardPostKind)
+								: "discovery";
 							const quotePostId = typeof args.quote_post_id === "string" && args.quote_post_id.trim() ? args.quote_post_id.trim() : undefined;
 							if (!summary) return { text: "summary is required.", isError: true };
 
+							const fromName = familyDisplayName(fromFam);
 							const targetFam = target !== "all" ? archive.getFamily(target) : undefined;
+							const targetName = target === "all" ? "all families" : familyDisplayName(target);
 							const channel = targetFam ? targetFam.channel : "swarm";
+							const targetSubtreeId = targetFam
+								? (ownSubtreeId === "root" ? targetFam.id : `${ownSubtreeId}/${targetFam.id}`)
+								: undefined;
 							const post = os.board.publish({
 								runId: os.runId,
 								authorAgentId: ctx.agentId,
 								channel,
+								subtreeId: targetSubtreeId,
 								topic: "cross-family-insight",
+								kind,
 								quotedPostId: quotePostId,
-								summary: `[${fromFam} -> ${target}] ${summary.slice(0, 260)}`,
+								summary: `Insight: ${fromName} → ${targetName}`,
 								body: summary,
+								labels: {
+									"os:from_family": fromFam,
+									"os:to_family": target,
+								},
+								isOsActor: true,
 							});
 							let steered = 0;
 							for (const job of activeJobs.values()) {
 								if (target === "all" ? job.familyId !== fromFam : job.familyId === target) {
-									await job.steer(`[Insight from family ${fromFam}] ${summary}`).catch(() => {});
+									await job
+										.steer(`[Insight from ${fromName}] ${summary}`, {
+											sourcePostId: post.id,
+											steerType: "insight_fanout",
+										})
+										.catch(() => {});
 									steered += 1;
 								}
 							}
 							return {
-								text: `Transferred insight via ${post.id} in #${channel} and steered ${steered} active worker(s).`,
+								text: `Transferred insight via ${post.id} in #${channel} (${fromName} → ${targetName}) and steered ${steered} active worker(s).`,
 								data: { postId: post.id, channel, steered },
 							};
 						},
@@ -1122,7 +1332,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 
 							type EvoAwaitOutcome =
 								| { readonly kind: "settled"; readonly results: Array<Awaited<ActiveEvolutionJob["promise"]>> }
-								| { readonly kind: "messages"; readonly posts: BoardPost[] }
+								| { readonly kind: "messages"; readonly envelopes: IncomingAgentEnvelope[] }
 								| { readonly kind: "timed_out" };
 
 							const raceAbort = new AbortController();
@@ -1142,9 +1352,9 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 									if (os.waitForIncomingMessage) {
 										const msgPromise: Promise<EvoAwaitOutcome> = os
 											.waitForIncomingMessage(ctx.agentId, raceAbort.signal)
-											.then((posts) =>
-												posts.length
-													? ({ kind: "messages", posts } as const)
+											.then((envelopes) =>
+												envelopes.length
+													? ({ kind: "messages", envelopes } as const)
 													: new Promise<EvoAwaitOutcome>(() => {}),
 											);
 										racers.push(msgPromise);
@@ -1184,18 +1394,48 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 							}
 
 							if (outcome.kind === "messages") {
-								const msgLines = outcome.posts.map((p) => {
-									const who = p.authorHandle ?? p.authorAgentId;
-									const chan = p.channel ?? "swarm";
-									return `- [${p.id}] ${p.isDm ? "DM" : `@mention in #${chan}`} from @${who} (${p.authorAgentId}): ${p.body.slice(0, 600)}`;
+								const hasDm = outcome.envelopes.some((e) => e.kind === "dm");
+								const hasMention = outcome.envelopes.some((e) => e.kind === "mention");
+								const msgLines = outcome.envelopes.map((env) => {
+									switch (env.kind) {
+										case "dm": {
+											const who = env.dm.fromHandle ?? env.dm.fromAgentId;
+											return `- [${env.dm.id}] Private DM from @${who} (${env.dm.fromAgentId}): ${env.dm.body.slice(0, 600)}`;
+										}
+										case "mention": {
+											const who = env.post.authorHandle ?? env.post.authorAgentId;
+											const chan = env.post.channel ?? "swarm";
+											return `- [${env.post.id}] @mention in #${chan} from @${who} (${env.post.authorAgentId}): ${env.post.body.slice(0, 600)}`;
+										}
+										case "steer": {
+											const who = env.fromHandle ?? env.fromAgentId;
+											return `- [${env.steerId}] Steer (${env.steerType}) from @${who}: ${env.body.slice(0, 600)}`;
+										}
+										default:
+											return assertNever(env, "Unhandled IncomingAgentEnvelope");
+									}
 								});
+								const hints: string[] = [];
+								if (hasDm) hints.push('Reply privately via dm_send(reply_to="<dmId>", text="...")');
+								if (hasMention) hints.push('Reply on board via board_post(reply_to="<postId>", text="...")');
+								hints.push("and resume awaiting with evo_await(mode='any').");
 								return {
 									text: [
-										`Woke early from evo_await due to ${outcome.posts.length} incoming message(s) (${targets.length} job(s) still running):`,
+										`Woke early from evo_await due to ${outcome.envelopes.length} incoming update(s) (${targets.length} job(s) still running):`,
 										...msgLines,
-										`Reply via board_post(reply_to="<postId>", text="...") and resume awaiting with evo_await(mode='any').`,
+										hints.join(" "),
 									].join("\n"),
-									data: { wokeByMessages: true, messages: outcome.posts.map((p) => ({ id: p.id, from: p.authorAgentId, body: p.body })), remainingCount: targets.length },
+									data: {
+										wokeByMessages: true,
+										messages: outcome.envelopes.map((env) =>
+											env.kind === "dm"
+												? { kind: "dm", id: env.dm.id, from: env.dm.fromAgentId, body: env.dm.body }
+												: env.kind === "mention"
+													? { kind: "mention", id: env.post.id, from: env.post.authorAgentId, body: env.post.body }
+													: { kind: "steer", id: env.steerId, from: env.fromAgentId, body: env.body },
+										),
+										remainingCount: targets.length,
+									},
 								};
 							}
 
@@ -1310,7 +1550,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 					isRootEvolution
 						? "You are the Root Evolution Director running an Asynchronous, Recursive Genetic Algorithm over a shared verified git archive."
 						: `You are a Recursive Evolution Director (depth=${ownDepth}, subtree=${ownSubtreeId}, channel=#${ownDefaultChannel}) running a scoped Asynchronous Genetic Algorithm. Your winning candidate will be returned to your parent Director.`,
-					"You have dedicated GA tools (`evo_launch_family`, `evo_spawn_mutation`, `evo_spawn_crossover`, `evo_inspect_diff`, `evo_checkout_candidate`, `evo_stop_family`, `evo_transfer_insight`, `evo_archive_status`, `evo_await`, `evo_nominate`), recursive composition + observability (`spawn_topology`, `await_agents`, `steer_or_cancel_agent`, `inspect_children`), and shared Board v3 (`board_post` with optional `to` DM / `@handle` mentions, `board_edit`, `board_search`, `board_visit`, `board_wait`).",
+					"You have dedicated GA tools (`evo_launch_family`, `evo_spawn_mutation`, `evo_spawn_crossover`, `evo_inspect_diff`, `evo_checkout_candidate`, `evo_stop_family`, `evo_transfer_insight`, `evo_archive_status`, `evo_await`, `evo_nominate`), recursive composition + observability (`spawn_topology`, `await_agents`, `steer_or_cancel_agent`, `inspect_children`), and Swarm Reddit: Message Board (`board_post` with flair `kind`, `board_react`, `board_edit`, `board_search`, `board_visit`, `board_wait`), Users directory (`swarm_users`), and Private DMs (`dm_send`, `dm_inbox`).",
 					"Protocol:",
 					"1. Launch distinct orthogonal genetic families promptly via `evo_launch_family` (for straight leaf workers) or `spawn_topology` (for deeper recursive sub-directors or nested topologies). CRITICAL: Every genetic family must target a COMPLETE, SELF-CONTAINED, END-TO-END verifiable solution exploring a distinct algorithmic/architectural strategy — NEVER split a coupled codebase into partial submodule stubs that fail full verification on their own!",
 					"2. Schedule asynchronously with `evo_await(mode='any')` (or `await_agents(mode='any')` for sub-topologies) so you react immediately when ANY child finishes, fails, or DMs/`@mentions` you with a question. Do NOT micromanage workers mid-flight — use lazy `inspect_children` or `board_search(channel='team-...')` on demand when candidates finish, tie, or stall.",
@@ -1682,6 +1922,7 @@ export function evolutionTopology(opts: EvolutionTopologyOptions = {}): Topology
 					summary: `Evolution v4 completed: ${archive.listFamilies().length} families, ${archive.listElites().length} archive entries. ${directorSummary}`.trim(),
 				};
 			} finally {
+				unregisterFamilyResolver?.();
 				unsubLiveArchive();
 				await closeRootDirectorOnce();
 				for (const refPath of candidateCheckouts.values()) {

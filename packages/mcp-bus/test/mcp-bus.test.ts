@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { EventBus, MemoryStore, Redactor, type ToolDefinition } from "@one-piece/core";
-import { boardTools, SwarmBoardService } from "@one-piece/module-board";
+import { boardTools, SwarmBoardService } from "@one-piece/module-reddit";
 import { createFrozenDispatcherTool, materializeToolSchemas, McpBusServer } from "../src/index.ts";
 
 async function rpc(url: string, token: string | undefined, body: unknown) {

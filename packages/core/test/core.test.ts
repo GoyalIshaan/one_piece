@@ -33,7 +33,7 @@ describe("core v2 invariants", () => {
 			"packages/store/src",
 			"packages/mcp-bus/src",
 			"packages/scheduler/src",
-			"packages/module-board/src",
+			"packages/module-reddit/src",
 			"packages/module-secrets/src",
 			"packages/module-workspace/src",
 			"packages/engine/src",

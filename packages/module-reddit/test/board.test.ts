@@ -15,7 +15,7 @@ describe("SwarmBoardService v3 & folded 5-tool Reddit/X MCP surface", () => {
 		const tools = new Map(boardTools(board, { resolveHandle: (id) => `handle-${id}` }).map((t) => [t.name, t]));
 		const runId = "run-search";
 
-		expect([...tools.keys()].sort()).toEqual(["board_edit", "board_post", "board_search", "board_visit", "board_wait"]);
+		expect([...tools.keys()].sort()).toEqual(["board_edit", "board_post", "board_react", "board_search", "board_visit", "board_wait"]);
 
 		const p1 = board.publish({
 			runId,
@@ -74,7 +74,7 @@ describe("SwarmBoardService v3 & folded 5-tool Reddit/X MCP surface", () => {
 
 		// Explicit truncation banner + title preserved even when body differs from summary
 		const longSearch = searchTool.execute({ topic: "shard-subtotal", query: "312" }, makeCtx(runId, "a2")) as { text: string };
-		expect(longSearch.text).toContain("by peer-1");
+		expect(longSearch.text).toContain("by @peer-1");
 		expect(longSearch.text).toContain("Title: Seat 0 subtotal is 312");
 		expect(longSearch.text).toContain(`call board_visit("${p1.id}") for full body`);
 

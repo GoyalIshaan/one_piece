@@ -150,7 +150,31 @@ export type TaskPhase = Exclusive<
 export type TaskRecord = TaskFields & TaskPhase;
 export type ClaimedTaskRecord = Extract<TaskRecord, { status: "claimed" }>;
 
-export type BoardPostKind = "discovery" | "hypothesis" | "counterexample" | "dead_end" | "bound_estimate" | "update";
+export type BoardPostKind =
+	| "discovery"
+	| "hypothesis"
+	| "blocker"
+	| "counterexample"
+	| "dead_end"
+	| "bound_estimate"
+	| "question"
+	| "update";
+
+export const BOARD_POST_KINDS: readonly BoardPostKind[] = [
+	"discovery",
+	"hypothesis",
+	"blocker",
+	"counterexample",
+	"dead_end",
+	"bound_estimate",
+	"question",
+	"update",
+];
+
+export type BoardReactionKind = "useful" | "confirm" | "dispute";
+
+export const BOARD_REACTION_KINDS: readonly BoardReactionKind[] = ["useful", "confirm", "dispute"];
+
 export type BoardVisibility = "subtree" | "global";
 
 export interface BoardReference {
@@ -162,34 +186,37 @@ export interface BoardPost {
 	id: string;
 	runId: string;
 	board?: string;
-	/** Reddit/X-native channel name ("swarm" for global, "team-<subtreeId>" for local team boards). */
+	/** Swarm Reddit channel name ("swarm" for global, "team-<slug>" for local team boards). */
 	channel?: string;
 	topic: string;
-	/** Typed epistemic claim classification on the shared knowledge DAG (legacy/optional). */
+	/** Structured flair classification on the message board. */
 	kind?: BoardPostKind;
-	/** Subtree root identifier of the author (enables low-noise local digests). */
+	/** Subtree/family root identifier (enables low-noise local digests & accurate attribution). */
 	subtreeId?: string;
 	/** Visibility derived from channel ("swarm" -> global, "team-*" -> subtree). */
 	visibility?: BoardVisibility;
 	authorAgentId: string;
 	authorHandle?: string;
-	/** Resolved recipient agent IDs for explicit direct messages (`to`). */
+	/** @deprecated Legacy pre-Swarm-Reddit DM recipients; kept read-only for historical DB compatibility. */
 	toAgentIds?: string[];
 	/** Resolved agent IDs mentioned via `@handle` / `@agentId` in this post. */
 	mentions?: string[];
-	/** True when posted as an explicit DM (`to` specified without a public channel). */
+	/** @deprecated Legacy pre-Swarm-Reddit DM flag; new DMs live in the dedicated `dms` collection. */
 	isDm?: boolean;
-	summary: string;
+	/** Optional explicit or extracted 1-line title/headline (distinct from `body`). */
+	summary?: string;
 	body: string;
 	references?: BoardReference[];
 	artifactIds?: string[];
 	parentPostId?: string;
-	/** Direct reply target post ID (Board v3). */
+	/** Direct reply target post ID. */
 	replyToId?: string;
-	/** Quoted / crossposted source post ID (Board v3). */
+	/** Quoted / crossposted source post ID. */
 	quotedPostId?: string;
 	threadId?: string;
 	labels?: Record<string, string>;
+	/** Lightweight peer reactions keyed by reaction kind -> distinct peer agent IDs (no self-votes). */
+	reactions?: Partial<Record<BoardReactionKind, string[]>>;
 	supersedes?: string;
 	supersededBy?: string;
 	editedAt?: number;
@@ -198,6 +225,93 @@ export interface BoardPost {
 	seq?: number;
 	idempotencyKey?: string;
 	createdAt: number;
+}
+
+/** Private agent-to-agent direct message stored in the dedicated `dms` collection (away from the message board). */
+export interface DirectMessage {
+	id: string;
+	runId: string;
+	/** Canonical sorted participant key (e.g. "agt-a::agt-b") grouping private conversations. */
+	conversationKey: string;
+	threadId?: string;
+	replyToId?: string;
+	fromAgentId: string;
+	fromHandle?: string;
+	toAgentIds: string[];
+	toHandles?: string[];
+	body: string;
+	/** Optional public BoardPost ID referenced privately without commenting on the public board. */
+	aboutPostId?: string;
+	artifactIds?: string[];
+	/** Distinct agent IDs that have read this DM. */
+	readBy?: string[];
+	seq: number;
+	idempotencyKey?: string;
+	createdAt: number;
+}
+
+export type SteerType = "human" | "parent" | "director" | "insight_fanout";
+
+export type IncomingAgentEnvelope = Exclusive<
+	| { readonly kind: "dm"; readonly dm: DirectMessage }
+	| { readonly kind: "mention"; readonly post: BoardPost }
+	| {
+		readonly kind: "steer";
+		readonly steerId: string;
+		readonly fromAgentId: string;
+		readonly fromHandle?: string;
+		readonly steerType: SteerType;
+		readonly sourcePostId?: string;
+		readonly body: string;
+		readonly createdAt: number;
+	}
+>;
+
+export interface SwarmUserEntry {
+	readonly agentId: string;
+	readonly handle: string;
+	readonly role: Role;
+	readonly status: AgentStatus;
+	readonly subtreeId: string;
+	readonly familyName?: string;
+	readonly channel?: string;
+	readonly parentAgentId?: string;
+	readonly parentHandle?: string;
+	readonly findingCount: number;
+	readonly acceptedFindings: number;
+	readonly bestScore?: number;
+	readonly postCount: number;
+	readonly reachableForDm: boolean;
+	readonly isSelf?: boolean;
+	readonly isParent?: boolean;
+}
+
+export interface SwarmUserProfile extends SwarmUserEntry {
+	readonly hypothesis?: string;
+	readonly nicheTag?: string;
+	readonly childHandles: readonly string[];
+	readonly recentFindings: ReadonlyArray<{
+		readonly id: string;
+		readonly status: string;
+		readonly score?: number;
+		readonly claim: string;
+	}>;
+	readonly recentPosts: ReadonlyArray<{
+		readonly id: string;
+		readonly channel: string;
+		readonly kind?: BoardPostKind;
+		readonly topic: string;
+		readonly headline: string;
+	}>;
+}
+
+export interface DmConversationSummary {
+	readonly conversationKey: string;
+	readonly participantIds: readonly string[];
+	readonly participantHandles: readonly string[];
+	readonly messageCount: number;
+	readonly unreadCount: number;
+	readonly latest: DirectMessage;
 }
 
 // --- Evolution v4 (Director-Led Asynchronous Recursive GA) Types ---

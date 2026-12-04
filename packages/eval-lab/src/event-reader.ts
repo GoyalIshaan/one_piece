@@ -18,6 +18,7 @@ export interface PostDocSummary {
 	authorAgentId: string;
 	subtreeId?: string;
 	channel?: string;
+	kind?: string;
 	visibility?: string;
 	parentIds?: string[];
 	replyToId?: string;
@@ -25,6 +26,17 @@ export interface PostDocSummary {
 	supersededBy?: string;
 	outdated?: boolean;
 	labels?: Record<string, string>;
+	reactions?: Record<string, string[]>;
+}
+
+export interface DmDocSummary {
+	id: string;
+	conversationKey: string;
+	fromAgentId: string;
+	toAgentIds: string[];
+	aboutPostId?: string;
+	replyToId?: string;
+	createdAt: number;
 }
 
 export interface ReadRunEventsResult {
@@ -34,6 +46,7 @@ export interface ReadRunEventsResult {
 	modelIds: string[];
 	agentDocs: AgentDocSummary[];
 	postDocs: PostDocSummary[];
+	dmDocs: DmDocSummary[];
 }
 
 function classifyRole(rawRole: unknown): AgentRoleCategory {
@@ -65,12 +78,12 @@ function tableExists(db: DatabaseSync, table: string): boolean {
  */
 export function readRunEvents(dbPath: string, runId: string, maxSeq?: number): ReadRunEventsResult {
 	if (!existsSync(dbPath)) {
-		return { events: [], driverIds: [], modelIds: [], agentDocs: [], postDocs: [] };
+		return { events: [], driverIds: [], modelIds: [], agentDocs: [], postDocs: [], dmDocs: [] };
 	}
 	const db = new DatabaseSync(dbPath, { readOnly: true });
 	try {
 		if (!tableExists(db, "events")) {
-			return { events: [], driverIds: [], modelIds: [], agentDocs: [], postDocs: [] };
+			return { events: [], driverIds: [], modelIds: [], agentDocs: [], postDocs: [], dmDocs: [] };
 		}
 		const hasCausal = hasColumn(db, "events", "causal_parents");
 		const hasIdem = hasColumn(db, "events", "idempotency_key");
@@ -98,6 +111,7 @@ export function readRunEvents(dbPath: string, runId: string, maxSeq?: number): R
 		const modelSet = new Set<string>();
 		const agentDocs: AgentDocSummary[] = [];
 		const postDocs: PostDocSummary[] = [];
+		const dmDocs: DmDocSummary[] = [];
 		let recordedLedgerTokens: number | undefined;
 
 		if (tableExists(db, "docs")) {
@@ -172,6 +186,7 @@ export function readRunEvents(dbPath: string, runId: string, maxSeq?: number): R
 					authorAgentId: String(doc.authorAgentId ?? ""),
 					subtreeId: typeof doc.subtreeId === "string" ? doc.subtreeId : undefined,
 					channel: typeof doc.channel === "string" ? doc.channel : typeof doc.board === "string" ? doc.board : undefined,
+					kind: typeof doc.kind === "string" ? doc.kind : undefined,
 					visibility: typeof doc.visibility === "string" ? doc.visibility : undefined,
 					parentIds: citedIds.size ? [...citedIds] : undefined,
 					replyToId: typeof doc.replyToId === "string" ? doc.replyToId : undefined,
@@ -179,6 +194,24 @@ export function readRunEvents(dbPath: string, runId: string, maxSeq?: number): R
 					supersededBy: typeof doc.supersededBy === "string" ? doc.supersededBy : undefined,
 					outdated: doc.outdated === true ? true : undefined,
 					labels: doc.labels && typeof doc.labels === "object" ? (doc.labels as Record<string, string>) : undefined,
+					reactions: doc.reactions && typeof doc.reactions === "object" ? (doc.reactions as Record<string, string[]>) : undefined,
+				});
+			}
+
+			const dmRows = db
+				.prepare("SELECT data FROM docs WHERE collection = 'dms' AND run_id = ?")
+				.all(runId) as Array<{ data: string }>;
+			for (const row of dmRows) {
+				const doc = JSON.parse(row.data) as Record<string, unknown>;
+				if (typeof doc.id !== "string") continue;
+				dmDocs.push({
+					id: doc.id,
+					conversationKey: String(doc.conversationKey ?? ""),
+					fromAgentId: String(doc.fromAgentId ?? ""),
+					toAgentIds: Array.isArray(doc.toAgentIds) ? doc.toAgentIds.filter((x): x is string => typeof x === "string") : [],
+					aboutPostId: typeof doc.aboutPostId === "string" ? doc.aboutPostId : undefined,
+					replyToId: typeof doc.replyToId === "string" ? doc.replyToId : undefined,
+					createdAt: typeof doc.createdAt === "number" ? doc.createdAt : 0,
 				});
 			}
 		}
@@ -228,6 +261,7 @@ export function readRunEvents(dbPath: string, runId: string, maxSeq?: number): R
 			modelIds: [...modelSet].sort(),
 			agentDocs,
 			postDocs,
+			dmDocs,
 		};
 	} finally {
 		db.close();

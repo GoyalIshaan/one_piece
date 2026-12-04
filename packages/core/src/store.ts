@@ -8,6 +8,8 @@ import type {
 	AgentRecord,
 	ArtifactRecord,
 	BoardPost,
+	BoardReactionKind,
+	DirectMessage,
 	Finding,
 	Job,
 	ProviderQuotaRecord,
@@ -35,6 +37,7 @@ export interface Documents {
 	agents: AgentRecord;
 	tasks: TaskRecord;
 	posts: BoardPost;
+	dms: DirectMessage;
 	artifacts: ArtifactRecord;
 	findings: Finding;
 	jobs: Job;
@@ -90,6 +93,55 @@ export function applyBoardPostLabels(post: BoardPost | undefined, update: BoardP
 	return { ok: true, post: next };
 }
 
+export interface BoardPostReactionUpdate {
+	actorId: string;
+	reaction: BoardReactionKind;
+	remove?: boolean;
+	/** Allow external/human actors to react even if actorId is not an agent. Self-reactions are always rejected. */
+	allowSelf?: boolean;
+}
+
+export type BoardPostReactionResult =
+	| { readonly ok: true; readonly post: BoardPost; readonly changed: boolean; readonly reason?: never }
+	| { readonly ok: false; readonly reason: "not_found" | "self_reaction"; readonly post?: never; readonly changed?: never };
+
+export function applyBoardPostReaction(post: BoardPost | undefined, update: BoardPostReactionUpdate): BoardPostReactionResult {
+	if (!post) return { ok: false, reason: "not_found" };
+	if (!update.allowSelf && post.authorAgentId === update.actorId) {
+		return { ok: false, reason: "self_reaction" };
+	}
+	const current: Partial<Record<BoardReactionKind, string[]>> = {};
+	if (post.reactions) {
+		for (const [k, list] of Object.entries(post.reactions)) {
+			if (Array.isArray(list) && list.length) {
+				current[k as BoardReactionKind] = [...list];
+			}
+		}
+	}
+	const list = current[update.reaction] ?? [];
+	const idx = list.indexOf(update.actorId);
+	let changed = false;
+	if (update.remove) {
+		if (idx >= 0) {
+			list.splice(idx, 1);
+			changed = true;
+		}
+		if (list.length > 0) current[update.reaction] = list;
+		else delete current[update.reaction];
+	} else {
+		if (idx < 0) {
+			list.push(update.actorId);
+			changed = true;
+		}
+		current[update.reaction] = list;
+	}
+	const next: BoardPost = {
+		...post,
+		reactions: Object.keys(current).length ? current : undefined,
+	};
+	return { ok: true, post: next, changed };
+}
+
 export interface Store {
 	appendEvent(event: Omit<HarnessEvent, "seq">): number;
 	events(runId: string, query?: EventQuery): HarnessEvent[];
@@ -99,6 +151,9 @@ export interface Store {
 	listBoardPosts?(runId: string, board?: string, cites?: string): BoardPost[];
 	findBoardPostByIdempotencyKey?(runId: string, idempotencyKey: string): BoardPost | undefined;
 	updateBoardPostLabels?(postId: string, update: BoardPostLabelUpdate): BoardPostLabelResult;
+	updateBoardPostReaction?(postId: string, update: BoardPostReactionUpdate): BoardPostReactionResult;
+	listDirectMessages?(runId: string, opts?: { participantAgentId?: string; conversationKey?: string }): DirectMessage[];
+	markDirectMessagesRead?(dmIds: readonly string[], readerAgentId: string): number;
 	/** Atomically acquire or reclaim an expired lease on a task, bumping its fencingToken. */
 	claimTaskLease(runId: string, taskId: string, agentId: string, ttlMs: number, now?: number): LeaseClaimResult;
 	renewTaskLease(taskId: string, agentId: string, fencingToken: number, ttlMs: number, now?: number): boolean;
@@ -179,6 +234,45 @@ export class MemoryStore implements Store {
 		const res = applyBoardPostLabels(this.get("posts", postId), update);
 		if (res.ok) this.put("posts", res.post);
 		return res;
+	}
+
+	updateBoardPostReaction(postId: string, update: BoardPostReactionUpdate): BoardPostReactionResult {
+		const res = applyBoardPostReaction(this.get("posts", postId), update);
+		if (res.ok && res.changed) this.put("posts", res.post);
+		return res;
+	}
+
+	listDirectMessages(runId: string, opts: { participantAgentId?: string; conversationKey?: string } = {}): DirectMessage[] {
+		return this.list("dms", { runId })
+			.filter((dm) => {
+				if (opts.conversationKey && dm.conversationKey !== opts.conversationKey) return false;
+				if (
+					opts.participantAgentId &&
+					dm.fromAgentId !== opts.participantAgentId &&
+					!dm.toAgentIds.includes(opts.participantAgentId)
+				) {
+					return false;
+				}
+				return true;
+			})
+			.sort((a, b) => a.seq - b.seq || a.createdAt - b.createdAt);
+	}
+
+	markDirectMessagesRead(dmIds: readonly string[], readerAgentId: string): number {
+		let updatedCount = 0;
+		for (const id of dmIds) {
+			const dm = this.get("dms", id);
+			if (!dm) continue;
+			if (dm.fromAgentId === readerAgentId) continue;
+			if (dm.readBy?.includes(readerAgentId)) continue;
+			const next: DirectMessage = {
+				...dm,
+				readBy: [...(dm.readBy ?? []), readerAgentId],
+			};
+			this.put("dms", next);
+			updatedCount += 1;
+		}
+		return updatedCount;
 	}
 
 	claimTaskLease(runId: string, taskId: string, agentId: string, ttlMs: number, now = Date.now()): LeaseClaimResult {

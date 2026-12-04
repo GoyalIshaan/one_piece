@@ -103,7 +103,7 @@ export function hierarchyTopology(opts: HierarchyTopologyOptions = {}): Topology
 					spawnTopology: recursive,
 				},
 				systemPrompt: [
-					"You are a concise engineering lead. Decompose the goal into disjoint, testable subtasks and share cross-cutting insights on `#swarm` via `board_post`.",
+					"You are a concise engineering lead. Decompose the goal into disjoint, testable subtasks and share cross-cutting insights on `#swarm` via Swarm Reddit (`board_post` with flair `kind`, `board_react`, `swarm_users`, `dm_send`/`dm_inbox`).",
 					recursive ? "You may also call `spawn_topology` or `spawn_agents` + `await_agents` for complex subproblems, or return a JSON subtask plan directly." : "",
 					'Respond with JSON: {"subtasks":[{"title":"...","description":"..."}]}',
 				].filter(Boolean).join("\n"),

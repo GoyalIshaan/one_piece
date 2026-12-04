@@ -16,6 +16,7 @@ const LEGITIMATE_POLL_TOOLS = [
 	"evo_await",
 	"await_agents",
 	"board_wait",
+	"dm_inbox",
 	"evo_archive_status",
 	"inspect_children",
 	"job_status",

@@ -1,4 +1,15 @@
-import type { AgentRecord, BoardPost, Finding, HarnessEvent, ProviderQuotaRecord, Run, Store } from "@one-piece/core";
+import type { AgentRecord, BoardPost, DirectMessage, Finding, HarnessEvent, Job, ProviderQuotaRecord, Run, Store } from "@one-piece/core";
+
+export type SpendGroup = "core_worker" | "orchestration" | "extracurricular";
+export type SpendSubcategory =
+	| "worker"
+	| "planner"
+	| "bound_analyst"
+	| "dreamer"
+	| "reviewer"
+	| "integrator"
+	| "sidekick"
+	| "wrapup";
 
 export interface ProviderTelemetryRow {
 	driverId: string;
@@ -35,6 +46,8 @@ export interface RoleTelemetryRow {
 
 export interface AgentTelemetrySummary {
 	agentId: string;
+	spendGroup: SpendGroup;
+	spendSubcategory: SpendSubcategory;
 	turns: number;
 	tokens: number;
 	inputTokens: number;
@@ -51,7 +64,10 @@ export interface AgentTelemetrySummary {
 	mcpCalls: number;
 	toolErrors: number;
 	lastTool?: string;
+	lastToolArgs?: string;
 	lastToolAt?: number;
+	lastEventType?: string;
+	lastEventSummary?: string;
 	lastActivityAt?: number;
 	lastTurnStatus?: string;
 	lastDiffSha?: string;
@@ -75,13 +91,111 @@ export interface FamilyTelemetryRow {
 	bestScore: number | null;
 	agentIds: string[];
 	runningAgents: number;
+	doneAgents: number;
+	parkedAgents: number;
+	failedAgents: number;
 	turns: number;
 	tokens: number;
+	inputTokens: number;
+	cachedTokens: number;
+	outputTokens: number;
+	reasoningTokens: number;
 	usd: number;
+	execMs: number;
 	postCount: number;
 	findingCount: number;
 	acceptedFindings: number;
 	launchedAt?: number;
+	lastActivityAt?: number;
+	latestSummary?: string;
+	activeWorkPreview?: string;
+}
+
+export interface JevDecisionCall {
+	seq: number;
+	ts: number;
+	purpose: string;
+	provider: string;
+	model: string;
+	questionCount: number;
+	inputTokens: number;
+	outputTokens: number;
+	usd: number;
+	latencyMs: number;
+	choice?: string;
+	confidence?: number;
+	probabilities?: Record<string, number>;
+	nodeId?: string;
+}
+
+export interface JevPurposeRow {
+	purpose: string;
+	calls: number;
+	questions: number;
+	inputTokens: number;
+	usd: number;
+	totalLatencyMs: number;
+	avgLatencyMs: number;
+}
+
+export interface JevTelemetry {
+	calls: number;
+	questions: number;
+	inputTokens: number;
+	outputTokens: number;
+	usd: number;
+	totalLatencyMs: number;
+	avgLatencyMs: number;
+	providers: string[];
+	models: string[];
+	byPurpose: JevPurposeRow[];
+	recentCalls: JevDecisionCall[];
+}
+
+export interface SpendBucketRow {
+	id: string;
+	label: string;
+	agents: number;
+	callsOrTurns: number;
+	tokens: number;
+	inputTokens: number;
+	cachedTokens: number;
+	outputTokens: number;
+	reasoningTokens: number;
+	usd: number;
+	execMs: number;
+	shareOfTotalTokens: number;
+}
+
+export interface ExtracurricularRow {
+	id: SpendSubcategory;
+	label: string;
+	description: string;
+	agents: number;
+	running: number;
+	turns: number;
+	tokens: number;
+	inputTokens: number;
+	cachedTokens: number;
+	outputTokens: number;
+	reasoningTokens: number;
+	usd: number;
+	execMs: number;
+	agentIds: string[];
+}
+
+export interface SpendBreakdown {
+	grandTotalTokens: number;
+	grandTotalUsd: number;
+	agentTokens: number;
+	agentUsd: number;
+	jevTokens: number;
+	jevUsd: number;
+	extracurricularTokens: number;
+	extracurricularUsd: number;
+	buckets: SpendBucketRow[];
+	extracurricularByCategory: ExtracurricularRow[];
+	computeUnits: Record<string, number>;
 }
 
 export interface CrossoverEdge {
@@ -147,6 +261,34 @@ export interface MilestoneEvent {
 	data: Record<string, unknown>;
 }
 
+export interface BoardDeliveryReceipt {
+	recipientAgentId: string;
+	via: string;
+	ts: number;
+}
+
+export interface SteerEventRow {
+	seq: number;
+	ts: number;
+	steerId: string;
+	fromAgentId: string;
+	fromHandle?: string;
+	targetAgentId: string;
+	targetHandle?: string;
+	steerType: string;
+	sourcePostId?: string;
+	body: string;
+	via: string;
+}
+
+export interface RedditTelemetryStats {
+	publicPosts: number;
+	dmCount: number;
+	steerCount: number;
+	reactionCount: number;
+	flairsByKind: Record<string, number>;
+}
+
 export interface RunTelemetry {
 	totalEvents: number;
 	lastSeq: number;
@@ -186,9 +328,79 @@ export interface RunTelemetry {
 	crossovers: CrossoverEdge[];
 	subtopologies: SubtopologySpan[];
 	spendSeries: SpendPoint[];
+	jev: JevTelemetry;
+	spendBreakdown: SpendBreakdown;
+	boardDeliveries: Record<string, BoardDeliveryReceipt[]>;
+	steers: SteerEventRow[];
+	redditStats: RedditTelemetryStats;
 	quotaEvents: QuotaGovernorEvent[];
 	milestones: MilestoneEvent[];
 	boundsHistory: Array<{ seq: number; ts: number; data: Record<string, unknown> }>;
+}
+
+const EXTRACURRICULAR_META: Record<
+	Exclude<SpendSubcategory, "worker" | "planner">,
+	{ label: string; description: string }
+> = {
+	bound_analyst: {
+		label: "Roofline Bound Analyst",
+		description: "First-principles ceiling & bottleneck orientation / mid-run refinements",
+	},
+	dreamer: {
+		label: "Field Guide / Dreamer",
+		description: "Wave-boundary Field Guide LLM consolidation",
+	},
+	reviewer: {
+		label: "Trust Reviewers & Adjudicators",
+		description: "Blind independent verification, transcript audits & tie-breaking",
+	},
+	integrator: {
+		label: "Integrators & Conflict Repair",
+		description: "Semantic merge, refinery conflict resolvers & trunk repair",
+	},
+	sidekick: {
+		label: "Sidekick Explorers",
+		description: "Disposable read-only codebase exploration helpers",
+	},
+	wrapup: {
+		label: "Closeout / Wrap-up",
+		description: "Final director wrap-up & closeout synthesis",
+	},
+};
+
+export function classifyAgentSpendCategory(agent?: Pick<AgentRecord, "handle" | "role">): {
+	group: SpendGroup;
+	subcategory: SpendSubcategory;
+} {
+	const handle = (agent?.handle ?? "").toLowerCase();
+	const role = (agent?.role ?? "").toLowerCase();
+	if (handle.startsWith("bound-analyst") || handle.includes("roofline")) {
+		return { group: "extracurricular", subcategory: "bound_analyst" };
+	}
+	if (handle === "dreamer" || handle.startsWith("dreamer-")) {
+		return { group: "extracurricular", subcategory: "dreamer" };
+	}
+	if (role === "reviewer" || handle.includes("reviewer") || handle.includes("adjudicator")) {
+		return { group: "extracurricular", subcategory: "reviewer" };
+	}
+	if (
+		role === "integrator" ||
+		handle.includes("integrator") ||
+		handle.endsWith("-resolver") ||
+		handle.endsWith("-repair")
+	) {
+		return { group: "extracurricular", subcategory: "integrator" };
+	}
+	if (role === "explorer" || handle.startsWith("sidekick")) {
+		return { group: "extracurricular", subcategory: "sidekick" };
+	}
+	if (handle.includes("wrapup")) {
+		return { group: "extracurricular", subcategory: "wrapup" };
+	}
+	if (role === "planner" || role === "root") {
+		return { group: "orchestration", subcategory: "planner" };
+	}
+	return { group: "core_worker", subcategory: "worker" };
 }
 
 function num(v: unknown): number {
@@ -199,9 +411,12 @@ function str(v: unknown): string | undefined {
 	return typeof v === "string" && v.length > 0 ? v : undefined;
 }
 
-function emptyAgentSummary(agentId: string): AgentTelemetrySummary {
+function emptyAgentSummary(agentId: string, agent?: Pick<AgentRecord, "handle" | "role">): AgentTelemetrySummary {
+	const cat = classifyAgentSpendCategory(agent);
 	return {
 		agentId,
+		spendGroup: cat.group,
+		spendSubcategory: cat.subcategory,
 		turns: 0,
 		tokens: 0,
 		inputTokens: 0,
@@ -238,17 +453,19 @@ export function buildRunTelemetry(params: {
 	run: Run;
 	agents: readonly AgentRecord[];
 	posts: readonly BoardPost[];
+	dms?: readonly DirectMessage[];
 	findings: readonly Finding[];
 	quotas: readonly ProviderQuotaRecord[];
 	events: readonly HarnessEvent[];
+	jobs?: readonly Job[];
 }): RunTelemetry {
-	const { run, agents, posts, findings, quotas, events } = params;
+	const { run, agents, posts, dms = [], findings, quotas, events, jobs = [] } = params;
 
 	const agentMap = new Map<string, AgentRecord>();
 	const byAgentMap = new Map<string, AgentTelemetrySummary>();
 	for (const a of agents) {
 		agentMap.set(a.id, a);
-		const summary = emptyAgentSummary(a.id);
+		const summary = emptyAgentSummary(a.id, a);
 		summary.turns = a.turns || 0;
 		summary.tokens = num(a.spent?.tokens);
 		summary.usd = num(a.spent?.usd);
@@ -261,7 +478,7 @@ export function buildRunTelemetry(params: {
 	const getAgentSummary = (id: string): AgentTelemetrySummary => {
 		let s = byAgentMap.get(id);
 		if (!s) {
-			s = emptyAgentSummary(id);
+			s = emptyAgentSummary(id, agentMap.get(id));
 			byAgentMap.set(id, s);
 		}
 		return s;
@@ -320,18 +537,27 @@ export function buildRunTelemetry(params: {
 	const ensureFamily = (id: string, fallbackName?: string, channel?: string, depth = 1): FamilyTelemetryRow => {
 		let fam = familyMap.get(id);
 		if (!fam) {
+			const agentNamed = agentMap.get(id)?.handle;
 			fam = {
 				id,
-				name: fallbackName || (id === "root" ? "root" : id),
+				name: fallbackName || (id === "root" ? "root" : agentNamed || id),
 				channel: channel || (id === "root" ? "swarm" : `team-${id}`),
 				depth: id === "root" ? 0 : depth,
 				status: "active",
 				bestScore: null,
 				agentIds: [],
 				runningAgents: 0,
+				doneAgents: 0,
+				parkedAgents: 0,
+				failedAgents: 0,
 				turns: 0,
 				tokens: 0,
+				inputTokens: 0,
+				cachedTokens: 0,
+				outputTokens: 0,
+				reasoningTokens: 0,
 				usd: 0,
+				execMs: 0,
 				postCount: 0,
 				findingCount: 0,
 				acceptedFindings: 0,
@@ -344,6 +570,18 @@ export function buildRunTelemetry(params: {
 	const crossoverMap = new Map<string, CrossoverEdge>();
 	const subtopoMap = new Map<string, SubtopologySpan>();
 	const toolCounts = new Map<string, { calls: number; errors: number; durSum: number; durCount: number }>();
+
+	const jevCalls: JevDecisionCall[] = [];
+	const jevPurposeMap = new Map<string, JevPurposeRow>();
+	const jevProviderSet = new Set<string>();
+	const jevModelSet = new Set<string>();
+	const boardDeliveriesMap = new Map<string, BoardDeliveryReceipt[]>();
+	const steers: SteerEventRow[] = [];
+	let jevTotalQuestions = 0;
+	let jevTotalInputTokens = 0;
+	let jevTotalOutputTokens = 0;
+	let jevTotalUsd = 0;
+	let jevTotalLatencyMs = 0;
 
 	const eventCounts: Record<string, number> = {};
 	const spendSeriesRaw: SpendPoint[] = [];
@@ -387,12 +625,16 @@ export function buildRunTelemetry(params: {
 		if (nodeId) {
 			const s = getAgentSummary(nodeId);
 			s.lastActivityAt = ev.ts;
+			s.lastEventType = ev.type;
 		}
 
 		switch (ev.type) {
 			case "agent.spawned": {
 				const aid = str(d.agentId) ?? nodeId;
-				if (aid) liveAgents.add(aid);
+				if (aid) {
+					liveAgents.add(aid);
+					getAgentSummary(aid).lastEventSummary = `Spawned as ${str(d.role) ?? "worker"} on ${str(d.driverId) ?? "driver"}`;
+				}
 				break;
 			}
 			case "agent.status": {
@@ -401,6 +643,7 @@ export function buildRunTelemetry(params: {
 				if (aid && st) {
 					if (st === "running") liveAgents.add(aid);
 					else if (st === "done" || st === "failed" || st === "stopped" || st === "stalled") liveAgents.delete(aid);
+					getAgentSummary(aid).lastEventSummary = `Status → ${st}${str(d.reason) ? ` (${str(d.reason)!.slice(0, 90)})` : ""}`;
 				}
 				break;
 			}
@@ -489,6 +732,7 @@ export function buildRunTelemetry(params: {
 					agentEventTurns.set(aid, (agentEventTurns.get(aid) ?? 0) + 1);
 					if (str(d.status)) s.lastTurnStatus = str(d.status);
 					if (str(d.diffSha)) s.lastDiffSha = str(d.diffSha);
+					s.lastEventSummary = `Turn #${num(d.turn) || agentEventTurns.get(aid) || 1}${str(d.status) ? ` (${str(d.status)})` : ""}${str(d.error) ? ` · error: ${str(d.error)!.slice(0, 70)}` : ""}`;
 				}
 
 				// Fallback if a trace recorded agent.turn without budget.charged
@@ -500,6 +744,7 @@ export function buildRunTelemetry(params: {
 			case "mcp.tool_call": {
 				const tool = str(d.tool) ?? "unknown";
 				const isMcp = ev.type === "mcp.tool_call" || Boolean(d.isMcp);
+				const argsPreview = str(d.argsPreview);
 				totalToolCalls += 1;
 				if (isMcp) totalMcpCalls += 1;
 				const tc = toolCounts.get(tool) ?? { calls: 0, errors: 0, durSum: 0, durCount: 0 };
@@ -510,8 +755,69 @@ export function buildRunTelemetry(params: {
 					s.toolCalls += 1;
 					if (isMcp) s.mcpCalls += 1;
 					s.lastTool = tool;
+					s.lastToolArgs = argsPreview?.slice(0, 120);
 					s.lastToolAt = ev.ts;
+					s.lastEventSummary = `${tool}${argsPreview ? ` · ${argsPreview.slice(0, 90)}` : ""}`;
 				}
+				break;
+			}
+			case "decision.evaluated": {
+				const purpose = str(d.purpose) ?? "decision";
+				const provider = str(d.provider) ?? "typesafe-jev";
+				const model = str(d.model) ?? "jev";
+				const questionCount = num(d.questionCount) || 1;
+				const inputTokens = num(d.inputTokens);
+				const outputTokens = num(d.outputTokens);
+				const usd = num(d.usd);
+				const latencyMs = num(d.latencyMs);
+				const choice = str(d.choice);
+				const confidence = typeof d.confidence === "number" && Number.isFinite(d.confidence) ? d.confidence : undefined;
+				const probabilities =
+					d.probabilities && typeof d.probabilities === "object" && !Array.isArray(d.probabilities)
+						? (d.probabilities as Record<string, number>)
+						: undefined;
+
+				jevProviderSet.add(provider);
+				jevModelSet.add(model);
+				jevTotalQuestions += questionCount;
+				jevTotalInputTokens += inputTokens;
+				jevTotalOutputTokens += outputTokens;
+				jevTotalUsd += usd;
+				jevTotalLatencyMs += latencyMs;
+
+				const pRow = jevPurposeMap.get(purpose) ?? {
+					purpose,
+					calls: 0,
+					questions: 0,
+					inputTokens: 0,
+					usd: 0,
+					totalLatencyMs: 0,
+					avgLatencyMs: 0,
+				};
+				pRow.calls += 1;
+				pRow.questions += questionCount;
+				pRow.inputTokens += inputTokens;
+				pRow.usd += usd;
+				pRow.totalLatencyMs += latencyMs;
+				pRow.avgLatencyMs = Math.round(pRow.totalLatencyMs / pRow.calls);
+				jevPurposeMap.set(purpose, pRow);
+
+				jevCalls.push({
+					seq: ev.seq,
+					ts: ev.ts,
+					purpose,
+					provider,
+					model,
+					questionCount,
+					inputTokens,
+					outputTokens,
+					usd,
+					latencyMs,
+					choice,
+					confidence,
+					probabilities,
+					nodeId,
+				});
 				break;
 			}
 			case "driver.tool_result":
@@ -530,6 +836,63 @@ export function buildRunTelemetry(params: {
 					tc.durCount += 1;
 				}
 				toolCounts.set(tool, tc);
+				break;
+			}
+			case "board.delivered": {
+				const postId = str(d.postId);
+				const recipientAgentId = str(d.recipientAgentId) ?? nodeId;
+				const via = str(d.via) ?? "delivered";
+				if (postId && recipientAgentId) {
+					const arr = boardDeliveriesMap.get(postId) ?? [];
+					if (!arr.some((x) => x.recipientAgentId === recipientAgentId)) {
+						arr.push({ recipientAgentId, via, ts: ev.ts });
+						boardDeliveriesMap.set(postId, arr);
+					}
+				}
+				break;
+			}
+			case "dm.delivered": {
+				const dmId = str(d.dmId);
+				const recipientAgentId = str(d.recipientAgentId) ?? nodeId;
+				const via = str(d.via) ?? "delivered";
+				if (dmId && recipientAgentId) {
+					const arr = boardDeliveriesMap.get(dmId) ?? [];
+					if (!arr.some((x) => x.recipientAgentId === recipientAgentId)) {
+						arr.push({ recipientAgentId, via, ts: ev.ts });
+						boardDeliveriesMap.set(dmId, arr);
+					}
+				}
+				break;
+			}
+			case "agent.steered": {
+				const fromAgentId = str(d.fromAgentId) ?? "os";
+				const from = str(d.fromHandle) ?? fromAgentId;
+				const targetAgentId = str(d.targetAgentId) ?? nodeId ?? "agent";
+				const target = str(d.targetHandle) ?? agentMap.get(targetAgentId)?.handle ?? targetAgentId;
+				const steerType = str(d.steerType) ?? "steer";
+				const body = str(d.body) ?? "";
+				const bodyPreview = body.replace(/\s+/g, " ").slice(0, 120);
+				steers.push({
+					seq: ev.seq,
+					ts: ev.ts,
+					steerId: str(d.steerId) ?? `str-${ev.seq}`,
+					fromAgentId,
+					fromHandle: from,
+					targetAgentId,
+					targetHandle: target,
+					steerType,
+					sourcePostId: str(d.sourcePostId),
+					body,
+					via: str(d.via) ?? "mcp_piggyback",
+				});
+				milestones.push({
+					seq: ev.seq,
+					ts: ev.ts,
+					type: ev.type,
+					nodeId: targetAgentId,
+					summary: `Steered @${target} (${steerType} from @${from}): ${bodyPreview}`,
+					data: d,
+				});
 				break;
 			}
 			case "driver.error": {
@@ -564,8 +927,10 @@ export function buildRunTelemetry(params: {
 			case "evolution.family_launched": {
 				const fid = str(d.familyId);
 				if (fid) {
-					const fam = ensureFamily(fid, str(d.name), `team-${fid}`, num(d.depth) || 1);
+					const chan = str(d.channel) ?? `team-${fid}`;
+					const fam = ensureFamily(fid, str(d.name), chan, num(d.depth) || 1);
 					fam.name = str(d.name) ?? fam.name;
+					fam.channel = chan;
 					fam.parentFamilyId = str(d.parentFamilyId) ?? fam.parentFamilyId;
 					fam.directorAgentId = str(d.directorAgentId) ?? nodeId;
 					fam.hypothesis = str(d.hypothesis);
@@ -854,14 +1219,36 @@ export function buildRunTelemetry(params: {
 		}
 	}
 
-	// Reconcile per-agent summaries and role aggregates
+	// Reconcile per-agent summaries, role aggregates, families, and spend buckets
 	const roleMap = new Map<string, RoleTelemetryRow>();
+	const extraCatMap = new Map<SpendSubcategory, ExtracurricularRow>();
+	const groupTotals: Record<
+		SpendGroup,
+		{
+			agents: number;
+			turns: number;
+			tokens: number;
+			inputTokens: number;
+			cachedTokens: number;
+			outputTokens: number;
+			reasoningTokens: number;
+			usd: number;
+			execMs: number;
+		}
+	> = {
+		core_worker: { agents: 0, turns: 0, tokens: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, reasoningTokens: 0, usd: 0, execMs: 0 },
+		orchestration: { agents: 0, turns: 0, tokens: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, reasoningTokens: 0, usd: 0, execMs: 0 },
+		extracurricular: { agents: 0, turns: 0, tokens: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, reasoningTokens: 0, usd: 0, execMs: 0 },
+	};
 	let execMsTotal = 0;
 	let providerWaitTotal = 0;
 	let parkedWaitTotal = 0;
 
 	for (const a of agents) {
 		const s = getAgentSummary(a.id);
+		const cat = classifyAgentSpendCategory(a);
+		s.spendGroup = cat.group;
+		s.spendSubcategory = cat.subcategory;
 		const evTok = agentEventTokens.get(a.id) ?? 0;
 		const evUsd = agentEventUsd.get(a.id) ?? 0;
 		const evTurns = agentEventTurns.get(a.id) ?? 0;
@@ -874,6 +1261,50 @@ export function buildRunTelemetry(params: {
 		execMsTotal += s.execMs;
 		providerWaitTotal += s.providerWaitMs;
 		parkedWaitTotal += s.parkedWaitMs;
+
+		const gt = groupTotals[cat.group];
+		gt.agents += 1;
+		gt.turns += s.turns;
+		gt.tokens += s.tokens;
+		gt.inputTokens += s.inputTokens;
+		gt.cachedTokens += s.cachedTokens;
+		gt.outputTokens += s.outputTokens;
+		gt.reasoningTokens += s.reasoningTokens;
+		gt.usd += s.usd;
+		gt.execMs += s.execMs;
+
+		if (cat.group === "extracurricular") {
+			const subKey = cat.subcategory as Exclude<SpendSubcategory, "worker" | "planner">;
+			const meta = EXTRACURRICULAR_META[subKey];
+			const ex = extraCatMap.get(subKey) ?? {
+				id: subKey,
+				label: meta.label,
+				description: meta.description,
+				agents: 0,
+				running: 0,
+				turns: 0,
+				tokens: 0,
+				inputTokens: 0,
+				cachedTokens: 0,
+				outputTokens: 0,
+				reasoningTokens: 0,
+				usd: 0,
+				execMs: 0,
+				agentIds: [],
+			};
+			ex.agents += 1;
+			if (a.status === "running") ex.running += 1;
+			ex.turns += s.turns;
+			ex.tokens += s.tokens;
+			ex.inputTokens += s.inputTokens;
+			ex.cachedTokens += s.cachedTokens;
+			ex.outputTokens += s.outputTokens;
+			ex.reasoningTokens += s.reasoningTokens;
+			ex.usd += s.usd;
+			ex.execMs += s.execMs;
+			ex.agentIds.push(a.id);
+			extraCatMap.set(subKey, ex);
+		}
 
 		const roleRow = roleMap.get(a.role) ?? {
 			role: a.role,
@@ -894,19 +1325,42 @@ export function buildRunTelemetry(params: {
 
 		// Attach agent to family
 		const famId = a.subtreeId || "root";
-		const fam = ensureFamily(famId, famId === "root" ? "root" : famId, a.boardChannel, a.depth ?? (famId === "root" ? 0 : 1));
+		const fam = ensureFamily(
+			famId,
+			famId === "root" ? "root" : agentMap.get(famId)?.handle || famId,
+			a.boardChannel,
+			a.depth ?? (famId === "root" ? 0 : 1),
+		);
 		if (!fam.agentIds.includes(a.id)) fam.agentIds.push(a.id);
 		if (a.status === "running") fam.runningAgents += 1;
+		else if (a.status === "done") fam.doneAgents += 1;
+		else if (a.status === "parked" || a.status === "pending") fam.parkedAgents += 1;
+		else fam.failedAgents += 1;
 		fam.turns += s.turns;
 		fam.tokens += s.tokens;
+		fam.inputTokens += s.inputTokens;
+		fam.cachedTokens += s.cachedTokens;
+		fam.outputTokens += s.outputTokens;
+		fam.reasoningTokens += s.reasoningTokens;
 		fam.usd += s.usd;
+		fam.execMs += s.execMs;
+		if (s.lastActivityAt && (!fam.lastActivityAt || s.lastActivityAt > fam.lastActivityAt)) {
+			fam.lastActivityAt = s.lastActivityAt;
+		}
 	}
 
-	// Reconcile posts and findings into families
+	// Reconcile public board posts and findings into families (matching subtreeId OR target channel; excluding legacy DMs)
+	const familyByChannel = new Map<string, FamilyTelemetryRow>();
+	for (const fam of familyMap.values()) {
+		if (fam.channel) familyByChannel.set(fam.channel.replace(/^#+/, ""), fam);
+	}
 	for (const post of posts) {
+		if (post.isDm || post.channel === "dm" || post.board === "dm") continue;
+		const postChan = (post.channel ?? post.board ?? "").replace(/^#+/, "");
 		const author = agentMap.get(post.authorAgentId);
-		const famId = post.subtreeId || author?.subtreeId || "root";
-		const fam = familyMap.get(famId);
+		const fam =
+			(postChan ? familyByChannel.get(postChan) : undefined) ??
+			familyMap.get(post.subtreeId || author?.subtreeId || "root");
 		if (fam) fam.postCount += 1;
 	}
 	for (const f of findings) {
@@ -926,6 +1380,40 @@ export function buildRunTelemetry(params: {
 		if (fam.status === "active" && fam.runningAgents === 0 && run.status !== "running" && fam.agentIds.length > 0) {
 			fam.status = "done";
 		}
+		// Compute concise subtree summary and live activity preview
+		const famAgents = fam.agentIds.map((id) => agentMap.get(id)).filter((x): x is AgentRecord => Boolean(x));
+		const runningPreview = famAgents
+			.filter((a) => a.status === "running")
+			.slice(0, 3)
+			.map((a) => {
+				const st = byAgentMap.get(a.id);
+				return `${a.handle}: ${st?.lastTool ?? st?.lastEventSummary ?? "running"}`;
+			});
+		if (runningPreview.length > 0) {
+			fam.activeWorkPreview = runningPreview.join(" · ");
+		} else {
+			const recent = [...famAgents].sort((a, b) => (byAgentMap.get(b.id)?.lastActivityAt ?? b.updatedAt) - (byAgentMap.get(a.id)?.lastActivityAt ?? a.updatedAt))[0];
+			if (recent) {
+				const st = byAgentMap.get(recent.id);
+				fam.activeWorkPreview = `${recent.handle} (${recent.status})${st?.lastTool ? ` · last: ${st.lastTool}` : ""}`;
+			}
+		}
+		const director = fam.directorAgentId ? agentMap.get(fam.directorAgentId) : undefined;
+		const summarizedAgent =
+			(director?.summary ? director : undefined) ??
+			[...famAgents].sort((a, b) => b.updatedAt - a.updatedAt).find((a) => Boolean(a.summary?.trim()));
+		if (summarizedAgent?.summary) {
+			fam.latestSummary = summarizedAgent.summary;
+		} else {
+			const topFinding = findings
+				.filter((f) => (agentMap.get(f.authorAgentId)?.subtreeId || "root") === fam.id)
+				.sort((a, b) => (b.score ?? -Infinity) - (a.score ?? -Infinity) || b.updatedAt - a.updatedAt)[0];
+			if (topFinding) {
+				fam.latestSummary = `${topFinding.claim}${topFinding.summary ? ` — ${topFinding.summary}` : ""}`;
+			} else if (fam.hypothesis) {
+				fam.latestSummary = fam.hypothesis;
+			}
+		}
 	}
 
 	// Reconcile run-level totals if store.spent is higher than event sum (e.g. truncated events)
@@ -933,6 +1421,149 @@ export function buildRunTelemetry(params: {
 	const runSpentUsd = num(run.spent?.usd);
 	if (runSpentTokens > totalTokens) totalTokens = runSpentTokens;
 	if (runSpentUsd > totalUsd) totalUsd = runSpentUsd;
+
+	const jevTokensTotal = jevTotalInputTokens + jevTotalOutputTokens;
+	const jev: JevTelemetry = {
+		calls: jevCalls.length,
+		questions: jevTotalQuestions,
+		inputTokens: jevTotalInputTokens,
+		outputTokens: jevTotalOutputTokens,
+		usd: jevTotalUsd,
+		totalLatencyMs: jevTotalLatencyMs,
+		avgLatencyMs: jevCalls.length > 0 ? Math.round(jevTotalLatencyMs / jevCalls.length) : 0,
+		providers: [...jevProviderSet].sort(),
+		models: [...jevModelSet].sort(),
+		byPurpose: [...jevPurposeMap.values()].sort((a, b) => b.inputTokens - a.inputTokens || b.calls - a.calls),
+		recentCalls: jevCalls.slice(-100),
+	};
+
+	// Extract non-token compute units from run.spent and jobs
+	const KNOWN_SPENT_KEYS = new Set([
+		"tokens",
+		"usd",
+		"active_ms",
+		"worker_compute_ms",
+		"waited_ms",
+		"provider_waited_ms",
+		"parked_waited_ms",
+		"exec_ms",
+		"provider_wait_ms",
+		"parked_wait_ms",
+	]);
+	const computeUnits: Record<string, number> = {};
+	if (run.spent) {
+		for (const [k, v] of Object.entries(run.spent)) {
+			if (!KNOWN_SPENT_KEYS.has(k) && typeof v === "number" && Number.isFinite(v) && v > 0) {
+				computeUnits[k] = (computeUnits[k] ?? 0) + v;
+			}
+		}
+	}
+	for (const j of jobs) {
+		if (typeof j.unitsUsed === "number" && Number.isFinite(j.unitsUsed) && j.unitsUsed > 0) {
+			const poolKey = `job:${j.spec.pool}`;
+			computeUnits[poolKey] = (computeUnits[poolKey] ?? 0) + j.unitsUsed;
+		}
+	}
+
+	const attributedAgentTokens =
+		groupTotals.core_worker.tokens + groupTotals.orchestration.tokens + groupTotals.extracurricular.tokens;
+	const attributedAgentUsd =
+		groupTotals.core_worker.usd + groupTotals.orchestration.usd + groupTotals.extracurricular.usd;
+	const unattributedTokens = Math.max(0, totalTokens - attributedAgentTokens);
+	const unattributedUsd = Math.max(0, totalUsd - attributedAgentUsd);
+
+	const grandTotalTokens = Math.max(totalTokens, attributedAgentTokens) + jevTokensTotal;
+	const grandTotalUsd = Math.max(totalUsd, attributedAgentUsd) + jevTotalUsd;
+	const shareDenom = Math.max(1, grandTotalTokens);
+
+	const buckets: SpendBucketRow[] = [
+		{
+			id: "core_worker",
+			label: "Core Workers",
+			agents: groupTotals.core_worker.agents,
+			callsOrTurns: groupTotals.core_worker.turns,
+			tokens: groupTotals.core_worker.tokens,
+			inputTokens: groupTotals.core_worker.inputTokens,
+			cachedTokens: groupTotals.core_worker.cachedTokens,
+			outputTokens: groupTotals.core_worker.outputTokens,
+			reasoningTokens: groupTotals.core_worker.reasoningTokens,
+			usd: groupTotals.core_worker.usd,
+			execMs: groupTotals.core_worker.execMs,
+			shareOfTotalTokens: groupTotals.core_worker.tokens / shareDenom,
+		},
+		{
+			id: "orchestration",
+			label: "Directors & Planners",
+			agents: groupTotals.orchestration.agents,
+			callsOrTurns: groupTotals.orchestration.turns,
+			tokens: groupTotals.orchestration.tokens,
+			inputTokens: groupTotals.orchestration.inputTokens,
+			cachedTokens: groupTotals.orchestration.cachedTokens,
+			outputTokens: groupTotals.orchestration.outputTokens,
+			reasoningTokens: groupTotals.orchestration.reasoningTokens,
+			usd: groupTotals.orchestration.usd,
+			execMs: groupTotals.orchestration.execMs,
+			shareOfTotalTokens: groupTotals.orchestration.tokens / shareDenom,
+		},
+		{
+			id: "extracurricular",
+			label: "Extracurricular (Aux)",
+			agents: groupTotals.extracurricular.agents,
+			callsOrTurns: groupTotals.extracurricular.turns,
+			tokens: groupTotals.extracurricular.tokens,
+			inputTokens: groupTotals.extracurricular.inputTokens,
+			cachedTokens: groupTotals.extracurricular.cachedTokens,
+			outputTokens: groupTotals.extracurricular.outputTokens,
+			reasoningTokens: groupTotals.extracurricular.reasoningTokens,
+			usd: groupTotals.extracurricular.usd,
+			execMs: groupTotals.extracurricular.execMs,
+			shareOfTotalTokens: groupTotals.extracurricular.tokens / shareDenom,
+		},
+		{
+			id: "jev",
+			label: "Jev (System-1)",
+			agents: 0,
+			callsOrTurns: jev.calls,
+			tokens: jevTokensTotal,
+			inputTokens: jev.inputTokens,
+			cachedTokens: 0,
+			outputTokens: jev.outputTokens,
+			reasoningTokens: 0,
+			usd: jev.usd,
+			execMs: jev.totalLatencyMs,
+			shareOfTotalTokens: jevTokensTotal / shareDenom,
+		},
+	];
+	if (unattributedTokens > 0 || unattributedUsd > 0) {
+		buckets.push({
+			id: "unattributed",
+			label: "Unattributed / System",
+			agents: 0,
+			callsOrTurns: 0,
+			tokens: unattributedTokens,
+			inputTokens: 0,
+			cachedTokens: 0,
+			outputTokens: 0,
+			reasoningTokens: 0,
+			usd: unattributedUsd,
+			execMs: 0,
+			shareOfTotalTokens: unattributedTokens / shareDenom,
+		});
+	}
+
+	const spendBreakdown: SpendBreakdown = {
+		grandTotalTokens,
+		grandTotalUsd,
+		agentTokens: totalTokens,
+		agentUsd: totalUsd,
+		jevTokens: jevTokensTotal,
+		jevUsd: jevTotalUsd,
+		extracurricularTokens: groupTotals.extracurricular.tokens,
+		extracurricularUsd: groupTotals.extracurricular.usd,
+		buckets,
+		extracurricularByCategory: [...extraCatMap.values()].sort((a, b) => b.tokens - a.tokens || b.agents - a.agents),
+		computeUnits,
+	};
 
 	const globalCacheDenom = totalInput + totalCached;
 	const cacheHitRate = globalCacheDenom > 0 ? totalCached / globalCacheDenom : null;
@@ -968,6 +1599,35 @@ export function buildRunTelemetry(params: {
 
 	const byAgent: Record<string, AgentTelemetrySummary> = {};
 	for (const [k, v] of byAgentMap.entries()) byAgent[k] = v;
+
+	const boardDeliveries: Record<string, BoardDeliveryReceipt[]> = {};
+	for (const [k, v] of boardDeliveriesMap.entries()) boardDeliveries[k] = v;
+
+	const flairsByKind: Record<string, number> = {};
+	let publicPostsCount = 0;
+	let legacyDmCount = 0;
+	let reactionCount = 0;
+	for (const p of posts) {
+		if (p.isDm || p.channel === "dm" || p.board === "dm") {
+			legacyDmCount += 1;
+			continue;
+		}
+		publicPostsCount += 1;
+		const k = p.kind ?? "update";
+		flairsByKind[k] = (flairsByKind[k] ?? 0) + 1;
+		if (p.reactions) {
+			for (const list of Object.values(p.reactions)) {
+				if (Array.isArray(list)) reactionCount += list.length;
+			}
+		}
+	}
+	const redditStats: RedditTelemetryStats = {
+		publicPosts: publicPostsCount,
+		dmCount: dms.length + legacyDmCount,
+		steerCount: steers.length,
+		reactionCount,
+		flairsByKind,
+	};
 
 	return {
 		totalEvents: events.length,
@@ -1008,6 +1668,11 @@ export function buildRunTelemetry(params: {
 		crossovers: [...crossoverMap.values()],
 		subtopologies: [...subtopoMap.values()],
 		spendSeries: downsampleSeries(spendSeriesRaw, 240),
+		jev,
+		spendBreakdown,
+		boardDeliveries,
+		steers: steers.slice(-200),
+		redditStats,
 		quotaEvents: quotaEvents.slice(-100),
 		milestones: milestones.slice(-150),
 		boundsHistory,
@@ -1019,8 +1684,10 @@ export function loadRunTelemetryFromStore(store: Store, run: Run): RunTelemetry 
 		run,
 		agents: store.list("agents", { runId: run.id }),
 		posts: store.list("posts", { runId: run.id }),
+		dms: store.list("dms", { runId: run.id }),
 		findings: store.list("findings", { runId: run.id }),
 		quotas: store.list("quotas", { runId: run.id }),
 		events: store.events(run.id),
+		jobs: store.list("jobs", { runId: run.id }),
 	});
 }

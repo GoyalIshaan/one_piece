@@ -94,6 +94,7 @@ export class IntegrationPipeline implements IntegrationService {
 					authorHandle: actorName,
 					channel: "swarm",
 					topic: "megafile-hotspot",
+					kind: "blocker",
 					summary: `Hotspot file ${relFile} (${lineCount} lines, ${nextCount} merge conflicts) — consider decomposing into smaller modules.`,
 					isOsActor: true,
 				});
@@ -231,6 +232,7 @@ export class IntegrationPipeline implements IntegrationService {
 										authorHandle: actorName,
 										channel: "swarm",
 										topic: actorName,
+										kind: "discovery",
 										summary: `Repaired semantic regression & merged ${input.task?.id ?? input.label} -> trunk ${repMerge.commitSha.slice(0, 8)}${repScore !== undefined ? ` (score=${repScore.toFixed(4)})` : ""}`,
 										isOsActor: true,
 									});
@@ -255,6 +257,7 @@ export class IntegrationPipeline implements IntegrationService {
 						authorAgentId: actorName,
 						authorHandle: actorName,
 						topic: `${actorName}-conflict`,
+						kind: "blocker",
 						summary: `Semantic regression on ${input.task?.id ?? input.label} (${input.branch}): ${failReason.slice(0, 220)}${rolledBack ? " [trunk rolled back]" : ""}`,
 						isOsActor: true,
 					});
@@ -301,6 +304,7 @@ export class IntegrationPipeline implements IntegrationService {
 				authorAgentId: actorName,
 				authorHandle: actorName,
 				topic: actorName,
+				kind: "update",
 				summary: `Merged ${input.task?.id ?? input.label} (${input.branch}) -> trunk ${merged.commitSha.slice(0, 8)}`,
 				isOsActor: true,
 			});
@@ -407,6 +411,7 @@ export class IntegrationPipeline implements IntegrationService {
 								authorAgentId: actorName,
 								authorHandle: actorName,
 								topic: `${actorName}-conflict`,
+								kind: "blocker",
 								summary: `Conflict resolution regressed green trunk on ${input.task?.id ?? input.label} (${input.branch}): ${failReason.slice(0, 220)}${rolledBack ? " [trunk rolled back]" : ""}`,
 								isOsActor: true,
 							});
@@ -444,6 +449,7 @@ export class IntegrationPipeline implements IntegrationService {
 							authorAgentId: actorName,
 							authorHandle: actorName,
 							topic: actorName,
+							kind: "discovery",
 							summary: `Resolved conflict in [${conflictFiles.join(", ")}] & merged ${input.task?.id ?? input.label} -> trunk ${resolved.commitSha.slice(0, 8)}`,
 							isOsActor: true,
 						});
@@ -470,6 +476,7 @@ export class IntegrationPipeline implements IntegrationService {
 			authorAgentId: actorName,
 			authorHandle: actorName,
 			topic: `${actorName}-conflict`,
+			kind: "blocker",
 			summary: `Merge conflict for ${input.task?.id ?? input.label} (${input.branch}): ${conflictFiles.join(", ") || merged.error}`,
 			isOsActor: true,
 		});
@@ -529,6 +536,7 @@ export class IntegrationPipeline implements IntegrationService {
 				authorAgentId: input.actorName,
 				authorHandle: "os",
 				topic: "merge-conflict",
+				kind: "blocker",
 				summary: `Merge conflict combining ${cand.handle} (${cand.branch}) onto trunk in: ${merged.conflictFiles.join(", ") || "unknown"}`,
 				labels: { "os:conflict": "true" },
 				isOsActor: true,

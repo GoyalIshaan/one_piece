@@ -194,8 +194,10 @@ export function buildDeterministicFieldGuide(params: {
 		}
 	}
 
-	// Top-cited / latest active board posts (excluding superseded drafts).
-	const posts: BoardPost[] = store.list("posts", { runId }).filter((p) => !p.supersededBy);
+	// Top-cited / latest active public board posts (excluding superseded/outdated/legacy DM drafts).
+	const posts: BoardPost[] = store
+		.list("posts", { runId })
+		.filter((p) => !p.supersededBy && !p.outdated && !p.isDm && p.channel !== "dm");
 	if (posts.length) {
 		const citationCounts = new Map<string, number>();
 		for (const p of posts) {
@@ -207,9 +209,11 @@ export function buildDeterministicFieldGuide(params: {
 			.sort((a, b) => {
 				const ca = citationCounts.get(a.id) ?? 0;
 				const cb = citationCounts.get(b.id) ?? 0;
+				const ra = (a.reactions?.confirm?.length ?? 0) * 2 + (a.reactions?.useful?.length ?? 0);
+				const rb = (b.reactions?.confirm?.length ?? 0) * 2 + (b.reactions?.useful?.length ?? 0);
 				const va = a.labels?.["os:verified"] === "true" ? 1 : 0;
 				const vb = b.labels?.["os:verified"] === "true" ? 1 : 0;
-				return vb - va || cb - ca || (b.seq ?? 0) - (a.seq ?? 0);
+				return vb - va || (cb * 2 + rb) - (ca * 2 + ra) || (b.seq ?? 0) - (a.seq ?? 0);
 			})
 			.slice(0, 8);
 		sections.push(`## Shared Board Highlights (Wave ${wave})`);
@@ -217,7 +221,8 @@ export function buildDeterministicFieldGuide(params: {
 			const who = p.authorHandle ?? p.authorAgentId;
 			const cites = citationCounts.get(p.id) ?? 0;
 			const citeTag = cites > 0 ? ` cites=${cites}` : "";
-			sections.push(`- [${p.id} ${p.topic} by ${who}${citeTag}] ${p.summary.replace(/\s+/g, " ").slice(0, 120)}`);
+			const headline = (p.summary || p.body).replace(/\s+/g, " ").slice(0, 120);
+			sections.push(`- [${p.id} ${p.topic}${p.kind ? ` (${p.kind})` : ""} by @${who}${citeTag}] ${headline}`);
 		}
 	}
 

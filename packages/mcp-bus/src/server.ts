@@ -48,6 +48,8 @@ const READ_ONLY_TOOLS = new Set([
 	"board_search",
 	"board_visit",
 	"board_wait",
+	"swarm_users",
+	"dm_inbox",
 	"read_artifact",
 	"list_pools",
 	"job_status",

@@ -3,6 +3,8 @@ import type { Redactor } from "./redact.ts";
 import type { Collection, Documents, HarnessEvent, Store } from "./store.ts";
 import type {
 	AgentStatus,
+	BoardPostKind,
+	BoardReactionKind,
 	EvidenceLevel,
 	ExecutionControlMode,
 	FinishedJob,
@@ -11,6 +13,7 @@ import type {
 	Run,
 	RunControlPayload,
 	RunControlStatus,
+	SteerType,
 	TaskStatus,
 } from "./types.ts";
 
@@ -85,6 +88,7 @@ export interface LifecycleEvents {
 		postId: string;
 		topic: string;
 		channel?: string;
+		kind?: BoardPostKind;
 		authorAgentId: string;
 		authorHandle?: string;
 		toAgentIds?: string[];
@@ -104,6 +108,35 @@ export interface LifecycleEvents {
 	"board.edited": { postId: string; authorAgentId: string; outdated?: boolean; outdatedReason?: string };
 	"board.outdated": { postId: string; actorAgentId: string; reason: string };
 	"board.labeled": { postId: string; set?: Record<string, string>; unset?: string[]; actorId: string };
+	"board.reacted": { postId: string; actorAgentId: string; reaction: BoardReactionKind; removed?: boolean };
+	"dm.sent": {
+		dmId: string;
+		conversationKey: string;
+		fromAgentId: string;
+		fromHandle?: string;
+		toAgentIds: string[];
+		toHandles?: string[];
+		replyToId?: string;
+		threadId?: string;
+		aboutPostId?: string;
+	};
+	"dm.delivered": {
+		dmId: string;
+		recipientAgentId: string;
+		via: "mcp_piggyback" | "await_wakeup" | "native_steer" | "dm_inbox";
+	};
+	"dm.read": { dmIds: string[]; readerAgentId: string };
+	"agent.steered": {
+		steerId: string;
+		fromAgentId: string;
+		fromHandle?: string;
+		targetAgentId: string;
+		targetHandle?: string;
+		steerType: SteerType;
+		sourcePostId?: string;
+		body: string;
+		via: "native_steer" | "mcp_piggyback" | "await_wakeup";
+	};
 	"artifact.stored": { artifactId: string; sha256: string; bytes: number; label: string };
 	"job.started": { jobId: string; pool: string; exclusive: boolean };
 	"job.leasing": { jobId: string; pool: string };
@@ -176,6 +209,7 @@ export interface LifecycleEvents {
 		parentFamilyId?: string;
 		directorAgentId: string;
 		name: string;
+		channel?: string;
 		hypothesis: string;
 		nicheTag: string;
 		depth: number;

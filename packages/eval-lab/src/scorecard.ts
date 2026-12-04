@@ -17,7 +17,7 @@ import {
 	type TimeComputeBreakdown,
 	type TokenBreakdown,
 } from "./contracts.ts";
-import { readRunEvents, type AgentDocSummary, type PostDocSummary } from "./event-reader.ts";
+import { readRunEvents, type AgentDocSummary, type DmDocSummary, type PostDocSummary } from "./event-reader.ts";
 import { detectHarnessFaults, gitReproducibility } from "./sandbox.ts";
 
 const COORDINATION_TOOLS = new Set([
@@ -32,9 +32,13 @@ const COORDINATION_TOOLS = new Set([
 	"board_search",
 	"board_publish",
 	"board_post",
+	"board_react",
 	"board_edit",
 	"board_visit",
 	"board_wait",
+	"swarm_users",
+	"dm_send",
+	"dm_inbox",
 	"spawn_children",
 	"spawn_agent",
 	"spawn_agents",
@@ -265,6 +269,7 @@ function extractMechanismTelemetry(params: {
 	events: readonly CanonicalEvent[];
 	agentDocs: readonly AgentDocSummary[];
 	postDocs: readonly PostDocSummary[];
+	dmDocs?: readonly DmDocSummary[];
 	receipt: HarnessRunReceipt;
 	spec: HarnessRunSpec;
 	prepared: PreparedTask;
@@ -272,11 +277,14 @@ function extractMechanismTelemetry(params: {
 	time: TimeComputeBreakdown;
 	dynamics: SwarmDynamics;
 }): MechanismTelemetry {
-	const { events, agentDocs, postDocs, receipt, spec, prepared, tokens, time, dynamics } = params;
+	const { events, agentDocs, postDocs, dmDocs = [], receipt, spec, prepared, tokens, time, dynamics } = params;
 
-	// 1. Board v2 Epistemic Telemetry
+	// 1. Swarm Reddit Epistemic & Communication Telemetry
 	const postEvents = events.filter((e) => e.type === "board.posted");
 	const promotedEvents = events.filter((e) => e.type === "board.promoted");
+	const dmEvents = events.filter((e) => e.type === "dm.sent");
+	const reactEvents = events.filter((e) => e.type === "board.reacted" && e.data.removed !== true);
+	const steerEvents = events.filter((e) => e.type === "agent.steered");
 	const postById = new Map<string, PostDocSummary>();
 	for (const p of postDocs) postById.set(p.id, p);
 
@@ -318,6 +326,13 @@ function extractMechanismTelemetry(params: {
 	}
 
 	const promotedCount = promotedEvents.length;
+	const dmCount = Math.max(dmDocs.length, dmEvents.length);
+	const docReactionCount = postDocs.reduce((acc, p) => {
+		if (!p.reactions) return acc;
+		return acc + Object.values(p.reactions).reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0);
+	}, 0);
+	const reactionCount = Math.max(docReactionCount, reactEvents.length);
+	const steerCount = steerEvents.length;
 	const novelties = promotedEvents.map((e) => Number(e.data.novelty)).filter(Number.isFinite);
 	const broadcastProbs = promotedEvents.map((e) => Number(e.data.broadcastProb)).filter(Number.isFinite);
 	const crossoverProbs = promotedEvents.map((e) => Number(e.data.crossoverProb)).filter(Number.isFinite);
@@ -510,6 +525,9 @@ function extractMechanismTelemetry(params: {
 			citationYield: promotedCount + postsGlobal > 0 ? round4(crossSubtreeCitations / Math.max(1, promotedCount || postsGlobal)) : 0,
 			supersededCount,
 			outdatedCount,
+			...(dmCount > 0 ? { dmCount } : {}),
+			...(reactionCount > 0 ? { reactionCount } : {}),
+			...(steerCount > 0 ? { steerCount } : {}),
 		},
 		forest: {
 			maxDepth,
@@ -616,7 +634,7 @@ export async function extractScorecard(options: ExtractScorecardOptions): Promis
 	const { task, prepared, spec, receipt, adapterName, armOrderIndex, repoRoot } = options;
 	const git = options.git ?? gitReproducibility(repoRoot);
 	const higherIsBetter = task.higherIsBetter ?? true;
-	const { events, recordedLedgerTokens, driverIds, modelIds, agentDocs, postDocs } = readRunEvents(spec.dbPath, receipt.runId);
+	const { events, recordedLedgerTokens, driverIds, modelIds, agentDocs, postDocs, dmDocs } = readRunEvents(spec.dbPath, receipt.runId);
 	const faults = detectHarnessFaults(events, receipt, recordedLedgerTokens);
 
 	// 1. Grade the nominated artifact strictly offline (never fall back to un-nominated workspaces for deliveredScore).
@@ -994,13 +1012,13 @@ export async function extractScorecard(options: ExtractScorecardOptions): Promis
 			toolCalls++;
 			const name = String(e.data.tool ?? "unknown");
 			toolCallsByName[name] = (toolCallsByName[name] ?? 0) + 1;
-			if (name === "post_board" || name === "board_publish" || name === "board_post" || name === "message_peer" || name === "share_context") {
+			if (name === "post_board" || name === "board_publish" || name === "board_post" || name === "dm_send" || name === "message_peer" || name === "share_context") {
 				messageCount++;
 				messageBytes += Buffer.byteLength(JSON.stringify(e.data.args ?? ""));
 			}
 		} else if (isToolResultEvent(e) && e.data.isError) {
 			toolErrors++;
-		} else if (e.type === "message.sent") {
+		} else if (e.type === "message.sent" || e.type === "dm.sent") {
 			messageCount++;
 			messageBytes += Buffer.byteLength(String(e.data.body ?? e.data.text ?? ""));
 		} else if (e.type === "context.compacted" || e.type === "agent.compacted") {
@@ -1076,6 +1094,7 @@ export async function extractScorecard(options: ExtractScorecardOptions): Promis
 		events,
 		agentDocs,
 		postDocs,
+		dmDocs,
 		receipt,
 		spec,
 		prepared,

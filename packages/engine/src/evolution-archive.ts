@@ -128,6 +128,14 @@ export class EvolutionArchiveService {
 		return this.families.get(familyId);
 	}
 
+	getFamilyByChannel(channel: string): EvolutionFamilyRecord | undefined {
+		const norm = channel.trim().replace(/^#+/, "");
+		for (const fam of this.families.values()) {
+			if (fam.channel === norm) return fam;
+		}
+		return undefined;
+	}
+
 	private compareElites(a: EvolutionEliteRecord, b: EvolutionEliteRecord): number {
 		if (a.accepted !== b.accepted) return a.accepted ? -1 : 1;
 		const scoreDiff = this.compareScores(b.score, a.score);
@@ -234,7 +242,13 @@ export class EvolutionArchiveService {
 	}): EvolutionFamilyRecord {
 		const now = Date.now();
 		const id = input.id?.trim() || newId("fam");
-		const safeSlug = id.replace(/[^a-zA-Z0-9._-]/g, "-");
+		const nameSlug = input.name
+			.trim()
+			.toLowerCase()
+			.replace(/[^a-z0-9]+/g, "-")
+			.replace(/^-+|-+$/g, "")
+			.slice(0, 28) || "family";
+		const idSuffix = id.split("-").at(-1) ?? id.slice(-4);
 		const record: EvolutionFamilyRecord = {
 			id,
 			parentFamilyId: input.parentFamilyId,
@@ -242,7 +256,7 @@ export class EvolutionArchiveService {
 			name: input.name.trim().slice(0, 120),
 			hypothesis: input.hypothesis.trim().slice(0, 400),
 			nicheTag: input.nicheTag.trim().slice(0, 80) || "general",
-			channel: `team-${safeSlug}`,
+			channel: `team-${nameSlug}-${idSuffix}`,
 			depth: input.depth,
 			status: "active",
 			activeAgentIds: [],

@@ -4,7 +4,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
 	type AgentRecord,
 	assertNever,
-	type BoardPost,
 	type BoardService,
 	type BoundOverride,
 	type BudgetVector,
@@ -18,6 +17,7 @@ import {
 	type FindingVerifier,
 	GitWorktreeManager,
 	type Goal,
+	type IncomingAgentEnvelope,
 	type JsonSchema,
 	newId,
 	type QuotaPoolRouter,
@@ -29,6 +29,7 @@ import {
 	type RunControlStatus,
 	shortHandle,
 	type SpawnWorkerRequest,
+	type SteerType,
 	type Store,
 	type SwarmOsApi,
 	type TaskRecord,
@@ -47,7 +48,11 @@ import {
 } from "@one-piece/core";
 import { synthesizeHandoffFile } from "@one-piece/drivers";
 import { createFrozenDispatcherTool, materializeToolSchemas, McpBusServer } from "@one-piece/mcp-bus";
-import { boardTools, SwarmBoardService } from "@one-piece/module-board";
+import {
+	type FamilyMetaInfo,
+	SwarmRedditService,
+	swarmRedditTools,
+} from "@one-piece/module-reddit";
 import { LocalSecretBroker, type SecretSpec } from "@one-piece/module-secrets";
 import { spillLargeOutput, workspaceTools } from "@one-piece/module-workspace";
 import { type PoolConfig, Scheduler, schedulerTools } from "@one-piece/scheduler";
@@ -169,6 +174,7 @@ export class SwarmOS implements SwarmOsApi {
 	readonly store: Store;
 	readonly worktrees: GitWorktreeManager;
 	readonly artifacts: FileArtifactStore;
+	readonly reddit: SwarmRedditService;
 	readonly board: BoardService;
 	readonly scheduler: Scheduler;
 	readonly secrets: LocalSecretBroker;
@@ -200,9 +206,13 @@ export class SwarmOS implements SwarmOsApi {
 	private totalProviderWaitedMs = 0;
 	private totalParkedWaitMs = 0;
 	private totalWorkerActiveMs = 0;
-	private readonly unreadInbox = new Map<string, BoardPost[]>();
-	private readonly deliveredPostIdsByAgent = new Map<string, Set<string>>();
+	private readonly unreadInbox = new Map<string, IncomingAgentEnvelope[]>();
+	private readonly deliveredEnvelopeIdsByAgent = new Map<string, Set<string>>();
 	private readonly incomingWaiters = new Map<string, Set<() => void>>();
+	private readonly familyResolvers = new Set<{
+		resolveFamilyMeta?: (subtreeId: string) => FamilyMetaInfo | undefined;
+		resolveSubtreeByChannel?: (channel: string) => string | undefined;
+	}>();
 	private readonly recentToolsByAgent = new Map<string, Array<{ ts: number; tool: string; isError?: boolean }>>();
 	private closeoutArmed = false;
 	private closeoutGraceTimer?: ReturnType<typeof setTimeout>;
@@ -290,7 +300,24 @@ export class SwarmOS implements SwarmOsApi {
 			this.fieldGuideState = { status: "disabled", wave: 0 };
 		}
 		this.artifacts = new FileArtifactStore(this.runId, this.runDir, this.bus);
-		this.board = new SwarmBoardService(this.bus);
+		this.reddit = new SwarmRedditService(this.bus, {
+			resolveSubtreeByChannel: (channel) => {
+				for (const r of this.familyResolvers) {
+					const matched = r.resolveSubtreeByChannel?.(channel);
+					if (matched) return matched;
+				}
+				return undefined;
+			},
+			resolveFamilyMeta: (subtreeId) => {
+				for (const r of this.familyResolvers) {
+					const meta = r.resolveFamilyMeta?.(subtreeId);
+					if (meta) return meta;
+				}
+				return undefined;
+			},
+			isLiveReachable: (agentId) => this.activeHandles.has(agentId),
+		});
+		this.board = this.reddit.board;
 		this.decisionClient = cfg.decisionClient;
 		this.controlMode = cfg.controlMode ?? "research";
 		this.control = new RunControlController({
@@ -312,7 +339,10 @@ export class SwarmOS implements SwarmOsApi {
 			onLiveSteer: (message, targetAgentId) => {
 				for (const [id] of this.activeHandles.entries()) {
 					if (targetAgentId && id !== targetAgentId) continue;
-					this.deliverSteerMessage("human-researcher", id, `[Human researcher steer] ${message}`, "human-steer");
+					this.deliverSteer("human-researcher", id, {
+						steerType: "human",
+						body: `[Human researcher steer] ${message}`,
+					});
 				}
 			},
 			onCoalesce: (reason) => {
@@ -345,54 +375,28 @@ export class SwarmOS implements SwarmOsApi {
 				this.recordRecentTool(ev.nodeId, ev.data.tool, false);
 				return;
 			}
-			if (ev.type !== "board.posted") return;
-			const postId = typeof ev.data.postId === "string" ? ev.data.postId : undefined;
-			if (!postId) return;
-			const post = this.store.get("posts", postId);
-			if (!post) return;
-			const recipients = new Set<string>([...(post.toAgentIds ?? []), ...(post.mentions ?? [])]);
-			recipients.delete(post.authorAgentId);
-			if (!recipients.size) return;
-
-			for (const recipientId of recipients) {
-				let deliveredSet = this.deliveredPostIdsByAgent.get(recipientId);
-				if (!deliveredSet) {
-					deliveredSet = new Set<string>();
-					this.deliveredPostIdsByAgent.set(recipientId, deliveredSet);
+			if (ev.type === "board.posted") {
+				const postId = typeof ev.data.postId === "string" ? ev.data.postId : undefined;
+				if (!postId) return;
+				const post = this.store.get("posts", postId);
+				if (!post || !post.mentions?.length) return;
+				const recipients = new Set<string>(post.mentions);
+				recipients.delete(post.authorAgentId);
+				for (const recipientId of recipients) {
+					this.enqueueDelivery(recipientId, { kind: "mention", post });
 				}
-				if (deliveredSet.has(post.id)) continue;
-
-				// 1. If recipient is currently parked in evo_await / await_agents, enqueue and wake immediately!
-				const waiters = this.incomingWaiters.get(recipientId);
-				if (waiters && waiters.size > 0) {
-					const q = this.unreadInbox.get(recipientId) ?? [];
-					if (!q.some((p) => p.id === post.id)) q.push(post);
-					this.unreadInbox.set(recipientId, q);
-					for (const wake of [...waiters]) wake();
-					continue;
+				return;
+			}
+			if (ev.type === "dm.sent") {
+				const dmId = typeof ev.data.dmId === "string" ? ev.data.dmId : undefined;
+				if (!dmId) return;
+				const dm = this.store.get("dms", dmId);
+				if (!dm || !dm.toAgentIds.length) return;
+				const recipients = new Set<string>(dm.toAgentIds);
+				recipients.delete(dm.fromAgentId);
+				for (const recipientId of recipients) {
+					this.enqueueDelivery(recipientId, { kind: "dm", dm });
 				}
-
-				// 2. If recipient runs on a native-steer driver (e.g. Codex / Pi) and is actively executing, push native steer
-				//    AND enqueue for MCP piggyback fallback only if native steer isn't supported.
-				const active = this.activeHandles.get(recipientId);
-				if (active && !active.isParked && active.handle.selection.driver.capabilities.supportsSteer && active.handle.steer) {
-					const fromLabel = post.authorHandle ?? post.authorAgentId;
-					const tag = post.isDm ? "DM" : `@mention in #${post.channel ?? "swarm"}`;
-					deliveredSet.add(post.id);
-					this.bus.emit(
-						this.runId,
-						"board.delivered",
-						{ postId: post.id, recipientAgentId: recipientId, via: "native_steer" },
-						recipientId,
-					);
-					void active.handle.steer(`[${tag} from @${fromLabel} (${post.id})]: ${post.body.slice(0, 600)}`).catch(() => {});
-					continue;
-				}
-
-				// 3. Otherwise queue for zero-KV-invalidation piggyback onto recipient's next tool response!
-				const q = this.unreadInbox.get(recipientId) ?? [];
-				if (!q.some((p) => p.id === post.id)) q.push(post);
-				this.unreadInbox.set(recipientId, q);
 			}
 		});
 		this.secrets = new LocalSecretBroker(this.runId, this.bus, { secrets: cfg.secrets ?? [] });
@@ -707,46 +711,201 @@ export class SwarmOS implements SwarmOsApi {
 		this.recentToolsByAgent.set(agentId, list);
 	}
 
-	private deliverSteerMessage(fromAgentId: string, targetAgentId: string, message: string, topic = "parent-steer"): void {
-		this.board.publish({
-			runId: this.runId,
-			authorAgentId: fromAgentId,
-			to: targetAgentId,
-			topic,
-			summary: message.slice(0, 240),
-			body: message,
-			isOsActor: fromAgentId === "human-researcher",
-		});
+	registerFamilyResolver(resolver: {
+		resolveFamilyMeta?: (subtreeId: string) => FamilyMetaInfo | undefined;
+		resolveSubtreeByChannel?: (channel: string) => string | undefined;
+	}): () => void {
+		this.familyResolvers.add(resolver);
+		return () => {
+			this.familyResolvers.delete(resolver);
+		};
+	}
+
+	private envelopeKey(env: IncomingAgentEnvelope): string {
+		switch (env.kind) {
+			case "dm":
+				return `dm:${env.dm.id}`;
+			case "mention":
+				return `mention:${env.post.id}`;
+			case "steer":
+				return `steer:${env.steerId}`;
+			default:
+				return assertNever(env, "Unhandled IncomingAgentEnvelope");
+		}
+	}
+
+	private formatNativeSteerLine(env: IncomingAgentEnvelope): string {
+		switch (env.kind) {
+			case "dm": {
+				const from = env.dm.fromHandle ?? env.dm.fromAgentId;
+				return `[Private DM from @${from} (${env.dm.id}) — reply via dm_send(reply_to="${env.dm.id}", text="...")]: ${env.dm.body.slice(0, 600)}`;
+			}
+			case "mention": {
+				const from = env.post.authorHandle ?? env.post.authorAgentId;
+				const chan = env.post.channel ?? "swarm";
+				return `[@mention in #${chan} from @${from} (${env.post.id}) — reply via board_post(reply_to="${env.post.id}", text="...")]: ${env.post.body.slice(0, 600)}`;
+			}
+			case "steer": {
+				const from = env.fromHandle ?? env.fromAgentId;
+				const ref = env.sourcePostId ? ` ref=${env.sourcePostId}` : "";
+				return `[Steer (${env.steerType}) from @${from}${ref}]: ${env.body.slice(0, 600)}`;
+			}
+			default:
+				return assertNever(env, "Unhandled IncomingAgentEnvelope");
+		}
+	}
+
+	private enqueueDelivery(
+		recipientId: string,
+		env: IncomingAgentEnvelope,
+	): "await_wakeup" | "native_steer" | "mcp_piggyback" | "skipped" {
+		const key = this.envelopeKey(env);
+		let deliveredSet = this.deliveredEnvelopeIdsByAgent.get(recipientId);
+		if (!deliveredSet) {
+			deliveredSet = new Set<string>();
+			this.deliveredEnvelopeIdsByAgent.set(recipientId, deliveredSet);
+		}
+		if (deliveredSet.has(key)) return "skipped";
+
+		// 1. If recipient is currently parked in evo_await / await_agents, enqueue and wake immediately!
+		const waiters = this.incomingWaiters.get(recipientId);
+		if (waiters && waiters.size > 0) {
+			const q = this.unreadInbox.get(recipientId) ?? [];
+			if (!q.some((item) => this.envelopeKey(item) === key)) q.push(env);
+			this.unreadInbox.set(recipientId, q);
+			for (const wake of [...waiters]) wake();
+			return "await_wakeup";
+		}
+
+		// 2. If recipient runs on a native-steer driver (e.g. Codex / Pi) and is actively executing, push native steer directly.
+		const active = this.activeHandles.get(recipientId);
+		if (active && !active.isParked && active.handle.selection.driver.capabilities.supportsSteer && active.handle.steer) {
+			deliveredSet.add(key);
+			if (env.kind === "mention") {
+				this.bus.emit(
+					this.runId,
+					"board.delivered",
+					{ postId: env.post.id, recipientAgentId: recipientId, via: "native_steer" },
+					recipientId,
+				);
+			} else if (env.kind === "dm") {
+				this.bus.emit(
+					this.runId,
+					"dm.delivered",
+					{ dmId: env.dm.id, recipientAgentId: recipientId, via: "native_steer" },
+					recipientId,
+				);
+			}
+			void active.handle.steer(this.formatNativeSteerLine(env)).catch(() => {});
+			return "native_steer";
+		}
+
+		// 3. Otherwise queue for zero-KV-invalidation piggyback onto recipient's next tool response!
+		const q = this.unreadInbox.get(recipientId) ?? [];
+		if (!q.some((item) => this.envelopeKey(item) === key)) q.push(env);
+		this.unreadInbox.set(recipientId, q);
+		return "mcp_piggyback";
+	}
+
+	/**
+	 * Deliver an operational live steer to an agent via the OS delivery plane.
+	 * Persists ONLY an append-only `agent.steered` event — never writes a BoardPost or DM row.
+	 */
+	deliverSteer(
+		fromAgentId: string,
+		targetAgentId: string,
+		opts: { steerType: SteerType; body: string; sourcePostId?: string },
+	): string {
+		const steerId = newId("str");
+		const body = opts.body.trim();
+		const fromHandle =
+			fromAgentId === "human-researcher"
+				? "human-researcher"
+				: (this.store.get("agents", fromAgentId)?.handle ?? fromAgentId);
+		const targetHandle = this.store.get("agents", targetAgentId)?.handle;
+		const env: IncomingAgentEnvelope = {
+			kind: "steer",
+			steerId,
+			fromAgentId,
+			fromHandle,
+			steerType: opts.steerType,
+			...(opts.sourcePostId ? { sourcePostId: opts.sourcePostId } : {}),
+			body,
+			createdAt: Date.now(),
+		};
+		const route = this.enqueueDelivery(targetAgentId, env);
+		const via: "native_steer" | "mcp_piggyback" | "await_wakeup" = route === "skipped" ? "mcp_piggyback" : route;
+		this.bus.emit(
+			this.runId,
+			"agent.steered",
+			{
+				steerId,
+				fromAgentId,
+				fromHandle,
+				targetAgentId,
+				targetHandle,
+				steerType: opts.steerType,
+				...(opts.sourcePostId ? { sourcePostId: opts.sourcePostId } : {}),
+				body,
+				via,
+			},
+			targetAgentId,
+		);
+		if (opts.sourcePostId) {
+			this.bus.emit(
+				this.runId,
+				"board.delivered",
+				{ postId: opts.sourcePostId, recipientAgentId: targetAgentId, via },
+				targetAgentId,
+			);
+		}
+		return steerId;
 	}
 
 	drainIncomingMessages(
 		agentId: string,
 		via: "mcp_piggyback" | "await_wakeup" | "native_steer" = "mcp_piggyback",
-	): BoardPost[] {
+	): IncomingAgentEnvelope[] {
 		const queued = this.unreadInbox.get(agentId);
 		if (!queued?.length) return [];
 		this.unreadInbox.delete(agentId);
-		let deliveredSet = this.deliveredPostIdsByAgent.get(agentId);
+		let deliveredSet = this.deliveredEnvelopeIdsByAgent.get(agentId);
 		if (!deliveredSet) {
 			deliveredSet = new Set<string>();
-			this.deliveredPostIdsByAgent.set(agentId, deliveredSet);
+			this.deliveredEnvelopeIdsByAgent.set(agentId, deliveredSet);
 		}
-		const fresh: BoardPost[] = [];
-		for (const post of queued) {
-			if (deliveredSet.has(post.id)) continue;
-			deliveredSet.add(post.id);
-			fresh.push(post);
-			this.bus.emit(
-				this.runId,
-				"board.delivered",
-				{ postId: post.id, recipientAgentId: agentId, via },
-				agentId,
-			);
+		const fresh: IncomingAgentEnvelope[] = [];
+		const readDmIds: string[] = [];
+		for (const env of queued) {
+			const key = this.envelopeKey(env);
+			if (deliveredSet.has(key)) continue;
+			deliveredSet.add(key);
+			fresh.push(env);
+			if (env.kind === "mention") {
+				this.bus.emit(
+					this.runId,
+					"board.delivered",
+					{ postId: env.post.id, recipientAgentId: agentId, via },
+					agentId,
+				);
+			} else if (env.kind === "dm") {
+				this.bus.emit(
+					this.runId,
+					"dm.delivered",
+					{ dmId: env.dm.id, recipientAgentId: agentId, via },
+					agentId,
+				);
+				if (via === "await_wakeup") readDmIds.push(env.dm.id);
+			}
+		}
+		if (readDmIds.length) {
+			this.store.markDirectMessagesRead?.(readDmIds, agentId);
+			this.bus.emit(this.runId, "dm.read", { dmIds: readDmIds, readerAgentId: agentId }, agentId);
 		}
 		return fresh;
 	}
 
-	waitForIncomingMessage(agentId: string, signal?: AbortSignal): Promise<BoardPost[]> {
+	waitForIncomingMessage(agentId: string, signal?: AbortSignal): Promise<IncomingAgentEnvelope[]> {
 		const existing = this.unreadInbox.get(agentId);
 		if (existing && existing.length > 0) {
 			return Promise.resolve(this.drainIncomingMessages(agentId, "await_wakeup"));
@@ -754,7 +913,7 @@ export class SwarmOS implements SwarmOsApi {
 		if (signal?.aborted) {
 			return Promise.resolve([]);
 		}
-		return new Promise<BoardPost[]>((resolve) => {
+		return new Promise<IncomingAgentEnvelope[]>((resolve) => {
 			let settled = false;
 			let waiters = this.incomingWaiters.get(agentId);
 			if (!waiters) {
@@ -776,15 +935,35 @@ export class SwarmOS implements SwarmOsApi {
 		});
 	}
 
-	private formatIncomingMessagesFooter(posts: readonly BoardPost[]): string {
-		if (!posts.length) return "";
-		const lines = posts.map((p) => {
-			const who = p.authorHandle ?? p.authorAgentId;
-			const chan = p.channel ?? "swarm";
-			const kindTag = p.isDm ? "DM" : `@mention in #${chan}`;
-			return `- [${p.id}] ${kindTag} from @${who} (topic=${p.topic}): ${p.body.slice(0, 600)}`;
+	private formatIncomingMessagesFooter(envelopes: readonly IncomingAgentEnvelope[]): string {
+		if (!envelopes.length) return "";
+		const hasDm = envelopes.some((e) => e.kind === "dm");
+		const hasMention = envelopes.some((e) => e.kind === "mention");
+		const lines = envelopes.map((env) => {
+			switch (env.kind) {
+				case "dm": {
+					const who = env.dm.fromHandle ?? env.dm.fromAgentId;
+					return `- [${env.dm.id}] Private DM from @${who}: ${env.dm.body.slice(0, 600)}`;
+				}
+				case "mention": {
+					const who = env.post.authorHandle ?? env.post.authorAgentId;
+					const chan = env.post.channel ?? "swarm";
+					return `- [${env.post.id}] @mention in #${chan} from @${who} (topic=${env.post.topic}): ${env.post.body.slice(0, 600)}`;
+				}
+				case "steer": {
+					const who = env.fromHandle ?? env.fromAgentId;
+					const ref = env.sourcePostId ? ` (ref ${env.sourcePostId})` : "";
+					return `- [${env.steerId}] Steer (${env.steerType}) from @${who}${ref}: ${env.body.slice(0, 600)}`;
+				}
+				default:
+					return assertNever(env, "Unhandled IncomingAgentEnvelope");
+			}
 		});
-		return `\n\n---\n[Incoming Messages (${posts.length} unread) — reply via board_post(reply_to="<postId>", text="...")]\n${lines.join("\n")}`;
+		const hints: string[] = [];
+		if (hasDm) hints.push('reply privately via dm_send(reply_to="<dmId>", text="...")');
+		if (hasMention) hints.push('reply on board via board_post(reply_to="<postId>", text="...")');
+		const hintStr = hints.length ? ` — ${hints.join(" | ")}` : "";
+		return `\n\n---\n[Incoming Updates (${envelopes.length})${hintStr}]\n${lines.join("\n")}`;
 	}
 
 	private wrapToolsWithInboxPiggyback(agentId: string, tools: ToolDefinition[]): ToolDefinition[] {
@@ -1062,22 +1241,20 @@ export class SwarmOS implements SwarmOsApi {
 	defaultToolsFor(role: Role, opts: ToolScope = {}): ToolDefinition[] {
 		const tools: ToolDefinition[] = [];
 		const boardMode = opts.board ?? "read-write";
-		const boardToolOpts = {
-			resolveHandle: (id: string) => this.store.get("agents", id)?.handle,
-			resolveSubtree: (id: string) => opts.subtreeId ?? this.store.get("agents", id)?.subtreeId,
-			defaultChannel: opts.defaultChannel,
-			defaultVisibility: opts.defaultPostVisibility ?? (role === "worker" ? ("subtree" as const) : ("global" as const)),
-			wrapWait: <T>(agentId: string, fn: () => Promise<T>) => this.withParkedWait(agentId, fn),
-		};
-		if (boardMode === "read-write") {
-			tools.push(...boardTools(this.board, boardToolOpts));
-		} else if (boardMode === "read") {
-			tools.push(
-				...boardTools(this.board, boardToolOpts).filter(
-					(t) => t.name === "board_search" || t.name === "board_visit" || t.name === "board_wait",
-				),
-			);
-		}
+		const dmsMode = opts.dms ?? (boardMode === "read-write" && !opts.readOnly ? "read-write" : "none");
+		const includeUsers = opts.users ?? boardMode !== "none";
+		tools.push(
+			...swarmRedditTools(this.reddit, {
+				boardMode,
+				dmsMode,
+				includeUsers,
+				resolveHandle: (id: string) => this.store.get("agents", id)?.handle,
+				resolveSubtree: (id: string) => opts.subtreeId ?? this.store.get("agents", id)?.subtreeId,
+				defaultChannel: opts.defaultChannel,
+				defaultVisibility: opts.defaultPostVisibility ?? (role === "worker" ? ("subtree" as const) : ("global" as const)),
+				wrapWait: <T>(agentId: string, fn: () => Promise<T>) => this.withParkedWait(agentId, fn),
+			}),
+		);
 
 		if (opts.artifacts !== false) {
 			tools.push({
@@ -1186,6 +1363,11 @@ export class SwarmOS implements SwarmOsApi {
 							scope: { type: "string" },
 							score: { type: "number" },
 							board_post_id: { type: "string", description: "Optional board post ID to stamp with OS verification badge when accepted" },
+							credited_post_ids: {
+								type: "array",
+								items: { type: "string" },
+								description: "Optional peer board post IDs that helped produce this finding (auto-confirmed when accepted)",
+							},
 						},
 						required: ["claim", "summary"],
 					},
@@ -1221,6 +1403,19 @@ export class SwarmOS implements SwarmOsApi {
 								});
 							} catch {
 								// Non-fatal: finding verification succeeded even if optional post ID was invalid.
+							}
+						}
+						if (finding.status === "accepted" && Array.isArray(args.credited_post_ids)) {
+							for (const rawPid of args.credited_post_ids) {
+								if (typeof rawPid !== "string" || !rawPid.trim()) continue;
+								try {
+									this.reddit.board.react(rawPid.trim(), {
+										actorAgentId: ctx.agentId,
+										reaction: "confirm",
+									});
+								} catch {
+									// Non-fatal: ignore invalid or self-authored post IDs.
+								}
 							}
 						}
 						const lastRound = finding.rounds.at(-1);
@@ -1379,7 +1574,7 @@ export class SwarmOS implements SwarmOsApi {
 										systemPrompt: [
 											"You are a recursive Planner managing a search subtree in an isolated git worktree.",
 											"You may solve directly, spawn parallel or sequential child Planners/Workers via `spawn_agents` + `await_agents`, or compose any nested sub-topology via `spawn_topology`.",
-											"Use Reddit/X board tools (`board_post`, `board_edit`, `board_search`, `board_visit`, `board_wait`): crosspost verified child discoveries from `#team-<subtree>` up to `#swarm` via `board_post(quote_post_id=..., channel='swarm')`, and mark debunked claims `outdated: true` via `board_edit`.",
+											"Use Swarm Reddit (`board_post` with flair `kind`, `board_react`, `board_edit`, `board_search`, `board_visit`, `board_wait`, `swarm_users`, and private `dm_send`/`dm_inbox`): crosspost verified child discoveries from `#team-<subtree>` up to `#swarm` via `board_post(quote_post_id=..., channel='swarm')`, and mark debunked claims `outdated: true` via `board_edit`.",
 										].join("\n"),
 									})
 									: await this.spawnWorker({
@@ -1396,7 +1591,7 @@ export class SwarmOS implements SwarmOsApi {
 										},
 										systemPrompt: [
 											"You are a focused leaf Worker in an isolated git worktree (cannot spawn sub-agents).",
-											"Implement and verify your assigned task cleanly. Post progress to your team channel via `board_post` (or pass `channel='swarm'` directly for urgent repo-wide blockers/landmines).",
+											"Implement and verify your assigned task cleanly. Share insights/blockers/dead-ends on your team channel via `board_post` (with flair `kind`), use `board_react` to endorse helpful peer posts, `swarm_users` to inspect teammates, and `dm_send`/`dm_inbox` for private 1:1 questions away from the board.",
 										].join("\n"),
 									});
 								resolvedAgentId = child.agent.id;
@@ -1499,7 +1694,7 @@ export class SwarmOS implements SwarmOsApi {
 											if (!childPhase.cancelRequested) childPhase.pendingSteers.push(msg);
 											break;
 										case "running":
-											this.deliverSteerMessage(ctx.agentId, childPhase.handle.agent.id, msg, "parent-steer");
+											this.deliverSteer(ctx.agentId, childPhase.handle.agent.id, { steerType: "parent", body: msg });
 											break;
 										case "settled":
 											break;
@@ -1559,7 +1754,7 @@ export class SwarmOS implements SwarmOsApi {
 
 						type AwaitRaceResult =
 							| { readonly kind: "settled"; readonly results: SpawnedChildOutcome[] }
-							| { readonly kind: "messages"; readonly posts: BoardPost[] }
+							| { readonly kind: "messages"; readonly envelopes: IncomingAgentEnvelope[] }
 							| { readonly kind: "timed_out" };
 
 						const raceAbort = new AbortController();
@@ -1578,9 +1773,9 @@ export class SwarmOS implements SwarmOsApi {
 								const msgPromise: Promise<AwaitRaceResult> = this.waitForIncomingMessage(
 									ctx.agentId,
 									raceAbort.signal,
-								).then((posts) =>
-									posts.length
-										? ({ kind: "messages", posts } as const)
+								).then((envelopes) =>
+									envelopes.length
+										? ({ kind: "messages", envelopes } as const)
 										: new Promise<AwaitRaceResult>(() => {}),
 								);
 
@@ -1606,18 +1801,48 @@ export class SwarmOS implements SwarmOsApi {
 						}
 
 						if (outcome.kind === "messages") {
-							const msgLines = outcome.posts.map((p) => {
-								const who = p.authorHandle ?? p.authorAgentId;
-								const chan = p.channel ?? "swarm";
-								return `- [${p.id}] ${p.isDm ? "DM" : `@mention in #${chan}`} from @${who} (${p.authorAgentId}): ${p.body.slice(0, 600)}`;
+							const hasDm = outcome.envelopes.some((e) => e.kind === "dm");
+							const hasMention = outcome.envelopes.some((e) => e.kind === "mention");
+							const msgLines = outcome.envelopes.map((env) => {
+								switch (env.kind) {
+									case "dm": {
+										const who = env.dm.fromHandle ?? env.dm.fromAgentId;
+										return `- [${env.dm.id}] Private DM from @${who} (${env.dm.fromAgentId}): ${env.dm.body.slice(0, 600)}`;
+									}
+									case "mention": {
+										const who = env.post.authorHandle ?? env.post.authorAgentId;
+										const chan = env.post.channel ?? "swarm";
+										return `- [${env.post.id}] @mention in #${chan} from @${who} (${env.post.authorAgentId}): ${env.post.body.slice(0, 600)}`;
+									}
+									case "steer": {
+										const who = env.fromHandle ?? env.fromAgentId;
+										return `- [${env.steerId}] Steer (${env.steerType}) from @${who}: ${env.body.slice(0, 600)}`;
+									}
+									default:
+										return assertNever(env, "Unhandled IncomingAgentEnvelope");
+								}
 							});
+							const hints: string[] = [];
+							if (hasDm) hints.push('Reply privately via dm_send(reply_to="<dmId>", text="...")');
+							if (hasMention) hints.push('Reply on board via board_post(reply_to="<postId>", text="...")');
+							hints.push("and resume awaiting with await_agents.");
 							return {
 								text: [
-									`Woke early from await_agents due to ${outcome.posts.length} incoming message(s) (${targets.length} child(ren) still running):`,
+									`Woke early from await_agents due to ${outcome.envelopes.length} incoming update(s) (${targets.length} child(ren) still running):`,
 									...msgLines,
-									`Reply via board_post(reply_to="<postId>", text="...") and resume awaiting with await_agents.`,
+									hints.join(" "),
 								].join("\n"),
-								data: { wokeByMessages: true, messages: outcome.posts.map((p) => ({ id: p.id, from: p.authorAgentId, body: p.body })), remainingCount: targets.length },
+								data: {
+									wokeByMessages: true,
+									messages: outcome.envelopes.map((env) =>
+										env.kind === "dm"
+											? { kind: "dm", id: env.dm.id, from: env.dm.fromAgentId, body: env.dm.body }
+											: env.kind === "mention"
+												? { kind: "mention", id: env.post.id, from: env.post.authorAgentId, body: env.post.body }
+												: { kind: "steer", id: env.steerId, from: env.fromAgentId, body: env.body },
+									),
+									remainingCount: targets.length,
+								},
 							};
 						}
 
@@ -1642,7 +1867,7 @@ export class SwarmOS implements SwarmOsApi {
 							seenChannels.add(chan);
 							const recentPosts = this.board.recentChannelPosts?.(this.runId, chan, { limit: 4 }) ?? [];
 							for (const p of recentPosts) {
-								channelDigestLines.push(`  - [${p.id}] #${chan} by ${p.authorHandle ?? p.authorAgentId}: ${p.summary.slice(0, 140)}`);
+								channelDigestLines.push(`  - [${p.id}] #${chan} by @${p.authorHandle ?? p.authorAgentId}: ${(p.summary || p.body).slice(0, 140)}`);
 							}
 						}
 
@@ -1665,7 +1890,7 @@ export class SwarmOS implements SwarmOsApi {
 				},
 				{
 					name: "steer_or_cancel_agent",
-					description: "Redirect (steer via Board DM + native steer where supported) or cancel a live child agent, descendant, or sub-topology.",
+					description: "Redirect (live OS steer via native steer / MCP piggyback without cluttering the message board) or cancel a live child agent, descendant, or sub-topology.",
 					inputSchema: {
 						type: "object",
 						properties: {
@@ -1688,7 +1913,7 @@ export class SwarmOS implements SwarmOsApi {
 							const msg = String(args.message ?? "").trim();
 							if (!msg) return { text: "message is required for action='steer'", isError: true };
 							await target.steer(msg);
-							return { text: `Steered child ${target.handle} (${target.agentId}) via board/DM delivery.` };
+							return { text: `Steered child ${target.handle} (${target.agentId}) via live OS steer delivery.` };
 						}
 
 						// Also support steering/cancelling any live descendant agent (including Evolution leaf workers) by ID or handle!
@@ -1705,8 +1930,8 @@ export class SwarmOS implements SwarmOsApi {
 						}
 						const msg = String(args.message ?? "").trim();
 						if (!msg) return { text: "message is required for action='steer'", isError: true };
-						this.deliverSteerMessage(ctx.agentId, matchedAgent.id, msg, "parent-steer");
-						return { text: `Steered agent ${matchedAgent.handle} (${matchedAgent.id}) via board/DM delivery.` };
+						this.deliverSteer(ctx.agentId, matchedAgent.id, { steerType: "parent", body: msg });
+						return { text: `Steered agent ${matchedAgent.handle} (${matchedAgent.id}) via live OS steer delivery.` };
 					},
 				},
 				{
@@ -1925,15 +2150,12 @@ export class SwarmOS implements SwarmOsApi {
 						}),
 						cancel: () => subAbort.abort(new Error(`Cancelled sub-topology ${handle} by parent ${ctx.agentId}`)),
 						steer: async (msg: string) => {
-							this.board.publish({
-								runId: this.runId,
-								authorAgentId: ctx.agentId,
-								channel: subBoardChannel,
-								to: subEntry.rootSubAgentId,
-								topic: "parent-steer",
-								summary: `Steer for ${handle}: ${msg.slice(0, 240)}`,
-								body: msg,
-							});
+							if (subEntry.rootSubAgentId) {
+								this.deliverSteer(ctx.agentId, subEntry.rootSubAgentId, {
+									steerType: "parent",
+									body: msg,
+								});
+							}
 						},
 					};
 
@@ -2145,6 +2367,7 @@ export class SwarmOS implements SwarmOsApi {
 			store: this.store,
 			worktrees: this.worktrees,
 			artifacts: this.artifacts,
+			reddit: this.reddit,
 			board: this.board,
 			scheduler: this.scheduler,
 			secrets: this.secrets,
@@ -2165,6 +2388,8 @@ export class SwarmOS implements SwarmOsApi {
 			withParkedWait: (agentId, fn) => this.withParkedWait(agentId, fn),
 			waitForIncomingMessage: (agentId, sig) => this.waitForIncomingMessage(agentId, sig),
 			drainIncomingMessages: (agentId, via) => this.drainIncomingMessages(agentId, via),
+			deliverSteer: (fromAgentId, targetAgentId, steerOpts) => this.deliverSteer(fromAgentId, targetAgentId, steerOpts),
+			registerFamilyResolver: (resolver) => this.registerFamilyResolver(resolver),
 			createTask: (input) => this.createTask(input),
 			readyTasks: () => this.readyTasks(),
 			defaultToolsFor: (role, opts) =>

@@ -854,30 +854,34 @@ describe("SwarmOS closeoutSignal unblocking, wait-excluded active clock, role-sc
 							signal: opts?.signal ?? new AbortController().signal,
 						};
 						if (spec.role === "planner") {
-							// Verify always-wired parent controls exist on Evolution Director!
+							// Verify always-wired parent controls & Swarm Reddit tools exist on Evolution Director!
 							expect(byName.has("await_agents")).toBe(true);
 							expect(byName.has("steer_or_cancel_agent")).toBe(true);
 							expect(byName.has("inspect_children")).toBe(true);
+							expect(byName.has("swarm_users")).toBe(true);
+							expect(byName.has("dm_send")).toBe(true);
+							expect(byName.has("dm_inbox")).toBe(true);
+							expect(byName.has("board_react")).toBe(true);
 
 							await byName.get("evo_launch_family")!.execute(
 								{ name: "QAWorker", hypothesis: "Ask director mid-flight", niche_tag: "qa", seed_prompt: "ASK_DIRECTOR" },
 								ctx,
 							);
-							// First evo_await MUST wake early the instant the child sends its DM!
+							// First evo_await MUST wake early the instant the child sends its private DM!
 							const wake = await byName.get("evo_await")!.execute({ mode: "any" }, ctx);
-							const wakeData = wake.data as { wokeByMessages?: boolean; messages?: Array<{ id: string; from: string }> } | undefined;
+							const wakeData = wake.data as { wokeByMessages?: boolean; messages?: Array<{ kind?: string; id: string; from: string }> } | undefined;
 							directorWokeEarly = Boolean(wakeData?.wokeByMessages && wake.text.includes("Should we use mode=STRICT?"));
-							const questionPostId = wakeData?.messages?.[0]?.id;
+							const questionDmId = wakeData?.messages?.[0]?.id;
 							const childId = wakeData?.messages?.[0]?.from;
 
 							// Lazily inspect running child while it's still active!
 							const snap = await byName.get("inspect_children")!.execute({ include_finished: false }, ctx);
 							inspectSawRunningChild = snap.text.includes("status=running") && snap.text.includes("chan=#");
 
-							// Reply to the DM thread AND steer via steer_or_cancel_agent!
-							if (questionPostId) {
-								await byName.get("board_post")!.execute(
-									{ reply_to: questionPostId, text: "YES_STRICT_MODE" },
+							// Reply privately via dm_send AND steer via steer_or_cancel_agent!
+							if (questionDmId) {
+								await byName.get("dm_send")!.execute(
+									{ reply_to: questionDmId, text: "YES_STRICT_MODE" },
 									ctx,
 								);
 							}
@@ -893,10 +897,10 @@ describe("SwarmOS closeoutSignal unblocking, wait-excluded active clock, role-sc
 							return { status: "completed", finalText: "Two-way Q&A completed", usage: { totalTokens: 80 } };
 						}
 
-						// Leaf worker: wait briefly so Director parks in evo_await, then DM Director!
+						// Leaf worker: wait briefly so Director parks in evo_await, then DM Director via dm_send!
 						await delay(60);
-						await byName.get("board_post")!.execute(
-							{ to: "evolution-director", topic: "question", text: "Should we use mode=STRICT?" },
+						await byName.get("dm_send")!.execute(
+							{ to: "evolution-director", text: "Should we use mode=STRICT?" },
 							ctx,
 						);
 						// Give Director a moment to wake, reply, and steer, then invoke ANY MCP tool (`board_search`)
@@ -956,9 +960,206 @@ describe("SwarmOS closeoutSignal unblocking, wait-excluded active clock, role-sc
 				expect(workerReceivedSteerPiggyback).toBe(true);
 				expect(out.nominatedFindingId).toBeTruthy();
 				expect(store.get("findings", out.nominatedFindingId!)?.score).toBe(1.0);
-				const delivered = store.events("run-dm-qa", { types: ["board.delivered"] });
-				expect(delivered.some((e) => e.data.via === "await_wakeup")).toBe(true);
-				expect(delivered.some((e) => e.data.via === "mcp_piggyback")).toBe(true);
+				const dmDelivered = store.events("run-dm-qa", { types: ["dm.delivered"] });
+				expect(dmDelivered.some((e) => e.data.via === "await_wakeup")).toBe(true);
+				expect(dmDelivered.some((e) => e.data.via === "mcp_piggyback")).toBe(true);
+				const steers = store.events("run-dm-qa", { types: ["agent.steered"] });
+				expect(steers.some((e) => String(e.data.body).includes("ALSO_ADD_HEADER"))).toBe(true);
+				// Verify strict separation: 0 DMs or steer posts in `posts`; exactly 2 private DMs in `dms`!
+				const allBoardPosts = store.list("posts", { runId: "run-dm-qa" });
+				expect(allBoardPosts.some((p) => p.isDm || p.channel === "dm" || p.topic.includes("steer"))).toBe(false);
+				expect(store.list("dms", { runId: "run-dm-qa" })).toHaveLength(2);
+			} finally {
+				await os.dispose();
+			}
+		} finally {
+			rmSync(repo, { recursive: true, force: true });
+			rmSync(runDir, { recursive: true, force: true });
+		}
+	});
+
+	it("projects Evolution family milestones to readable #team-<slug> channels, keeps evo_transfer_insight deduped (1 post + N agent.steered events), and auto-confirms credited_post_ids", async () => {
+		const repo = initTempGitRepo({ "kernel.txt": "base\n" });
+		const runDir = mkdtempSync(join(tmpdir(), "onepiece-reddit-evo-"));
+		const store = new MemoryStore();
+		let workerSawUsersDir = false;
+		let famAId = "";
+		let famBId = "";
+		let famCId = "";
+		let insightPostId = "";
+
+		const driver: WorkerDriver = {
+			id: "evo-reddit-spy",
+			kind: "grok-acp",
+			capabilities: { supportsSteer: false, supportsResume: true, supportsOutputSchema: false, supportsMcpHttp: true },
+			async healthCheck() {
+				return { ok: true, driverId: "evo-reddit-spy", kind: "grok-acp" };
+			},
+			async spawn(spec: WorkerSpawnSpec): Promise<WorkerSession> {
+				const byName = new Map((spec.tools ?? []).map((t) => [t.name, t]));
+				return {
+					driverId: "evo-reddit-spy",
+					async runTurn(prompt, opts) {
+						const ctx = {
+							runId: spec.runId,
+							agentId: spec.agentId,
+							role: spec.role,
+							workspace: spec.workspace,
+							signal: opts?.signal ?? new AbortController().signal,
+						};
+						if (spec.role === "planner") {
+							const fA = (await byName.get("evo_launch_family")!.execute(
+								{ name: "alu-valu-hybrid", hypothesis: "Dual-issue ALU+VALU", niche_tag: "alu", seed_prompt: "RUN_A" },
+								ctx,
+							)) as { data?: { familyId: string } };
+							const fB = (await byName.get("evo_launch_family")!.execute(
+								{ name: "vector-unroll", hypothesis: "Unroll vector loads", niche_tag: "vec", seed_prompt: "RUN_B" },
+								ctx,
+							)) as { data?: { familyId: string } };
+							const fC = (await byName.get("evo_launch_family")!.execute(
+								{ name: "scalar-baseline", hypothesis: "Scalar baseline", niche_tag: "scalar", seed_prompt: "RUN_C" },
+								ctx,
+							)) as { data?: { familyId: string } };
+							famAId = fA.data!.familyId;
+							famBId = fB.data!.familyId;
+							famCId = fC.data!.familyId;
+
+							// Wait briefly so all 3 workers are live, then broadcast 1 cross-family insight to "all"!
+							await delay(50);
+							const xfer = (await byName.get("evo_transfer_insight")!.execute(
+								{
+									from_family_id: famAId,
+									to_family_id_or_all: "all",
+									summary: "Align bundle boundaries to 64B to cut 120 stall cycles.",
+								},
+								ctx,
+							)) as { data?: { postId: string; steered: number } };
+							insightPostId = xfer.data!.postId;
+							expect(xfer.data?.steered).toBe(2);
+
+							await byName.get("evo_await")!.execute({ mode: "all" }, ctx);
+
+							// Prune scalar-baseline with lessons -> team post-mortem + #swarm crosspost!
+							await byName.get("evo_stop_family")!.execute(
+								{
+									family_id: famCId,
+									reason: "Stagnated below vector approaches",
+									transfer_summary: "Pure scalar hits ALU ceiling early; always bundle VALU.",
+								},
+								ctx,
+							);
+							return { status: "completed", finalText: "Evolution Reddit test done", usage: { totalTokens: 60 } };
+						}
+
+						if (prompt.includes("RUN_A")) {
+							await delay(100);
+							const roster = await byName.get("swarm_users")!.execute({}, ctx);
+							workerSawUsersDir = roster.text.includes("alu-valu-hybrid") && roster.text.includes("@evolution-director");
+							writeFileSync(join(spec.workspace, "kernel.txt"), "alu-hybrid-v1\n");
+							await byName.get("report_finding")!.execute(
+								{ claim: "ALU+VALU dual issue", summary: "Cut cycles to 1400", level: "exact_check", score: 0.9 },
+								ctx,
+							);
+							return { status: "completed", finalText: "A done", usage: { totalTokens: 40 } };
+						}
+
+						if (prompt.includes("RUN_B")) {
+							await delay(120);
+							// Pull #swarm insight post and credit it in report_finding!
+							const search = await byName.get("board_search")!.execute({ channel: "swarm", query: "64B" }, ctx);
+							const pidMatch = /\[(post-[a-z0-9-]+)\]/.exec(search.text);
+							writeFileSync(join(spec.workspace, "kernel.txt"), "vector-unroll-v1\n");
+							await byName.get("report_finding")!.execute(
+								{
+									claim: "Vector unroll + 64B alignment",
+									summary: "Applied 64B insight",
+									level: "exact_check",
+									score: 0.95,
+									...(pidMatch ? { credited_post_ids: [pidMatch[1]!] } : {}),
+								},
+								ctx,
+							);
+							return { status: "completed", finalText: "B done", usage: { totalTokens: 40 } };
+						}
+
+						// RUN_C exits without edits -> triggers dead_end negative memory post in its team channel
+						await delay(100);
+						return { status: "completed", finalText: "Scalar failed to improve", usage: { totalTokens: 30 } };
+					},
+					async close() {},
+				};
+			},
+		};
+
+		try {
+			const router = new DriverQuotaRouter({
+				drivers: [{ driver, config: { id: "evo-reddit-spy", kind: "grok-acp", maxConcurrent: 6 } }],
+				roles: { default: ["evo-reddit-spy"] },
+			});
+			const os = await SwarmOS.create({
+				runId: "run-reddit-evo",
+				runDir,
+				workspace: repo,
+				topology: "evolution",
+				goal: { title: "Swarm Reddit Evolution", text: "Verify milestones, zero steer DMs, readable names, and credited confirms" },
+				verifier: {
+					name: "kernel-check",
+					version: "1.0.0",
+					scopes: ["deliverable"],
+					defaultScope: "deliverable",
+					async check({ workspace }) {
+						const txt = readFileSync(join(workspace, "kernel.txt"), "utf8").trim();
+						if (txt === "vector-unroll-v1") return { status: "passed", score: 0.95, message: "ok" };
+						if (txt === "alu-hybrid-v1") return { status: "passed", score: 0.9, message: "ok" };
+						return { status: "failed", score: 0, message: "unchanged" };
+					},
+				},
+				store,
+				router,
+			});
+
+			try {
+				await os.execute(evolutionTopology({ controlMode: "eval", estimateBounds: false, eagerBaselineSeed: false }));
+				expect(workerSawUsersDir).toBe(true);
+
+				const posts = store.list("posts", { runId: "run-reddit-evo" });
+				const dms = store.list("dms", { runId: "run-reddit-evo" });
+
+				// 1. ZERO DMs created by evo_transfer_insight; ZERO steer posts in `posts`!
+				expect(dms).toHaveLength(0);
+				expect(posts.some((p) => p.isDm || p.channel === "dm" || p.topic.includes("steer"))).toBe(false);
+
+				// 2. Single canonical insight post with human-readable family name (no raw fam-... ID in summary/body)
+				const insightPost = store.get("posts", insightPostId)!;
+				expect(insightPost.channel).toBe("swarm");
+				expect(insightPost.kind).toBe("discovery");
+				expect(insightPost.summary).toContain("alu-valu-hybrid");
+				expect(insightPost.summary).not.toContain(famAId);
+				expect(insightPost.labels?.["os:from_family"]).toBe(famAId);
+				// Auto-confirmed by Worker B via report_finding(credited_post_ids=[insightPostId])!
+				expect(insightPost.reactions?.confirm?.length).toBe(1);
+
+				// 3. Exactly 2 agent.steered events + 2 board.delivered receipts attached to that single insight post!
+				const steers = store.events("run-reddit-evo", { types: ["agent.steered"] });
+				expect(steers.filter((e) => e.data.sourcePostId === insightPostId)).toHaveLength(2);
+				const delivered = store.events("run-reddit-evo", { types: ["board.delivered"] });
+				expect(delivered.filter((e) => e.data.postId === insightPostId)).toHaveLength(2);
+
+				// 4. All 3 family #team-<slug> channels are populated with accurate subtreeIds & flairs!
+				const famAPosts = posts.filter((p) => p.subtreeId === famAId && p.channel?.startsWith("team-alu-valu-hybrid-"));
+				const famBPosts = posts.filter((p) => p.subtreeId === famBId && p.channel?.startsWith("team-vector-unroll-"));
+				const famCPosts = posts.filter((p) => p.subtreeId === famCId && p.channel?.startsWith("team-scalar-baseline-"));
+				expect(famAPosts.some((p) => p.kind === "hypothesis" && p.topic === "family-charter")).toBe(true);
+				expect(famAPosts.some((p) => p.kind === "discovery" && p.labels?.["os:verified"] === "true")).toBe(true);
+				expect(famBPosts.some((p) => p.kind === "discovery" && p.labels?.["os:verified"] === "true")).toBe(true);
+				expect(famCPosts.some((p) => p.kind === "dead_end" && p.topic === "family-pruned")).toBe(true);
+
+				// 5. Prune lessons crossposted to #swarm quoting the team post-mortem, using readable family name
+				const lessons = posts.find((p) => p.channel === "swarm" && p.topic === "family-lessons");
+				expect(lessons).toBeDefined();
+				expect(lessons?.summary).toContain("scalar-baseline");
+				expect(lessons?.summary).not.toContain(famCId);
+				expect(lessons?.quotedPostId).toBeTruthy();
 			} finally {
 				await os.dispose();
 			}

@@ -2,23 +2,30 @@ import type { DecisionModelClient } from "./decision.ts";
 import type { DriverPoolSelection, DriverTier, McpConnectionInfo, QuotaPoolRouter, ReasoningEffort, WorkerSession, WorkerTurnResult } from "./driver.ts";
 import type { EventBus } from "./events.ts";
 import type { FindingVerifier, ResourceScheduler, SecretBroker } from "./services.ts";
-import type { BoardPostLabelResult, Store } from "./store.ts";
+import type { BoardPostLabelResult, BoardPostReactionResult, Store } from "./store.ts";
 import type {
 	AgentRecord,
 	ArtifactRecord,
 	BoardPost,
 	BoardPostKind,
+	BoardReactionKind,
 	BoardVisibility,
 	BoundOverride,
+	DirectMessage,
+	DmConversationSummary,
 	EvidenceLevel,
 	Exclusive,
 	ExecutionControlMode,
 	Finding,
+	IncomingAgentEnvelope,
 	JsonSchema,
 	Role,
 	Run,
 	RunControlStatus,
 	RunNomination,
+	SteerType,
+	SwarmUserEntry,
+	SwarmUserProfile,
 	TaskRecord,
 	ToolDefinition,
 } from "./types.ts";
@@ -131,25 +138,28 @@ export interface BoardPublishInput {
 	runId: string;
 	authorAgentId: string;
 	authorHandle?: string;
-	/** Target agent ID(s) or handle(s) for direct messaging or targeted notification. */
+	/** @deprecated Direct messages belong in `SwarmRedditService.dms.send`, not the public board. */
 	to?: string | readonly string[];
 	/** Optional explicit mentioned agent IDs or handles (in addition to inline `@handle` parsing). */
 	mentions?: readonly string[];
 	topic: string;
-	/** Reddit/X-native channel ("swarm" or "team-<subtreeId>"). Takes precedence over legacy `board`. */
+	/** Swarm Reddit channel ("swarm" or "team-<slug>"). Takes precedence over legacy `board`. */
 	channel?: string;
 	kind?: BoardPostKind;
 	subtreeId?: string;
 	visibility?: BoardVisibility;
-	summary: string;
+	/** Optional explicit 1-line title/headline (distinct from `body`). */
+	title?: string;
+	/** Optional summary/headline (for legacy programmatic callers, also falls back to `body` when `body` is omitted). */
+	summary?: string;
 	body?: string;
 	board?: string;
 	references?: Array<{ postId: string; reason: string }>;
 	artifactIds?: string[];
 	parentPostId?: string;
-	/** Direct reply target post ID (Board v3). */
+	/** Direct reply target post ID. */
 	replyToId?: string;
-	/** Quoted / crossposted source post ID (Board v3). */
+	/** Quoted / crossposted source post ID. */
 	quotedPostId?: string;
 	threadId?: string;
 	labels?: Record<string, string>;
@@ -170,6 +180,8 @@ export interface BoardEditInput {
 	outdatedReason?: string;
 }
 
+export type BoardSortMode = "hot" | "top" | "new";
+
 export interface BoardQueryOptions {
 	query?: string;
 	k?: number;
@@ -178,6 +190,7 @@ export interface BoardQueryOptions {
 	channel?: string;
 	topic?: string;
 	kind?: BoardPostKind;
+	sort?: BoardSortMode;
 	subtreeId?: string;
 	visibility?: BoardVisibility;
 	threadId?: string;
@@ -185,6 +198,13 @@ export interface BoardQueryOptions {
 	afterSeq?: number;
 	includeSuperseded?: boolean;
 	includeOutdated?: boolean;
+}
+
+export interface BoardReactInput {
+	actorAgentId: string;
+	reaction: BoardReactionKind;
+	remove?: boolean;
+	allowSelf?: boolean;
 }
 
 export interface BoardTopicSummary {
@@ -258,6 +278,7 @@ export type BoardWaitResult = Exclusive<
 export interface BoardService {
 	publish(input: BoardPublishInput): BoardPost;
 	edit?(input: BoardEditInput): BoardPost;
+	react?(postId: string, input: BoardReactInput): BoardPostReactionResult;
 	search(runId: string, query: string, opts?: { k?: number; board?: string }): BoardSearchHit[];
 	query(runId: string, opts?: BoardQueryOptions): BoardQueryResult;
 	topics(runId: string, board?: string): BoardTopicSummary[];
@@ -272,9 +293,85 @@ export interface BoardService {
 	recent(runId: string, limit?: number): BoardPost[];
 }
 
+export interface SwarmUsersListOptions {
+	filter?: "all" | "active" | "subtree" | "planners" | "workers";
+	subtree?: string;
+	callerAgentId?: string;
+	includeFinished?: boolean;
+	limit?: number;
+}
+
+export interface SwarmUsersService {
+	list(runId: string, opts?: SwarmUsersListOptions): SwarmUserEntry[];
+	profile(runId: string, handleOrId: string, callerAgentId?: string): SwarmUserProfile | undefined;
+}
+
+export interface DmSendInput {
+	runId: string;
+	fromAgentId: string;
+	fromHandle?: string;
+	to?: string | readonly string[];
+	replyToId?: string;
+	body: string;
+	aboutPostId?: string;
+	artifactIds?: string[];
+	idempotencyKey?: string;
+}
+
+export interface DmInboxOptions {
+	withUser?: string;
+	threadId?: string;
+	unreadOnly?: boolean;
+	limit?: number;
+	markRead?: boolean;
+}
+
+export interface DmInboxResult {
+	readonly mode: "conversations" | "messages";
+	readonly conversations?: readonly DmConversationSummary[];
+	readonly messages?: readonly DirectMessage[];
+	readonly unreadTotal: number;
+	readonly cursor: number;
+}
+
+export interface DmWaitOptions {
+	withUser?: string;
+	afterSeq?: number;
+	timeoutMs?: number;
+	signal?: AbortSignal;
+}
+
+export type DmWaitResult = Exclusive<
+	| { readonly status: "matched"; readonly timedOut: false; readonly messages: [DirectMessage, ...DirectMessage[]]; readonly cursor: number }
+	| { readonly status: "timed_out" | "aborted"; readonly timedOut: true; readonly messages: DirectMessage[]; readonly cursor: number }
+>;
+
+export interface DirectMessageService {
+	send(input: DmSendInput): DirectMessage;
+	inbox(runId: string, agentId: string, opts?: DmInboxOptions): DmInboxResult;
+	wait(runId: string, agentId: string, opts?: DmWaitOptions): Promise<DmWaitResult>;
+	get(dmId: string): DirectMessage | undefined;
+}
+
+/**
+ * Swarm Reddit — unified AI-agent communication service with three cleanly separated surfaces:
+ * 1. `board`: Public & team subreddits (`#swarm`, `#team-<slug>`), flairs, reactions, crossposts.
+ * 2. `users`: Live swarm roster & user profile directory.
+ * 3. `dms`: Private direct messaging completely decoupled from the message board.
+ */
+export interface SwarmRedditService {
+	readonly board: BoardService;
+	readonly users: SwarmUsersService;
+	readonly dms: DirectMessageService;
+}
+
 export interface ToolScope {
-	/** Shared ScaleMAS board tool exposure (default "read-write"). */
+	/** Shared Swarm Reddit message board tool exposure (default "read-write"). */
 	board?: "none" | "read" | "read-write";
+	/** Swarm Reddit private DM tools (`dm_send`, `dm_inbox`). Defaults to enabled when `board === "read-write"` and `!readOnly`. */
+	dms?: "none" | "read-write";
+	/** Swarm Reddit users directory tool (`swarm_users`). Defaults to enabled whenever `board !== "none"`. */
+	users?: boolean;
 	/** Expose `read_artifact` (default true). */
 	artifacts?: boolean;
 	/** Expose `report_finding` for write workers (default !readOnly). */
@@ -567,6 +664,8 @@ export interface SwarmOsApi {
 	readonly worktrees: WorktreeManager;
 	readonly artifacts: ArtifactStore;
 	readonly board: BoardService;
+	/** Unified Swarm Reddit service (message board, users directory, private DMs). */
+	readonly reddit?: SwarmRedditService;
 	readonly scheduler: ResourceScheduler;
 	readonly secrets: SecretBroker;
 	readonly trust: TrustService;
@@ -591,10 +690,21 @@ export interface SwarmOsApi {
 	totalWaitedMs?(): number;
 	/** Execute an awaiting block while parking the agent's permit + active turn clock and attributing elapsed time to `parkedWaitMs`. */
 	withParkedWait?<T>(agentId: string, fn: () => Promise<T>): Promise<T>;
-	/** Wait until one or more unread DMs/`@mentions` arrive for `agentId` (used to wake parked Directors/Planners immediately). */
-	waitForIncomingMessage?(agentId: string, signal?: AbortSignal): Promise<BoardPost[]>;
-	/** Drain unread DMs/`@mentions` queued for `agentId` (marks them delivered). */
-	drainIncomingMessages?(agentId: string, via?: "mcp_piggyback" | "await_wakeup" | "native_steer"): BoardPost[];
+	/** Wait until one or more unread DMs, `@mentions`, or live steers arrive for `agentId` (wakes parked Directors/Planners immediately). */
+	waitForIncomingMessage?(agentId: string, signal?: AbortSignal): Promise<IncomingAgentEnvelope[]>;
+	/** Drain unread DMs, `@mentions`, or live steers queued for `agentId` (marks them delivered). */
+	drainIncomingMessages?(agentId: string, via?: "mcp_piggyback" | "await_wakeup" | "native_steer"): IncomingAgentEnvelope[];
+	/** Deliver an operational OS steer to an active agent (persisted as `agent.steered`, never as a board post or DM). */
+	deliverSteer?(
+		fromAgentId: string,
+		targetAgentId: string,
+		opts: { steerType: SteerType; body: string; sourcePostId?: string },
+	): string;
+	/** Register runtime subtree/family metadata resolvers (e.g. from EvolutionArchiveService) for Swarm Reddit users & channel attribution. */
+	registerFamilyResolver?(resolver: {
+		resolveFamilyMeta?: (subtreeId: string) => { name: string; channel: string; hypothesis?: string; nicheTag?: string; bestScore?: number } | undefined;
+		resolveSubtreeByChannel?: (channel: string) => string | undefined;
+	}): () => void;
 	/** Create a new task on the shared task table. */
 	createTask(input: {
 		title: string;

@@ -4,6 +4,12 @@ import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+	applyBoardPostReaction,
+	BOARD_POST_KINDS,
+	BOARD_REACTION_KINDS,
+	type BoardPost,
+	type BoardPostKind,
+	type BoardReactionKind,
 	newId,
 	type RunControlCommandRecord,
 	type RunControlPayload,
@@ -15,6 +21,15 @@ export { buildRunTelemetry, loadRunTelemetryFromStore } from "./telemetry.ts";
 export type * from "./telemetry.ts";
 
 const HTML_PATH = fileURLToPath(new URL("../web/index.html", import.meta.url));
+const REPO_OBS_DIR = fileURLToPath(new URL("../../../.one_piece/eval-lab/observatory", import.meta.url));
+
+function resolveObservatoryDir(explicitDir?: string): string {
+	if (explicitDir) return resolve(explicitDir);
+	const cwdCandidate = resolve(join(process.cwd(), ".one_piece", "eval-lab", "observatory"));
+	if (existsSync(join(cwdCandidate, "observatory.html"))) return cwdCandidate;
+	if (existsSync(join(REPO_OBS_DIR, "observatory.html"))) return REPO_OBS_DIR;
+	return cwdCandidate;
+}
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
 	const payload = JSON.stringify(body);
@@ -108,7 +123,7 @@ export async function startDashboard(
 	store: Store,
 	opts: { port?: number; evalObservatoryDir?: string } = {},
 ): Promise<DashboardHandle> {
-	const obsDir = resolve(opts.evalObservatoryDir ?? join(process.cwd(), ".one_piece", "eval-lab", "observatory"));
+	const obsDir = resolveObservatoryDir(opts.evalObservatoryDir);
 	const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
 		const url = new URL(req.url ?? "/", "http://127.0.0.1");
 
@@ -122,13 +137,23 @@ export async function startDashboard(
 		if (url.pathname === "/evals" || url.pathname === "/evals/") {
 			const obsHtml = join(obsDir, "observatory.html");
 			if (!existsSync(obsHtml)) {
-				res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-				res.end(`<html><body style="background:#0b0e14;color:#e6edf3;font-family:sans-serif;padding:24px"><h2>Eval Observatory not generated yet</h2><p>Run <code>npm run eval:observatory</code> to backfill your ledger and build plots.</p></body></html>`);
+				res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+				res.end(`<!doctype html><html><body style="background:#f6f4ee;color:#1a1916;font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:32px;max-width:640px"><h2>Eval Observatory not generated yet</h2><p style="color:#524e44">Run <code style="background:#eeeadf;padding:2px 6px;border-radius:3px">npm run eval:observatory</code> to build the cross-generation ledger plots into <code>.one_piece/eval-lab/observatory/observatory.html</code>.</p></body></html>`);
 				return;
 			}
 			res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
 			res.end(readFileSync(obsHtml, "utf8"));
 			return;
+		}
+
+		const chartMatch = /^\/evals\/charts\/([\w.-]+\.svg)$/.exec(url.pathname);
+		if (chartMatch) {
+			const chartFile = join(obsDir, "charts", chartMatch[1]!);
+			if (existsSync(chartFile)) {
+				res.writeHead(200, { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "no-store" });
+				res.end(readFileSync(chartFile, "utf8"));
+				return;
+			}
 		}
 
 		if (url.pathname === "/api/evals/trajectory") {
@@ -172,6 +197,121 @@ export async function startDashboard(
 					};
 					store.put("control_commands", record);
 					sendJson(res, 202, { commandId: record.id, runId, type: payload.type });
+				})
+				.catch((err) => {
+					sendJson(res, 400, { error: err instanceof Error ? err.message : "Bad JSON body" });
+				});
+			return;
+		}
+
+		const createPostMatch = /^\/api\/runs\/([^/]+)\/posts$/.exec(url.pathname);
+		if (createPostMatch && req.method === "POST") {
+			const runId = decodeURIComponent(createPostMatch[1]!);
+			const run = store.get("runs", runId);
+			if (!run) {
+				sendJson(res, 404, { error: "Run not found" });
+				return;
+			}
+			void readJsonBody(req)
+				.then((raw) => {
+					const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+					const body = typeof obj.body === "string" ? obj.body.trim() : typeof obj.text === "string" ? obj.text.trim() : "";
+					if (!body) {
+						sendJson(res, 400, { error: "Post body is required" });
+						return;
+					}
+					const rawChan = typeof obj.channel === "string" ? obj.channel.trim().replace(/^#+/, "") : "swarm";
+					const channel = rawChan && rawChan !== "dm" && !rawChan.startsWith("dm-") ? rawChan : "swarm";
+					const topic = typeof obj.topic === "string" && obj.topic.trim() ? obj.topic.trim().slice(0, 80) : "researcher-note";
+					const title = typeof obj.title === "string" && obj.title.trim() ? obj.title.trim().slice(0, 180) : undefined;
+					const rawKind = typeof obj.kind === "string" ? obj.kind.trim() : "update";
+					const kind: BoardPostKind = (BOARD_POST_KINDS as readonly string[]).includes(rawKind)
+						? (rawKind as BoardPostKind)
+						: "update";
+					const subtreeId = typeof obj.subtreeId === "string" && obj.subtreeId.trim() ? obj.subtreeId.trim() : undefined;
+					const existingPosts = store.list("posts", { runId });
+					const maxSeq = existingPosts.reduce((m, p) => Math.max(m, p.seq ?? 0), 0);
+					const now = Date.now();
+					const post: BoardPost = {
+						id: newId("post"),
+						runId,
+						board: channel,
+						channel,
+						topic,
+						kind,
+						subtreeId: subtreeId ?? (channel === "swarm" ? "root" : channel.replace(/^team-/, "")),
+						visibility: channel === "swarm" ? "global" : "subtree",
+						authorAgentId: "human-researcher",
+						authorHandle: "human-researcher",
+						...(title && title !== body ? { summary: title } : {}),
+						body,
+						seq: maxSeq + 1,
+						createdAt: now,
+					};
+					store.put("posts", post);
+					store.appendEvent({
+						ts: now,
+						runId,
+						type: "board.posted",
+						nodeId: "human-researcher",
+						data: {
+							postId: post.id,
+							topic: post.topic,
+							channel: post.channel,
+							kind: post.kind,
+							authorAgentId: post.authorAgentId,
+							authorHandle: post.authorHandle,
+						},
+					});
+					sendJson(res, 201, { post });
+				})
+				.catch((err) => {
+					sendJson(res, 400, { error: err instanceof Error ? err.message : "Bad JSON body" });
+				});
+			return;
+		}
+
+		const reactMatch = /^\/api\/runs\/([^/]+)\/posts\/([^/]+)\/react$/.exec(url.pathname);
+		if (reactMatch && req.method === "POST") {
+			const runId = decodeURIComponent(reactMatch[1]!);
+			const postId = decodeURIComponent(reactMatch[2]!);
+			const run = store.get("runs", runId);
+			if (!run) {
+				sendJson(res, 404, { error: "Run not found" });
+				return;
+			}
+			void readJsonBody(req)
+				.then((raw) => {
+					const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+					const reaction = typeof obj.reaction === "string" ? obj.reaction.trim() : "";
+					if (!(BOARD_REACTION_KINDS as readonly string[]).includes(reaction)) {
+						sendJson(res, 400, { error: `Invalid reaction. Expected one of: ${BOARD_REACTION_KINDS.join(", ")}` });
+						return;
+					}
+					const actorId = typeof obj.actorId === "string" && obj.actorId.trim() ? obj.actorId.trim() : "human-researcher";
+					const remove = obj.remove === true;
+					const update = { actorId, reaction: reaction as BoardReactionKind, remove, allowSelf: actorId === "human-researcher" };
+					const resUpdate = store.updateBoardPostReaction
+						? store.updateBoardPostReaction(postId, update)
+						: (() => {
+							const applied = applyBoardPostReaction(store.get("posts", postId), update);
+							if (applied.ok && applied.changed) store.put("posts", applied.post);
+							return applied;
+						})();
+					if (!resUpdate.ok) {
+						sendJson(res, resUpdate.reason === "not_found" ? 404 : 403, { error: resUpdate.reason });
+						return;
+					}
+					if (resUpdate.changed) {
+						store.appendEvent({
+							ts: Date.now(),
+							runId,
+							type: "board.reacted",
+							nodeId: actorId,
+							data: { postId, actorAgentId: actorId, reaction, ...(remove ? { removed: true } : {}) },
+						});
+					}
+					sendJson(res, 200, { post: resUpdate.post, changed: resUpdate.changed });
 				})
 				.catch((err) => {
 					sendJson(res, 400, { error: err instanceof Error ? err.message : "Bad JSON body" });
@@ -228,6 +368,10 @@ export async function startDashboard(
 				.list("posts", { runId })
 				.filter((p) => p.authorAgentId === agentId || p.toAgentIds?.includes(agentId) || p.mentions?.includes(agentId))
 				.sort((a, b) => a.createdAt - b.createdAt);
+			const dms = store
+				.list("dms", { runId })
+				.filter((d) => d.fromAgentId === agentId || d.toAgentIds.includes(agentId))
+				.sort((a, b) => a.createdAt - b.createdAt);
 			const jobs = store.list("jobs", { runId }).filter((j) => j.nodeId === agentId);
 			sendJson(res, 200, {
 				agent,
@@ -236,6 +380,7 @@ export async function startDashboard(
 				tasks,
 				findings,
 				posts,
+				dms,
 				jobs,
 			});
 			return;
@@ -252,13 +397,14 @@ export async function startDashboard(
 			const agents = store.list("agents", { runId });
 			const tasks = store.list("tasks", { runId });
 			const posts = store.list("posts", { runId }).sort((a, b) => a.createdAt - b.createdAt);
+			const dms = store.list("dms", { runId }).sort((a, b) => a.seq - b.seq || a.createdAt - b.createdAt);
 			const findings = store.list("findings", { runId });
 			const jobs = store.list("jobs", { runId });
 			const quotas = store.list("quotas", { runId });
 			const reports = store.list("reports", { runId }).sort((a, b) => b.createdAt - a.createdAt);
 			const artifacts = store.list("artifacts", { runId });
 			const allEvents = store.events(runId);
-			const telemetry = buildRunTelemetry({ run, agents, posts, findings, quotas, events: allEvents });
+			const telemetry = buildRunTelemetry({ run, agents, posts, dms, findings, quotas, events: allEvents, jobs });
 			const controlCommands = store
 				.list("control_commands", { runId })
 				.sort((a, b) => b.createdAt - a.createdAt)
@@ -274,6 +420,7 @@ export async function startDashboard(
 				agents,
 				tasks,
 				posts,
+				dms,
 				findings,
 				jobs,
 				quotas,

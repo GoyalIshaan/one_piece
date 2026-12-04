@@ -11,7 +11,7 @@
 		"@one-piece/core": "0.2.0",
 		"@one-piece/drivers": "0.2.0",
 		"@one-piece/mcp-bus": "0.2.0",
-		"@one-piece/module-board": "0.2.0",
+		"@one-piece/module-reddit": "0.2.0",
 		"@one-piece/module-secrets": "0.2.0",
 		"@one-piece/module-workspace": "0.2.0",
 		"@one-piece/scheduler": "0.2.0"
