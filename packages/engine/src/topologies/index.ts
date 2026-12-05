@@ -50,6 +50,11 @@ export const TOPOLOGY_NAMES: readonly TopologyName[] = [
 ];
 
 export function createTopology(name: string, options: Record<string, unknown> = {}): TopologyPlugin {
+	if (name !== "single" && (options.recursive === false || options.allowPeerSpawning === false)) {
+		throw new Error(
+			`Non-recursive topology mode is not allowed for "${name}": either use "single" (spawning off entirely) or run "${name}" with recursion enabled.`,
+		);
+	}
 	switch (name) {
 		case "single":
 			return singleTopology(options);

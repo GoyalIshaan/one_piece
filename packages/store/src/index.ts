@@ -35,6 +35,7 @@ export class SqliteStore implements Store {
 	private readonly selectEventByIdempotency;
 	private readonly upsertDoc;
 	private readonly selectDoc;
+	private closed = false;
 
 	constructor(path: string) {
 		if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
@@ -88,6 +89,7 @@ export class SqliteStore implements Store {
 	}
 
 	appendEvent(event: Omit<HarnessEvent, "seq">): number {
+		if (this.closed) return -1;
 		if (event.idempotencyKey) {
 			const existing = this.selectEventByIdempotency.get(event.runId, event.idempotencyKey) as { seq: number } | undefined;
 			if (existing) return Number(existing.seq);
@@ -130,11 +132,13 @@ export class SqliteStore implements Store {
 	}
 
 	put<K extends Collection>(collection: K, doc: Documents[NoInfer<K>]): void {
+		if (this.closed) return;
 		const runId = "runId" in doc && typeof doc.runId === "string" ? doc.runId : null;
 		this.upsertDoc.run(collection, doc.id, runId, JSON.stringify(doc), Date.now());
 	}
 
 	get<K extends Collection>(collection: K, id: string): Documents[K] | undefined {
+		if (this.closed) return undefined;
 		const row = this.selectDoc.get(collection, id) as { data: string } | undefined;
 		return row ? (JSON.parse(row.data) as Documents[K]) : undefined;
 	}
@@ -280,6 +284,8 @@ export class SqliteStore implements Store {
 	}
 
 	close(): void {
+		if (this.closed) return;
+		this.closed = true;
 		this.db.close();
 	}
 }

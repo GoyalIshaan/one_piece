@@ -166,7 +166,7 @@ describe("RSI Harness Upgrades: Field Guide, Semantic Auto-Repair, Fail-Closed T
 
 			const makeDriver = () =>
 				new MockDriver("sem-drv", async (spec, prompt) => {
-					if (spec.role === "planner") {
+					if (spec.role === "planner" && !prompt.includes("Worker slot")) {
 						return {
 							status: "completed",
 							finalText: JSON.stringify({
@@ -351,7 +351,7 @@ describe("RSI Harness Upgrades: Field Guide, Semantic Auto-Repair, Fail-Closed T
 
 			// Elastic-phase end-to-end with semantic interference repair
 			const elasticDriver = new MockDriver("el", async (spec, prompt) => {
-				if (spec.role === "planner") {
+				if (spec.role === "planner" && !prompt.includes("Lane ")) {
 					return {
 						status: "completed",
 						finalText: JSON.stringify({
@@ -515,7 +515,7 @@ describe("RSI Harness Upgrades: Field Guide, Semantic Auto-Repair, Fail-Closed T
 						driverId: "rsi6-drv",
 						sessionId: `s-${spec.agentId}`,
 						async runTurn(prompt, opts) {
-							if (spec.role === "planner") {
+							if (spec.role === "planner" && !prompt.includes("Lane ")) {
 								return {
 									status: "completed",
 									finalText: JSON.stringify({
@@ -650,7 +650,7 @@ describe("RSI Harness Upgrades: Field Guide, Semantic Auto-Repair, Fail-Closed T
 
 			// Case 2: pull-refinery keeps Ticket 1 (score 0.5, status=failed) on trunk without rolling it back before Ticket 2 (score 1.0, status=passed)!
 			const refDriver = new MockDriver("ref-mono", async (spec, prompt) => {
-				if (spec.role === "planner") {
+				if (spec.role === "planner" && !prompt.includes("Worker slot")) {
 					return {
 						status: "completed",
 						finalText: JSON.stringify({
@@ -747,8 +747,8 @@ describe("RSI Harness Upgrades: Field Guide, Semantic Auto-Repair, Fail-Closed T
 				async spawn(spec) {
 					return {
 						driverId: "fast",
-						async runTurn(_prompt, opts) {
-							if (spec.role === "planner") {
+						async runTurn(prompt, opts) {
+							if (spec.role === "planner" && !prompt.includes("Worker slot")) {
 								plannerDriverId = "fast";
 								observedPlannerTimeout = opts?.timeoutMs;
 								return {
@@ -819,7 +819,7 @@ describe("RSI Harness Upgrades: Field Guide, Semantic Auto-Repair, Fail-Closed T
 
 			let integratorPrompt = "";
 			const drv = new MockDriver("rsi9-drv", async (spec, prompt) => {
-				if (spec.role === "planner") {
+				if (spec.role === "planner" && !prompt.includes("Lane ")) {
 					return {
 						status: "completed",
 						finalText: JSON.stringify({
@@ -890,7 +890,7 @@ describe("RSI Harness Upgrades: Field Guide, Semantic Auto-Repair, Fail-Closed T
 			writeFileSync(join(seed, "lane2.txt"), "todo\n");
 
 			const drv = new MockDriver("rb-drv", async (spec, prompt) => {
-				if (spec.role === "planner") {
+				if (spec.role === "planner" && !prompt.includes("Lane ")) {
 					return {
 						status: "completed",
 						finalText: JSON.stringify({
@@ -1021,7 +1021,7 @@ describe("RSI Harness Upgrades: Field Guide, Semantic Auto-Repair, Fail-Closed T
 			writeFileSync(join(seed, "b.txt"), "todo\n");
 
 			const drv = new MockDriver("bin-drv", async (spec, prompt) => {
-				if (spec.role === "planner") {
+				if (spec.role === "planner" && !prompt.includes("Worker slot")) {
 					return {
 						status: "completed",
 						finalText: JSON.stringify({

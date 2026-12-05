@@ -1423,7 +1423,7 @@ export function boardTools(board: BoardService, opts: BoardToolsOptions = {}): T
 					const desc = query.trim() ? ` for "${query.trim()}"` : "";
 					return {
 						text: `No matching posts${desc} (cursor=${res.cursor}) | Active topics: ${topicList}${hint}`,
-						data: { totalMatches: 0, cursor: res.cursor, topics: res.topics },
+						data: { totalMatches: 0, shown: 0, returnedPostIds: [], emptyResult: true, cursor: res.cursor, topics: res.topics },
 					};
 				}
 				const signals = computePostSignals(res.hits.map((h) => h.post));
@@ -1436,7 +1436,14 @@ export function boardTools(board: BoardService, opts: BoardToolsOptions = {}): T
 					.join("\n\n");
 				return {
 					text: `${header}\n\n${body}`,
-					data: { totalMatches: res.totalMatches, shown: res.hits.length, cursor: res.cursor, topics: res.topics },
+					data: {
+						totalMatches: res.totalMatches,
+						shown: res.hits.length,
+						returnedPostIds: res.hits.map((h) => h.post.id),
+						emptyResult: false,
+						cursor: res.cursor,
+						topics: res.topics,
+					},
 				};
 			},
 		},
@@ -1476,7 +1483,15 @@ export function boardTools(board: BoardService, opts: BoardToolsOptions = {}): T
 				const summaryLine = res.post.summary && res.post.body !== res.post.summary ? `\nTitle: ${res.post.summary}` : "";
 				return {
 					text: `[${res.post.id}] ${chan} · ${res.post.topic}${kindTag} (by @${who}, seq=${postSeq(res.post)}${formatReactions(sig)}${formatLabels(res.post.labels)}, cursor=${res.cursor ?? 0})${statusBanner}${summaryLine}\n${res.post.body}${quoted}${artifacts}${backlinks}${repliesBlock}`,
-					data: { postId: res.post.id, channel: postChannel(res.post), kind: res.post.kind, newestId: res.newestId, cursor: res.cursor },
+					data: {
+						postId: res.post.id,
+						returnedPostIds: [res.post.id, ...(res.replies?.map((r) => r.id) ?? [])],
+						emptyResult: false,
+						channel: postChannel(res.post),
+						kind: res.post.kind,
+						newestId: res.newestId,
+						cursor: res.cursor,
+					},
 				};
 			},
 		},
@@ -1526,19 +1541,25 @@ export function boardTools(board: BoardService, opts: BoardToolsOptions = {}): T
 				if (!res.posts.length) {
 					return {
 						text: statusLine,
-						data: { timedOut: res.timedOut, count: 0, cursor: res.cursor, topics: res.topics },
+						data: { timedOut: res.timedOut, count: 0, returnedPostIds: [], emptyResult: true, cursor: res.cursor, topics: res.topics },
 					};
 				}
 				const signals = computePostSignals(res.posts);
-				const entries = res.posts
-					.slice(-15)
-					.map((p) => {
-						const sig = signals.get(p.id);
-						return renderPostEntry(p, "", sig?.citations ?? 0, sig, opts.resolveHandle);
-					});
+				const shownPosts = res.posts.slice(-15);
+				const entries = shownPosts.map((p) => {
+					const sig = signals.get(p.id);
+					return renderPostEntry(p, "", sig?.citations ?? 0, sig, opts.resolveHandle);
+				});
 				return {
 					text: `${statusLine}\n\n${entries.join("\n\n")}`,
-					data: { timedOut: res.timedOut, count: res.posts.length, cursor: res.cursor, topics: res.topics },
+					data: {
+						timedOut: res.timedOut,
+						count: res.posts.length,
+						returnedPostIds: shownPosts.map((p) => p.id),
+						emptyResult: false,
+						cursor: res.cursor,
+						topics: res.topics,
+					},
 				};
 			},
 		},

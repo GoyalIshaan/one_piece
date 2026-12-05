@@ -33,3 +33,6 @@ export { vliwKernelOptTask } from "./tasks/vliw-kernel-opt/index.ts";
 export { horizonRepoMigrationTask } from "./tasks/horizon-repo-migration/index.ts";
 export * from "./tasks/swe-bench-verified/index.ts";
 export * from "./tasks/mle-bench-lite/index.ts";
+export { cpythonContradictionAuditTask } from "./tasks/cpython-contradiction-audit/index.ts";
+export { commit0DulwichTask, parsePytestCounts } from "./tasks/commit0-dulwich/index.ts";
+export { programbenchLuaTask, scoreProgramBenchEvalJson } from "./tasks/programbench-lua/index.ts";

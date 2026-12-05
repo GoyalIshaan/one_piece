@@ -3,12 +3,15 @@ import { adversarialSpecForgeTask } from "./adversarial-spec-forge/index.ts";
 import { aleBenchAhcTask } from "./ale-bench-ahc/index.ts";
 import { anthropicVliwTakehomeTask } from "./anthropic-vliw-takehome/index.ts";
 import { causalIncidentMeshTask } from "./causal-incident-mesh/index.ts";
+import { commit0DulwichTask } from "./commit0-dulwich/index.ts";
 import { coupledReactorDiscoveryTask } from "./coupled-reactor-discovery/index.ts";
+import { cpythonContradictionAuditTask } from "./cpython-contradiction-audit/index.ts";
 import { horizonRepoMigrationTask } from "./horizon-repo-migration/index.ts";
 import { jepsenRaftConsensusTask } from "./jepsen-raft-consensus/index.ts";
 import { miniCoopInterpTask } from "./mini-coop-interp/index.ts";
 import { miniOptPackTask } from "./mini-opt-pack/index.ts";
 import { mleBenchLiteTask } from "./mle-bench-lite/index.ts";
+import { programbenchLuaTask } from "./programbench-lua/index.ts";
 import { proofInvariantForgeTask } from "./proof-invariant-forge/index.ts";
 import { siloJoinMicroTask } from "./silo-join-micro/index.ts";
 import { sweBenchProMaxTask } from "./swe-bench-promax/index.ts";
@@ -40,6 +43,9 @@ export const EXTERNAL_EVAL_TASKS: readonly EvalTask[] = [
 	terminalBenchTask,
 	anthropicVliwTakehomeTask,
 	aleBenchAhcTask,
+	cpythonContradictionAuditTask,
+	commit0DulwichTask,
+	programbenchLuaTask,
 ];
 
 export const ALL_EVAL_TASKS: readonly EvalTask[] = [...EVAL_TASKS, ...EXTERNAL_EVAL_TASKS];

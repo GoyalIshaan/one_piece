@@ -83,8 +83,8 @@ export class ClaudeCliDriver implements WorkerDriver {
 	async spawn(spec: WorkerSpawnSpec): Promise<WorkerSession> {
 		const binary = this.config.binary ?? "claude";
 		const env = this.config.subscriptionMode === false
-			? buildCliEnv([])
-			: buildCliEnv(["ANTHROPIC_API_KEY"]);
+			? buildCliEnv([], { ONE_PIECE_RUN_ID: spec.runId })
+			: buildCliEnv(["ANTHROPIC_API_KEY"], { ONE_PIECE_RUN_ID: spec.runId });
 		let currentSessionId = spec.resumeSessionId;
 		type HeadlessState =
 			| { readonly kind: "idle" }
@@ -190,9 +190,35 @@ export class ClaudeCliDriver implements WorkerDriver {
 					}
 					const assistantUsageByMsgId = new Map<string, AssistantMsgUsage>();
 					let anonymousUsageSeq = 0;
+					let lastEmittedMsgKey: string | undefined;
+					const emitAssistantMsgUsage = (key: string): void => {
+						const entry = assistantUsageByMsgId.get(key);
+						if (!entry) return;
+						const inputTokens = entry.inputDirect + entry.cacheRead + entry.cacheWrite;
+						const totalTokens = inputTokens + entry.outputTokens;
+						if (totalTokens <= 0) return;
+						spec.onActivity?.({
+							type: "api_usage",
+							inputTokens,
+							cachedTokens: entry.cacheRead || undefined,
+							cacheWriteTokens: entry.cacheWrite || undefined,
+							outputTokens: entry.outputTokens,
+							reasoningTokens: entry.reasoningTokens || undefined,
+							totalTokens,
+						});
+					};
+					const flushLastAssistantMsgUsage = (): void => {
+						if (!lastEmittedMsgKey) return;
+						emitAssistantMsgUsage(lastEmittedMsgKey);
+						lastEmittedMsgKey = undefined;
+					};
 					const recordAssistantUsage = (msgId: unknown, rawUsage: any): void => {
 						if (!rawUsage || typeof rawUsage !== "object") return;
 						const key = typeof msgId === "string" && msgId ? msgId : `anon-${++anonymousUsageSeq}`;
+						if (lastEmittedMsgKey && lastEmittedMsgKey !== key) {
+							emitAssistantMsgUsage(lastEmittedMsgKey);
+						}
+						lastEmittedMsgKey = key;
 						const prev = assistantUsageByMsgId.get(key) ?? {
 							inputDirect: 0,
 							cacheRead: 0,
@@ -223,6 +249,7 @@ export class ClaudeCliDriver implements WorkerDriver {
 						});
 					};
 					const finalizeUsageFromStream = (): void => {
+						flushLastAssistantMsgUsage();
 						if (sawResultUsage || assistantUsageByMsgId.size === 0) return;
 						let inputDirect = 0;
 						let cacheRead = 0;
@@ -280,6 +307,11 @@ export class ClaudeCliDriver implements WorkerDriver {
 							if (currentSessionId) {
 								spec.onActivity?.({ type: "session", sessionId: currentSessionId, model: resolvedModel });
 							}
+							return;
+						}
+						if (ev.type === "system" && ev.subtype === "compact_boundary") {
+							flushLastAssistantMsgUsage();
+							spec.onActivity?.({ type: "api_usage", compacted: true });
 							return;
 						}
 						if (ev.type === "rate_limit_event") {

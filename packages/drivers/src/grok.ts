@@ -103,7 +103,7 @@ export class GrokCliDriver implements WorkerDriver {
 	async spawn(spec: WorkerSpawnSpec): Promise<WorkerSession> {
 		writeGrokMcpConfig(spec);
 		const binary = this.config.binary ?? "grok";
-		const extraEnv: Record<string, string> = {};
+		const extraEnv: Record<string, string> = { ONE_PIECE_RUN_ID: spec.runId };
 		const grokHome = resolveWorkerGrokHome(this.config.cleanWorkerEnv, spec.resumeSessionId, spec.networkOff);
 		if (grokHome.grokHome) extraEnv.GROK_HOME = grokHome.grokHome;
 		const env = this.config.subscriptionMode === false
@@ -337,7 +337,7 @@ export class GrokAcpDriver implements WorkerDriver {
 
 	async spawn(spec: WorkerSpawnSpec): Promise<WorkerSession> {
 		const binary = this.config.binary ?? "grok";
-		const extraEnv: Record<string, string> = { GROK_SUBAGENTS: "0", GROK_MEMORY: "0" };
+		const extraEnv: Record<string, string> = { GROK_SUBAGENTS: "0", GROK_MEMORY: "0", ONE_PIECE_RUN_ID: spec.runId };
 		const grokHome = resolveWorkerGrokHome(this.config.cleanWorkerEnv, spec.resumeSessionId, spec.networkOff);
 		if (grokHome.grokHome) extraEnv.GROK_HOME = grokHome.grokHome;
 		const cleanupTempGrokHome = grokHome.cleanup;

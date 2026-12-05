@@ -1,4 +1,4 @@
-import { type JsonSchema, newId, type SwarmOsApi, type TaskRecord, type TopologyOutcome, type TopologyPlugin } from "@one-piece/core";
+import { newId, type SwarmOsApi, type TaskRecord, type TopologyOutcome, type TopologyPlugin } from "@one-piece/core";
 import { IntegrationPipeline } from "../integration.ts";
 
 export interface PullRefineryOptions {
@@ -6,33 +6,7 @@ export interface PullRefineryOptions {
 	leaseTtlMs?: number;
 	/** Automatically invoke an impartial integrator when a clean git merge breaks the verifier (default true). */
 	enableSemanticRepair?: boolean;
-	/** Allow Backlog Sharder and ticket leads to recursively spawn child planners/workers (`spawn_agents`) and nested sub-topologies (`spawn_topology`) (default false; always enabled under `adaptive`). */
-	recursive?: boolean;
 }
-
-const BACKLOG_SCHEMA: JsonSchema = {
-	type: "object",
-	additionalProperties: false,
-	properties: {
-		tasks: {
-			type: "array",
-			items: {
-				type: "object",
-				additionalProperties: false,
-				properties: {
-					key: { type: "string" },
-					title: { type: "string" },
-					description: { type: "string" },
-					depends_on: { type: "array", items: { type: "string" } },
-					owned_paths: { type: "array", items: { type: "string" } },
-					acceptance_criteria: { type: "array", items: { type: "string" } },
-				},
-				required: ["key", "title", "description", "depends_on", "owned_paths", "acceptance_criteria"],
-			},
-		},
-	},
-	required: ["tasks"],
-};
 
 interface BacklogItem {
 	key: string;
@@ -123,11 +97,10 @@ export function pullRefineryTopology(opts: PullRefineryOptions = {}): TopologyPl
 	const concurrency = Math.max(1, opts.concurrency ?? 3);
 	const leaseTtlMs = opts.leaseTtlMs ?? 300_000;
 	const enableSemanticRepair = opts.enableSemanticRepair ?? true;
-	const recursive = opts.recursive ?? false;
 
 	return {
 		name: "pull-refinery",
-		description: "DAG backlog -> parallel lease-claiming CLI workers (optionally recursive) -> serialized CI-gated Refinery merge queue.",
+		description: "DAG backlog -> parallel lease-claiming recursive ticket leads -> serialized CI-gated Refinery merge queue.",
 		async run(os: SwarmOsApi, { goal, rubric, signal, closeoutSignal }): Promise<TopologyOutcome> {
 			const preExistingAgentIds = new Set(os.store.list("agents", { runId: os.runId }).map((a) => a.id));
 			const baseDepth = os.depth ?? 0;
@@ -138,18 +111,18 @@ export function pullRefineryTopology(opts: PullRefineryOptions = {}): TopologyPl
 			if ((await os.waitIfPaused?.(signal)) === "coalescing") {
 				return { status: "stopped", summary: "Pull-Refinery coalesced before sharding." };
 			}
-			os.bus.emit(os.runId, "phase.changed", { to: "shard", reason: `Building leased task DAG${recursive ? " (recursive)" : ""}` });
+			os.bus.emit(os.runId, "phase.changed", { to: "shard", reason: "Building leased task DAG (recursive)" });
 			const planner = await os.spawnWorker({
 				role: "planner",
 				handle: "refinery-sharder",
 				subtreeId: sharderSubtree,
 				depth: baseDepth,
-				readOnly: !recursive,
-				canSpawn: recursive,
-				requireOutputSchema: !recursive,
+				readOnly: false,
+				canSpawn: true,
+				requireOutputSchema: true,
 				cacheKeyPrefix: `${os.runId}:refinery-planner`,
 				toolScope: {
-					board: recursive ? "read-write" : "read",
+					board: "read-write",
 					defaultChannel: "swarm",
 					defaultPostVisibility: "global",
 					subtreeId: sharderSubtree,
@@ -157,50 +130,46 @@ export function pullRefineryTopology(opts: PullRefineryOptions = {}): TopologyPl
 					findings: false,
 					tasks: false,
 					nominate: false,
-					scheduler: recursive ? "auto" : "never",
+					scheduler: "auto",
 					skills: false,
-					canSpawn: recursive,
-					spawnAgents: recursive,
-					spawnTopology: recursive,
+					canSpawn: true,
+					spawnAgents: true,
+					spawnTopology: true,
 				},
 				systemPrompt: [
 					"You are a fast backlog sharder. Read ONLY the spec doc (SPEC.md / FEATURES.md / TASK.md — layout is already in the Field Guide) and split the goal into atomic, cleanly mergeable tickets with disjoint owned_paths and concrete acceptance_criteria so parallel workers do not collide.",
-					recursive
-						? "You also have recursive spawning tools (`spawn_agents` + `await_agents` and `spawn_topology`) if you want to delegate specialized subproblems or nested sub-topologies directly; otherwise return the JSON task DAG for the pull-queue (where each ticket lead can also spawn recursively)."
-						: "",
+					"You also have recursive spawning tools (`spawn_agents` + `await_agents` and `spawn_topology`) if you want to delegate specialized subproblems or recursive sub-topologies directly; otherwise return the JSON task DAG for the pull-queue (where each ticket lead can also spawn recursively).",
 					'Respond ONLY with JSON: {"tasks":[{"key":"t1","title":"...","description":"...","depends_on":[],"owned_paths":["src/a.ts"],"acceptance_criteria":["..."]}]}',
-				].filter(Boolean).join("\n"),
+				].join("\n"),
 			});
 			let items: BacklogItem[];
 			let sharderDescendantCandidates: Array<{ branch: string; label: string; agentId: string; driverId: string }> = [];
 			try {
 				const res = await planner.runTurn(
 					`Goal: ${goal}\n${rubric ? `Rubric: ${rubric}\n` : ""}Be fast (at most 2 file reads). Produce 2 to ${Math.max(2, Math.min(6, concurrency))} parallel atomic tasks with clean module boundaries.`,
-					{ signal, ...(recursive ? {} : { outputSchema: BACKLOG_SCHEMA }) },
+					{ signal },
 				);
-				if (recursive) {
-					os.worktrees.commitWip(planner.workspace, "refinery(sharder)");
-					for (const ag of os.store.list("agents", { runId: os.runId })) {
-						if (preExistingAgentIds.has(ag.id) || !ag.branch || enqueuedBranches.has(ag.branch)) continue;
-						if (ag.role === "integrator" || ag.role === "reviewer" || ag.role === "explorer") continue;
-						if (ag.subtreeId && ag.subtreeId !== sharderSubtree && !ag.subtreeId.startsWith(`${sharderSubtree}/`)) continue;
-						const headSha = ag.workspace ? os.worktrees.headSha(ag.workspace) : undefined;
-						const hasDiff = headSha
-							? headSha !== os.worktrees.baseSha
-							: Boolean(os.worktrees.diffRefs?.(os.worktrees.baseSha, ag.branch, { maxChars: 64 }).trim());
-						if (!hasDiff) continue;
-						sharderDescendantCandidates.push({
-							branch: ag.branch,
-							label: ag.handle,
-							agentId: ag.id,
-							driverId: ag.driverId,
-						});
-					}
+				os.worktrees.commitWip(planner.workspace, "refinery(sharder)");
+				for (const ag of os.store.list("agents", { runId: os.runId })) {
+					if (preExistingAgentIds.has(ag.id) || !ag.branch || enqueuedBranches.has(ag.branch)) continue;
+					if (ag.role === "integrator" || ag.role === "reviewer" || ag.role === "explorer") continue;
+					if (ag.subtreeId && ag.subtreeId !== sharderSubtree && !ag.subtreeId.startsWith(`${sharderSubtree}/`)) continue;
+					const headSha = ag.workspace ? os.worktrees.headSha(ag.workspace) : undefined;
+					const hasDiff = headSha
+						? headSha !== os.worktrees.baseSha
+						: Boolean(os.worktrees.diffRefs?.(os.worktrees.baseSha, ag.branch, { maxChars: 64 }).trim());
+					if (!hasDiff) continue;
+					sharderDescendantCandidates.push({
+						branch: ag.branch,
+						label: ag.handle,
+						agentId: ag.id,
+						driverId: ag.driverId,
+					});
 				}
 				const extracted = extractBacklog(res.finalText);
 				if (extracted) {
 					items = extracted;
-				} else if (recursive && sharderDescendantCandidates.length > 0) {
+				} else if (sharderDescendantCandidates.length > 0) {
 					items = [];
 				} else {
 					items = parseBacklog(res.finalText, goal);
@@ -224,6 +193,7 @@ export function pullRefineryTopology(opts: PullRefineryOptions = {}): TopologyPl
 				keyToTaskId.set(item.key, created.id);
 				tasks.push(created);
 			}
+			const ownTaskIds = new Set(tasks.map((t) => t.id));
 
 			// 2. Serialized Refinery merge queue delegating to shared OS IntegrationPipeline
 			const integration = os.integration ?? new IntegrationPipeline(os);
@@ -269,7 +239,7 @@ export function pullRefineryTopology(opts: PullRefineryOptions = {}): TopologyPl
 				os.bus.emit(os.runId, "phase.changed", {
 					from: "shard",
 					to: "pull-execute",
-					reason: `Starting ${concurrency} pull-queue ${recursive ? "recursive ticket planner" : "worker"} slots`,
+					reason: `Starting ${concurrency} pull-queue recursive ticket planner slots`,
 				});
 			}
 			const avoidDriversByTask = new Map<string, string[]>();
@@ -277,9 +247,11 @@ export function pullRefineryTopology(opts: PullRefineryOptions = {}): TopologyPl
 				while (!signal.aborted && !os.isInCloseoutReserve()) {
 					const gate = await os.waitIfPaused?.(signal);
 					if (gate === "coalescing" || gate === "aborted") break;
-					const ready = os.readyTasks();
+					const ready = os.readyTasks().filter((t) => ownTaskIds.has(t.id));
 					if (!ready.length) {
-						const remaining = os.store.list("tasks", { runId: os.runId }).some((t) => t.status === "open" || t.status === "claimed");
+						const remaining = os.store
+							.list("tasks", { runId: os.runId })
+							.some((t) => ownTaskIds.has(t.id) && (t.status === "open" || t.status === "claimed"));
 						if (!remaining) break;
 						// Wait reactively for any task.ready or task.status event instead of polling.
 						await waitForTaskEvent(os, signal, 5_000);
@@ -324,47 +296,38 @@ export function pullRefineryTopology(opts: PullRefineryOptions = {}): TopologyPl
 					const ticketSubtree = os.subtreeId ? `${os.subtreeId}/ticket-${target.id}` : `ticket-${target.id}`;
 					let worker;
 					try {
-						const sharedScope = {
-							board: "read-write" as const,
-							defaultChannel: "swarm",
-							artifacts: true,
-							findings: true,
-							tasks: false,
-							nominate: false,
-							scheduler: "auto" as const,
-							...(recursive ? { subtreeId: ticketSubtree, defaultPostVisibility: "global" as const } : {}),
-						};
-						const baseReq = {
+						worker = await os.spawnWorker({
+							role: "planner",
 							taskId: target.id,
 							baseRef: branchBaseRef,
-							...(recursive ? { handle: `ticket-${target.id}`, subtreeId: ticketSubtree, depth: baseDepth } : {}),
+							handle: `ticket-${target.id}`,
+							subtreeId: ticketSubtree,
+							depth: baseDepth,
+							canSpawn: true,
+							preferInProcess: false,
+							preferFastOrchestrator: false,
 							...(avoidedDrivers?.length ? { avoidDrivers: avoidedDrivers } : {}),
 							cacheKeyPrefix: `${os.runId}:refinery-worker`,
-							systemPrompt: [
-								recursive
-									? "You are a recursive pull-queue ticket lead in an isolated git worktree branched from trunk."
-									: "You are a pull-queue worker in an isolated git worktree branched from trunk.",
-								"Implement ONLY your leased ticket, run local tests, and exit cleanly so the Refinery can merge your branch.",
-								recursive
-									? "For complex tickets, you may recursively spawn child `planner`/`worker` agents via `spawn_agents` + `await_agents` or compose any nested sub-topology via `spawn_topology` (all committed branches in your ticket subtree are merged by the Refinery)."
-									: "",
-							].filter(Boolean).join("\n"),
-						};
-						worker = recursive
-							? await os.spawnWorker({
-								...baseReq,
-								role: "planner",
+							toolScope: {
+								board: "read-write",
+								defaultChannel: "swarm",
+								artifacts: true,
+								findings: true,
+								tasks: false,
+								nominate: false,
+								scheduler: "auto",
+								subtreeId: ticketSubtree,
+								defaultPostVisibility: "global",
 								canSpawn: true,
-								preferInProcess: false,
-								preferFastOrchestrator: false,
-								toolScope: { ...sharedScope, canSpawn: true, spawnAgents: true, spawnTopology: true },
-							})
-							: await os.spawnWorker({
-								...baseReq,
-								role: "worker",
-								canSpawn: false,
-								toolScope: sharedScope,
-							});
+								spawnAgents: true,
+								spawnTopology: true,
+							},
+							systemPrompt: [
+								"You are a recursive pull-queue ticket lead in an isolated git worktree branched from trunk.",
+								"Implement ONLY your leased ticket, run local tests, and exit cleanly so the Refinery can merge your branch.",
+								"For complex tickets, you may recursively spawn child `planner`/`worker` agents via `spawn_agents` + `await_agents` or launch a recursive sub-topology via `spawn_topology` (all committed branches in your ticket subtree are merged by the Refinery).",
+							].join("\n"),
+						});
 					} catch (error) {
 						os.store.releaseTaskLease(target.id, claimedLeaseOwner, claimedFencingToken, "open");
 						throw error;
@@ -391,9 +354,7 @@ export function pullRefineryTopology(opts: PullRefineryOptions = {}): TopologyPl
 						const criteriaBlock = target.acceptanceCriteria?.length
 							? `\nAcceptance criteria:\n${target.acceptanceCriteria.map((c) => `- ${c}`).join("\n")}`
 							: "";
-						const recursiveHint = recursive
-							? "\nYou may implement directly or recursively delegate subproblems via `spawn_agents` / `spawn_topology` + `await_agents`."
-							: "";
+						const recursiveHint = "\nYou may implement directly or recursively delegate subproblems via `spawn_agents` / `spawn_topology` + `await_agents`.";
 						const res = await worker.runTurn(
 							`Worker slot #${slotIdx + 1} — Ticket ${target.id}: ${target.title}\n\n${target.description}${ownershipBlock}${criteriaBlock}${recursiveHint}\n\nGlobal goal: ${goal}`,
 							{ signal },
@@ -412,7 +373,7 @@ export function pullRefineryTopology(opts: PullRefineryOptions = {}): TopologyPl
 						if ((status === "done" || res.status === "interrupted") && hasChanges && worker.branch) {
 							await enqueueRefinery(target, worker.branch, worker.agent.id, worker.agent.driverId);
 						}
-						if (recursive && (status === "done" || res.status === "interrupted")) {
+						if (status === "done" || res.status === "interrupted") {
 							for (const ag of os.store.list("agents", { runId: os.runId })) {
 								if (ag.id === worker.agent.id || preExistingAgentIds.has(ag.id)) continue;
 								if (!ag.branch || enqueuedBranches.has(ag.branch)) continue;
@@ -438,7 +399,7 @@ export function pullRefineryTopology(opts: PullRefineryOptions = {}): TopologyPl
 			}
 			await mergeChain;
 
-			const doneCount = os.store.list("tasks", { runId: os.runId }).filter((t) => t.status === "done").length;
+			const doneCount = os.store.list("tasks", { runId: os.runId }).filter((t) => ownTaskIds.has(t.id) && t.status === "done").length;
 			return {
 				status: signal.aborted ? "stopped" : doneCount > 0 || integration.mergedBranches.length > 0 ? "done" : "failed",
 				summary: `Pull-Refinery completed ${doneCount}/${tasks.length} tickets; merged ${integration.mergedBranches.length} branches onto trunk (${integration.bestGreenSha.slice(0, 8)}).`,

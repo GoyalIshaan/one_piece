@@ -335,7 +335,8 @@ export class McpBusServer implements McpToolRegistry {
 						isError: true,
 					});
 				}
-				this.bus.emit(worker.runId, "mcp.tool_call", { tool: name, role: worker.role, args }, worker.agentId);
+				const argBytes = Buffer.byteLength(JSON.stringify(args));
+				this.bus.emit(worker.runId, "mcp.tool_call", { tool: name, role: worker.role, args, argBytes }, worker.agentId);
 				const startedAt = Date.now();
 				try {
 					const out = await tool.execute(args, {
@@ -347,6 +348,16 @@ export class McpBusServer implements McpToolRegistry {
 					});
 					const cleanText = this.bus.redactor.redactText(out.text);
 					const durationMs = Date.now() - startedAt;
+					const outData = out.data && typeof out.data === "object" ? (out.data as Record<string, unknown>) : undefined;
+					const returnedPostIds = Array.isArray(outData?.returnedPostIds)
+						? (outData.returnedPostIds as unknown[]).filter((x): x is string => typeof x === "string").slice(0, 32)
+						: undefined;
+					const emptyResult = typeof outData?.emptyResult === "boolean" ? outData.emptyResult : undefined;
+					const postId = typeof outData?.postId === "string" ? outData.postId : undefined;
+					const notificationBytes =
+						typeof outData?.notificationBytes === "number" && Number.isFinite(outData.notificationBytes) && outData.notificationBytes > 0
+							? outData.notificationBytes
+							: undefined;
 					this.bus.emit(
 						worker.runId,
 						"mcp.tool_result",
@@ -356,6 +367,10 @@ export class McpBusServer implements McpToolRegistry {
 							bytes: Buffer.byteLength(cleanText),
 							durationMs,
 							outputPreview: cleanText.slice(0, 500),
+							...(returnedPostIds !== undefined ? { returnedPostIds } : {}),
+							...(emptyResult !== undefined ? { emptyResult } : {}),
+							...(postId !== undefined ? { postId } : {}),
+							...(notificationBytes !== undefined ? { notificationBytes } : {}),
 						},
 						worker.agentId,
 					);

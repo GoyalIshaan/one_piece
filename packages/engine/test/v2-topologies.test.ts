@@ -58,7 +58,13 @@ describe("SwarmOS v2 core, failover, triggers, closeout, and all 5 native topolo
 
 			const store = new SqliteStore(":memory:");
 			const mock = new MockWorkerDriver("mock-1", async (spec, prompt) => {
-				if (spec.role === "planner") {
+				const isPhase1Planner =
+					spec.role === "planner" &&
+					!prompt.includes("Worker slot") &&
+					!prompt.includes("Lane ") &&
+					!prompt.includes("Subtask:") &&
+					!prompt.includes("Peer #");
+				if (isPhase1Planner) {
 					if (topologyName === "pull-refinery") {
 						return {
 							status: "completed",

@@ -285,7 +285,8 @@ function buildTerminalBenchExecScript(opts: {
 			: opts.artifacts
 				.filter((a) => opts.artifactKinds[artifactRelPath(a)] === "file")
 				.map((a) => `mkdir -p "$(dirname "$PWD/${artifactRelPath(a)}")" && touch "$PWD/${artifactRelPath(a)}"`)),
-		"exec docker run --rm --network=none \\",
+		"exec docker run --rm --init --network=none \\",
+		'  --label "onepiece-run=${ONE_PIECE_RUN_ID:-unknown}" \\',
 		"  --memory 4g --cpus 2 --pids-limit 512 \\",
 		...mountArgs,
 		"  -w /app \\",

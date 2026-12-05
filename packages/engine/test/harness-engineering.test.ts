@@ -545,7 +545,7 @@ describe("v2 Harness Engineering: Static KV Prefixes, Scoped Tools, Skills, Code
 		try {
 			const store = new SqliteStore(":memory:");
 			const spy = new SpyWorkerDriver("refinery-spy", async (spec, prompt) => {
-				if (spec.role === "planner") {
+				if (spec.role === "planner" && !prompt.includes("Worker slot")) {
 					return {
 						status: "completed",
 						finalText: JSON.stringify({
@@ -657,7 +657,7 @@ describe("v2 Harness Engineering: Static KV Prefixes, Scoped Tools, Skills, Code
 
 			// Pull-refinery with a no-op integrator MUST NOT falsely emit refinery.conflict_resolved
 			const noopSpy = new SpyWorkerDriver("noop-ref", async (spec, prompt) => {
-				if (spec.role === "planner") {
+				if (spec.role === "planner" && !prompt.includes("Worker slot")) {
 					return {
 						status: "completed",
 						finalText: JSON.stringify({

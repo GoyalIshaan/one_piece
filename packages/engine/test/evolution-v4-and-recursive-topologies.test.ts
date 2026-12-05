@@ -326,11 +326,14 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 		}
 	});
 
-	it("composes nested topologies via unbounded spawn_topology and emits topology.spawned / topology.completed", async () => {
+	it("self-recurses nested topologies via unbounded spawn_topology, rejects cross-topology escape in standalone runs, and emits topology.spawned / topology.completed", async () => {
 		const repo = initTempGitRepo({ "part_x.txt": "base\n" });
 		const runDir = mkdtempSync(join(tmpdir(), "onepiece-v4-subtopo-"));
+		const store = new MemoryStore();
+		let rejectedCrossTopo = false;
 		try {
 			const driver = makeScriptedDriver(async (spec, prompt) => {
+				const handle = store.get("agents", spec.agentId)?.handle ?? "";
 				const ctx = {
 					runId: spec.runId,
 					agentId: spec.agentId,
@@ -338,28 +341,34 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 					workspace: spec.workspace,
 					signal: new AbortController().signal,
 				};
-				if (spec.role === "planner") {
+				if (handle === "root-planner") {
 					const spawnTopo = spec.tools?.find((t) => t.name === "spawn_topology")!;
 					const awaitTool = spec.tools?.find((t) => t.name === "await_agents")!;
 					expect(spawnTopo).toBeDefined();
+					// Standalone recursive-planners must reject switching to a different topology
+					const denied = await spawnTopo.execute(
+						{ topology: "substrate-peers", goal: "Should be rejected in standalone recursive-planners" },
+						ctx,
+					);
+					rejectedCrossTopo = Boolean(denied.isError);
+					// Self-recursion into recursive-planners succeeds
 					const res = await spawnTopo.execute(
 						{
-							topology: "substrate-peers",
-							goal: "Solve part_x.txt via nested substrate-peers sub-topology",
+							topology: "recursive-planners",
+							goal: "Solve part_x.txt via nested recursive-planners sub-topology",
 						},
 						ctx,
 					);
 					const awaited = await awaitTool.execute({ mode: "all" }, ctx);
 					return `Composed sub-topology finished: ${res.text}\n${awaited.text}`;
 				}
-				// Sub-topology worker
+				// Nested recursive-planners planner solves directly
 				if (prompt.includes("part_x.txt") || spec.role === "worker") {
 					writeFileSync(join(spec.workspace, "part_x.txt"), "solved-by-subtopo\n");
 				}
 				return "Sub-topology worker edited part_x.txt";
 			});
 
-			const store = new MemoryStore();
 			const router = new DriverQuotaRouter({
 				drivers: [{ driver, config: { id: "scripted-v4", kind: "pi-in-process", maxConcurrent: 4 } }],
 				roles: { default: ["scripted-v4"], planner: ["scripted-v4"], worker: ["scripted-v4"] },
@@ -387,6 +396,7 @@ describe("Evolution v4 Director-Led Async Recursive GA, Composable Topologies, L
 			try {
 				const out = await os.execute(recursivePlannersTopology());
 				expect(out.status).toBe("done");
+				expect(rejectedCrossTopo).toBe(true);
 				expect(out.nominatedFindingId).toBeTruthy();
 				expect(store.events("run-subtopo", { types: ["topology.spawned"] }).length).toBe(1);
 				expect(store.events("run-subtopo", { types: ["topology.completed"] }).length).toBe(1);

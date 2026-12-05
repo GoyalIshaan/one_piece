@@ -220,6 +220,10 @@ export interface HarnessRunSpec {
 	autoNominate: boolean;
 	sandboxProfile: EvalSandboxProfile;
 	taskOptions?: Record<string, string>;
+	/** Optional run-level DM exposure policy ("none" disables private dm_send/dm_inbox across the run). */
+	dmsMode?: "none" | "read-write";
+	/** Optional per-role reasoning effort overrides (e.g. `{ planner: "medium", worker: "high" }`). */
+	effortPolicyByRole?: Record<string, string>;
 	/** Optional counterfactual injection applied at start or fork point. */
 	injectedPrompt?: string;
 }
@@ -290,6 +294,12 @@ export interface TokenBreakdown {
 	cacheReadReported?: boolean;
 	cacheWriteReported?: boolean;
 	reasoningReported?: boolean;
+	/** True uncached input tokens (`effectiveInput - cacheRead`), properly handling CLI inclusive vs Pi split reporting. */
+	freshInput?: number;
+	/** Sum of `effectiveInput` across all turns (true cumulative KV attention footprint). */
+	cumulativeContextTokens?: number;
+	/** `freshInput` tokens burned on turns immediately following an explicit compaction, inferred CLI silent compaction, or handoff. */
+	postCompactionCacheMissTokens?: number;
 	peakInputPerCall: number;
 	estimatedUsd: number;
 	byRole: Record<AgentRoleCategory, number>;
@@ -345,6 +355,8 @@ export interface SwarmDynamics {
 	messageCount: number;
 	messageBytes: number;
 	compactions: number;
+	/** CLI black-box compactions detected via sharp per-agent input shrink + cache-hit crash without an explicit compaction event. */
+	inferredSilentCompactions?: number;
 	artifactReads: number;
 	stallDetections: number;
 	failoverCount: number;
@@ -404,6 +416,24 @@ export interface BoardMechanismTelemetry {
 	reactionCount?: number;
 	/** Operational OS live steers delivered via `agent.steered` (outside board & DMs). */
 	steerCount?: number;
+	/** Estimated tokens written via `board_post` / `board_edit` / `board_react` arguments (`ceil(argBytes / 4)`). */
+	boardWriteTokens?: number;
+	/** Estimated tokens read via `board_search` / `board_visit` / `board_wait` responses (`ceil(resultBytes / 4)`). */
+	boardReadTokens?: number;
+	/** Estimated tokens read via personalized `board_feed` (0 in Plain Board / Push-Ledger arms). */
+	feedReadTokens?: number;
+	/** Exact estimated tokens injected via piggyback / forced push notifications on tool outputs (`ceil(notificationBytes / 4)`). */
+	notificationTokensInjected?: number;
+	/** Number of `board_search` / `board_wait` polls returning 0 hits. */
+	emptyPollCount?: number;
+	/** Fraction of `board_search` / `board_wait` polls returning 0 hits (`0..1`). */
+	emptyPollRate?: number;
+	/** Maximum consecutive non-board work turns for any agent before checking the board. */
+	maxTunnelVisionStreak?: number;
+	/** Median max consecutive non-board work-turn streak across agents with >= 3 turns. */
+	medianTunnelVisionStreak?: number;
+	/** Distinct non-author board posts surfaced to agents via `mcp.tool_result` (`returnedPostIds`). */
+	uniquePostsExposed?: number;
 }
 
 export interface ForestMechanismTelemetry {

@@ -1,0 +1,260 @@
+{
+  "run_name": "swarm-base-plain-board-8model-uncapped",
+  "out_dir": ".one_piece/swarm-base-runs",
+  "budgets": {
+    "uncapped": true,
+    "tokens": 0,
+    "active_ms": null,
+    "wall_ms": null,
+    "outer_watchdog_ms": null
+  },
+  "effort_policy": {
+    "default_by_role": {
+      "explorer": "low",
+      "planner": "medium",
+      "worker": "high",
+      "integrator": "high",
+      "reviewer": "medium"
+    },
+    "escalate_on_stall_or_retry": {
+      "low": "medium",
+      "medium": "high",
+      "high": "xhigh",
+      "xhigh": "max"
+    },
+    "clamp_to_model_supported": true,
+    "allow_planner_per_spawn_override": true,
+    "allow_director_per_spawn_override": true
+  },
+  "routing": {
+    "concurrency_mode": "physics",
+    "no_forced_provider": true,
+    "roles": {
+      "default": [
+        "codex-sol",
+        "claude-sonnet",
+        "gemini-neon",
+        "gemini-hydrogen",
+        "codex-astra",
+        "claude-opus",
+        "grok-47",
+        "grok-fast"
+      ],
+      "explorer": [
+        "gemini-hydrogen",
+        "codex-sol",
+        "claude-sonnet",
+        "grok-fast",
+        "gemini-neon"
+      ],
+      "planner": [
+        "codex-sol",
+        "claude-sonnet",
+        "gemini-neon",
+        "gemini-hydrogen",
+        "grok-47"
+      ],
+      "worker": [
+        "codex-astra",
+        "claude-opus",
+        "gemini-neon",
+        "gemini-hydrogen",
+        "codex-sol",
+        "claude-sonnet",
+        "grok-47",
+        "grok-fast"
+      ],
+      "integrator": [
+        "codex-astra",
+        "claude-opus",
+        "gemini-neon",
+        "claude-sonnet"
+      ],
+      "reviewer": [
+        "claude-opus",
+        "codex-astra",
+        "gemini-neon",
+        "gemini-hydrogen",
+        "grok-47"
+      ]
+    }
+  },
+  "models": [
+    {
+      "id": "codex-astra",
+      "provider": "openai",
+      "driver": "codex-app-server",
+      "model": "gpt-6.2-astra",
+      "tier": "frontier",
+      "max_concurrent": 2,
+      "subscription_mode": true,
+      "context_window": 272000,
+      "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "default_effort": "high",
+      "orchestrator_effort": "medium",
+      "quota_burn": "high",
+      "approx_cost_tier": "$$$",
+      "speed": "medium-slow",
+      "capabilities": { "steer": true, "resume": true, "output_schema": true, "mcp_http": true },
+      "strengths": [
+        "Deep coding & multi-file invariant synthesis",
+        "Native mid-turn steer + strict JSON output schemas"
+      ]
+    },
+    {
+      "id": "codex-sol",
+      "provider": "openai",
+      "driver": "codex-app-server",
+      "model": "gpt-6.2-sol",
+      "tier": "standard",
+      "max_concurrent": 2,
+      "subscription_mode": true,
+      "context_window": 500000,
+      "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "default_effort": "medium",
+      "orchestrator_effort": "medium",
+      "quota_burn": "medium",
+      "approx_cost_tier": "$$",
+      "speed": "fast",
+      "capabilities": { "steer": true, "resume": true, "output_schema": true, "mcp_http": true },
+      "strengths": [
+        "500k context + fast planning, scouting, and parallel worker lanes",
+        "Tweakable across full low..ultra effort range"
+      ]
+    },
+    {
+      "id": "claude-opus",
+      "provider": "anthropic",
+      "driver": "claude-cli",
+      "model": "opus",
+      "tier": "frontier",
+      "max_concurrent": 2,
+      "subscription_mode": true,
+      "context_window": 1000000,
+      "supported_efforts": ["low", "medium", "high", "xhigh", "max"],
+      "default_effort": "high",
+      "orchestrator_effort": "medium",
+      "quota_burn": "very-high",
+      "approx_cost_tier": "$$$$",
+      "speed": "medium-slow",
+      "capabilities": { "steer": false, "resume": true, "output_schema": true, "mcp_http": true },
+      "strengths": [
+        "Strong architectural decomposition, hard edge cases, and impartial integration/review"
+      ]
+    },
+    {
+      "id": "claude-sonnet",
+      "provider": "anthropic",
+      "driver": "claude-cli",
+      "model": "sonnet",
+      "tier": "standard",
+      "max_concurrent": 2,
+      "subscription_mode": true,
+      "context_window": 1000000,
+      "supported_efforts": ["low", "medium", "high", "xhigh", "max"],
+      "default_effort": "medium",
+      "orchestrator_effort": "medium",
+      "quota_burn": "medium",
+      "approx_cost_tier": "$$",
+      "speed": "fast",
+      "capabilities": { "steer": false, "resume": true, "output_schema": true, "mcp_http": true },
+      "strengths": [
+        "Balanced speed/accuracy default planner and primary worker across Python and C"
+      ]
+    },
+    {
+      "id": "gemini-neon",
+      "provider": "google",
+      "driver": "agy-acp",
+      "model": "gemini-4-neon-high",
+      "model_prefix": "gemini-4-neon",
+      "orchestrator_model": "gemini-4-neon-medium",
+      "tier": "frontier",
+      "max_concurrent": 2,
+      "subscription_mode": true,
+      "context_window": 1000000,
+      "supported_efforts": ["low", "medium", "high", "xhigh"],
+      "default_effort": "high",
+      "orchestrator_effort": "medium",
+      "quota_burn": "high",
+      "approx_cost_tier": "$$$",
+      "speed": "medium",
+      "capabilities": { "steer": false, "resume": true, "output_schema": false, "mcp_http": true },
+      "strengths": [
+        "Flagship Gemini 4 reasoning + 1M context with low..xhigh effort range"
+      ]
+    },
+    {
+      "id": "gemini-hydrogen",
+      "provider": "google",
+      "driver": "agy-acp",
+      "model": "gemini-4-hydrogen-high",
+      "model_prefix": "gemini-4-hydrogen",
+      "orchestrator_model": "gemini-4-hydrogen-medium",
+      "tier": "frontier",
+      "max_concurrent": 2,
+      "subscription_mode": true,
+      "context_window": 1000000,
+      "supported_efforts": ["low", "medium", "high", "xhigh"],
+      "default_effort": "high",
+      "orchestrator_effort": "medium",
+      "quota_burn": "medium-high",
+      "approx_cost_tier": "$$",
+      "speed": "fast-medium",
+      "capabilities": { "steer": false, "resume": true, "output_schema": false, "mcp_http": true },
+      "strengths": [
+        "Fast Gemini 4 sibling with 1M context and full low..xhigh effort scaling"
+      ]
+    },
+    {
+      "id": "grok-47",
+      "provider": "xai",
+      "driver": "grok-acp",
+      "model": "grok-4.7",
+      "tier": "standard",
+      "max_concurrent": 2,
+      "subscription_mode": true,
+      "context_window": 256000,
+      "supported_efforts": ["low", "medium", "high", "xhigh"],
+      "default_effort": "high",
+      "orchestrator_effort": "medium",
+      "quota_burn": "medium",
+      "approx_cost_tier": "$$",
+      "speed": "fast",
+      "capabilities": { "steer": false, "resume": true, "output_schema": false, "mcp_http": true },
+      "strengths": [
+        "Independent xAI quota pool with fast tool-calling loops"
+      ]
+    },
+    {
+      "id": "grok-fast",
+      "provider": "xai",
+      "driver": "grok-acp",
+      "model": "grok-4.7-build-fast",
+      "tier": "sidekick",
+      "max_concurrent": 2,
+      "subscription_mode": true,
+      "context_window": 256000,
+      "supported_efforts": ["low", "medium", "high"],
+      "default_effort": "medium",
+      "orchestrator_effort": "low",
+      "quota_burn": "low",
+      "approx_cost_tier": "$",
+      "speed": "very-fast",
+      "capabilities": { "steer": false, "resume": true, "output_schema": false, "mcp_http": true },
+      "strengths": [
+        "Rapid scouting and edit-test iteration on xAI quota"
+      ]
+    }
+  ],
+  "swarm": {
+    "rungs": ["swarm"],
+    "topology": "recursive-planners",
+    "decision_model": "auto",
+    "n": 64,
+    "dms_schedule": ["none", "none", "none"],
+    "enable_field_guide": true,
+    "enable_semantic_repair": true,
+    "offline_sandbox": true
+  }
+}

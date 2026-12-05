@@ -14,8 +14,10 @@ import { DriverQuotaRouter, MockDecisionClient } from "@one-piece/drivers";
 import {
 	type AdaptiveDelegateName,
 	adaptiveTopology,
+	createTopology,
 	resolveAdaptiveExecutionPlan,
 	SwarmOS,
+	TOPOLOGY_NAMES,
 } from "../src/index.ts";
 
 function initTempGitRepo(files: Record<string, string>): string {
@@ -150,7 +152,7 @@ describe("Adaptive Meta-Router: Universal Recursion & 6-Way Routing Calibration"
 		}
 	});
 
-	it("runs recursive elastic-phase under adaptive: lane leads spawn child workers and nested sub-topologies (inheriting recursion) and Phase 4 assembles all descendant branches", async () => {
+	it("runs recursive elastic-phase under adaptive: lane leads can ONLY recurse via 'adaptive' (rejecting direct pull-refinery), nested adaptive routes to pull-refinery, and Phase 4 assembles all descendant branches", async () => {
 		const repo = initTempGitRepo({
 			"a.txt": "0\n",
 			"b.txt": "0\n",
@@ -158,21 +160,32 @@ describe("Adaptive Meta-Router: Universal Recursion & 6-Way Routing Calibration"
 		const runDir = mkdtempSync(join(tmpdir(), "onepiece-adapt-elastic-rec-"));
 		const store = new MemoryStore();
 		const observedToolsByHandle = new Map<string, string[]>();
+		const observedSpawnEnumByHandle = new Map<string, readonly string[]>();
+		let directPullRefineryRejected = false;
+		let jecCallCount = 0;
 
 		try {
-			const decisionClient = new MockDecisionClient((): Record<string, DecisionAnswer> => ({
-				initial_topology: { type: "choice", choice: "elastic-phase", confidence: 0.29, probabilities: { "elastic-phase": 0.4, hierarchy: 0.35 } },
-				enable_wave1_field_guide: { type: "noul", noul: 0.1, confidence: 0.8 },
-				enable_llm_dreaming: { type: "noul", noul: 0.1, confidence: 0.8 },
-				enable_board: { type: "noul", noul: 0.8, confidence: 0.8 },
-				estimate_first_principles_bound: { type: "noul", noul: 0.1, confidence: 0.8 },
-				initial_width_tier: { type: "choice", choice: "narrow", confidence: 0.8, probabilities: { narrow: 0.8, balanced: 0.2 } },
-			}));
+			const decisionClient = new MockDecisionClient((): Record<string, DecisionAnswer> => {
+				jecCallCount += 1;
+				// First call (root adaptive) -> elastic-phase; Second call (nested adaptive from lane-2) -> pull-refinery!
+				const choice: AdaptiveDelegateName = jecCallCount === 1 ? "elastic-phase" : "pull-refinery";
+				return {
+					initial_topology: { type: "choice", choice, confidence: 0.29, probabilities: { [choice]: 0.4, hierarchy: 0.35 } },
+					enable_wave1_field_guide: { type: "noul", noul: 0.1, confidence: 0.8 },
+					enable_llm_dreaming: { type: "noul", noul: 0.1, confidence: 0.8 },
+					enable_board: { type: "noul", noul: 0.8, confidence: 0.8 },
+					estimate_first_principles_bound: { type: "noul", noul: 0.1, confidence: 0.8 },
+					initial_width_tier: { type: "choice", choice: "narrow", confidence: 0.8, probabilities: { narrow: 0.8, balanced: 0.2 } },
+				};
+			});
 
 			const driver = makeScriptedDriver(async (spec, prompt) => {
 				const handle = store.get("agents", spec.agentId)?.handle ?? "";
 				const toolNames = (spec.tools ?? []).map((t) => t.name);
 				observedToolsByHandle.set(handle, toolNames);
+				const stTool = spec.tools?.find((t) => t.name === "spawn_topology");
+				const enumVals = (stTool?.inputSchema?.properties as Record<string, { enum?: string[] }> | undefined)?.topology?.enum;
+				if (enumVals) observedSpawnEnumByHandle.set(handle, enumVals);
 				const ctx = {
 					runId: spec.runId,
 					agentId: spec.agentId,
@@ -202,13 +215,21 @@ describe("Adaptive Meta-Router: Universal Recursion & 6-Way Routing Calibration"
 				if (handle === "lane-2") {
 					const spawnTopo = spec.tools?.find((t) => t.name === "spawn_topology")!;
 					const awaitAgents = spec.tools?.find((t) => t.name === "await_agents")!;
-					const launched = await spawnTopo.execute(
-						{ topology: "pull-refinery", handle: "sub-refinery-b", goal: "Solve b.txt recursively" },
+					// Direct non-adaptive sub-topology MUST be rejected under adaptive!
+					const rejected = await spawnTopo.execute(
+						{ topology: "pull-refinery", handle: "illegal-direct", goal: "Must be rejected under adaptive" },
 						ctx,
 					);
+					directPullRefineryRejected = Boolean(rejected.isError);
+					// Recursing via "adaptive" succeeds and nested adaptive routes into pull-refinery!
+					const launched = await spawnTopo.execute(
+						{ topology: "adaptive", handle: "sub-adaptive-b", goal: "Solve b.txt recursively" },
+						ctx,
+					);
+					expect(launched.isError).not.toBe(true);
 					const subId = (launched.data as { agentId?: string } | undefined)?.agentId;
 					await awaitAgents.execute({ agent_ids: subId ? [subId] : undefined, mode: "all" }, ctx);
-					return "Lane 2 delegated to nested pull-refinery";
+					return "Lane 2 delegated to nested adaptive -> pull-refinery";
 				}
 				if (handle === "child-a") {
 					writeFileSync(join(spec.workspace, "a.txt"), "solved-a\n");
@@ -260,16 +281,20 @@ describe("Adaptive Meta-Router: Universal Recursion & 6-Way Routing Calibration"
 				const out = await os.execute(adaptiveTopology({ peers: 2, enableSemanticRepair: false, enableMidRunMorph: false }));
 				expect(out.status).toBe("done");
 				expect(out.nominatedFindingId).toBeTruthy();
+				expect(directPullRefineryRejected).toBe(true);
+				expect(jecCallCount).toBe(2);
 
-				// Scout, lane-1, lane-2, AND nested pull-refinery sharder + ticket lead ALL received recursive spawn tools!
+				// Scout, lane-1, lane-2, AND nested adaptive->pull-refinery sharder + ticket lead ALL received spawn_topology locked strictly to ["adaptive"]!
 				for (const h of ["scout", "lane-1", "lane-2", "refinery-sharder"]) {
 					expect(observedToolsByHandle.get(h)).toContain("spawn_agents");
 					expect(observedToolsByHandle.get(h)).toContain("spawn_topology");
+					expect(observedSpawnEnumByHandle.get(h)).toEqual(["adaptive"]);
 				}
 				const ticketEntry = [...observedToolsByHandle.entries()].find(([h]) => h.startsWith("ticket-"));
 				expect(ticketEntry).toBeDefined();
 				expect(ticketEntry![1]).toContain("spawn_agents");
 				expect(ticketEntry![1]).toContain("spawn_topology");
+				expect(observedSpawnEnumByHandle.get(ticketEntry![0])).toEqual(["adaptive"]);
 
 				// Leaf worker child-a still strictly denied spawn tools (2-role invariant preserved)
 				expect(observedToolsByHandle.get("child-a")).not.toContain("spawn_agents");
@@ -576,6 +601,443 @@ describe("Adaptive Meta-Router: Universal Recursion & 6-Way Routing Calibration"
 				expect(readFileSync(join(os.worktrees.trunkPath, "b.txt"), "utf8").trim()).toBe("solved-b");
 				// No redundant fallback "Execute goal" task was created!
 				expect(store.list("tasks", { runId: "run-adapt-hier-rec" })).toHaveLength(0);
+			} finally {
+				await os.dispose();
+			}
+		} finally {
+			rmSync(repo, { recursive: true, force: true });
+			rmSync(runDir, { recursive: true, force: true });
+		}
+	});
+
+	it("makes standalone elastic-phase recursive by default: lane lead spawns another recursive elastic-phase (self-recursion only, rejecting other topologies) and Phase 4 assembles all commits", async () => {
+		const repo = initTempGitRepo({ "a.txt": "0\n", "b.txt": "0\n" });
+		const runDir = mkdtempSync(join(tmpdir(), "onepiece-standalone-elastic-rec-"));
+		const store = new MemoryStore();
+		const observedEnums = new Map<string, readonly string[]>();
+		let rejectedOtherTopology = false;
+
+		try {
+			const driver = makeScriptedDriver(async (spec, prompt) => {
+				const agent = store.get("agents", spec.agentId);
+				const handle = agent?.handle ?? "";
+				const depth = agent?.depth ?? 0;
+				const spawnTopo = spec.tools?.find((t) => t.name === "spawn_topology");
+				const enumVals = (spawnTopo?.inputSchema?.properties as Record<string, { enum?: string[] }> | undefined)?.topology?.enum;
+				if (enumVals) observedEnums.set(`${handle}@d${depth}`, enumVals);
+				const ctx = {
+					runId: spec.runId,
+					agentId: spec.agentId,
+					role: spec.role,
+					workspace: spec.workspace,
+					signal: new AbortController().signal,
+				};
+
+				if (handle === "scout" && depth === 0) {
+					return JSON.stringify({
+						lanes: [
+							{ title: "Lane A", description: "Write solved-a to a.txt", owned_paths: ["a.txt"], cross_contracts: [] },
+							{ title: "Lane B", description: "Write solved-b to b.txt", owned_paths: ["b.txt"], cross_contracts: [] },
+						],
+					});
+				}
+				if (handle === "lane-1" && depth === 0) {
+					writeFileSync(join(spec.workspace, "a.txt"), "solved-a\n");
+					return "lane-1 solved a.txt directly";
+				}
+				if (handle === "lane-2" && depth === 0) {
+					const awaitAgents = spec.tools?.find((t) => t.name === "await_agents")!;
+					expect(spawnTopo).toBeDefined();
+					// Cross-topology escape MUST be rejected in standalone elastic-phase!
+					const denied = await spawnTopo!.execute(
+						{ topology: "evolution", goal: "Should not escape elastic-phase" },
+						ctx,
+					);
+					rejectedOtherTopology = Boolean(denied.isError);
+					// Self-recursion into another elastic-phase MUST succeed!
+					const launched = await spawnTopo!.execute(
+						{ topology: "elastic-phase", handle: "sub-elastic-b", goal: "Solve b.txt via nested elastic-phase" },
+						ctx,
+					);
+					expect(launched.isError).not.toBe(true);
+					await awaitAgents.execute({ mode: "all" }, ctx);
+					return "lane-2 delegated to nested elastic-phase";
+				}
+				if (handle === "scout" && depth === 1) {
+					return JSON.stringify({
+						lanes: [{ title: "Nested Lane B", description: "Write solved-b to b.txt", owned_paths: ["b.txt"], cross_contracts: [] }],
+					});
+				}
+				if (handle === "lane-1" && depth === 1) {
+					writeFileSync(join(spec.workspace, "b.txt"), "solved-b\n");
+					return "nested lane-1 solved b.txt";
+				}
+				return prompt ? "ok" : "ok";
+			});
+
+			const router = new DriverQuotaRouter({
+				drivers: [{ driver, config: { id: "scripted-adaptive", kind: "pi-in-process", maxConcurrent: 6 } }],
+				roles: { default: ["scripted-adaptive"], planner: ["scripted-adaptive"], worker: ["scripted-adaptive"], integrator: ["scripted-adaptive"] },
+			});
+
+			const os = await SwarmOS.create({
+				runId: "run-standalone-elastic-rec",
+				runDir,
+				workspace: repo,
+				topology: "elastic-phase",
+				goal: { title: "Standalone Elastic Recursion", text: "Solve a.txt and b.txt" },
+				verifier: {
+					name: "ab-check",
+					version: "1.0.0",
+					scopes: ["deliverable"],
+					defaultScope: "deliverable",
+					async check({ workspace }) {
+						const a = readFileSync(join(workspace, "a.txt"), "utf8").trim() === "solved-a";
+						const b = readFileSync(join(workspace, "b.txt"), "utf8").trim() === "solved-b";
+						return { status: a && b ? "passed" : "failed", score: (a ? 0.5 : 0) + (b ? 0.5 : 0), message: `a=${a},b=${b}` };
+					},
+				},
+				store,
+				router,
+			});
+
+			try {
+				// Notice: NO explicit `recursive: true` passed — standalone elastic-phase is recursive by default!
+				const out = await os.execute(createTopology("elastic-phase", { peers: 2, enableSemanticRepair: false }));
+				expect(out.status).toBe("done");
+				expect(out.nominatedFindingId).toBeTruthy();
+				expect(rejectedOtherTopology).toBe(true);
+
+				// Both root AND nested elastic-phase scouts and lane leads received spawn_topology locked to ["elastic-phase"]!
+				expect(observedEnums.get("scout@d0")).toEqual(["elastic-phase"]);
+				expect(observedEnums.get("lane-1@d0")).toEqual(["elastic-phase"]);
+				expect(observedEnums.get("lane-2@d0")).toEqual(["elastic-phase"]);
+				expect(observedEnums.get("scout@d1")).toEqual(["elastic-phase"]);
+				expect(observedEnums.get("lane-1@d1")).toEqual(["elastic-phase"]);
+
+				expect(readFileSync(join(os.worktrees.trunkPath, "a.txt"), "utf8").trim()).toBe("solved-a");
+				expect(readFileSync(join(os.worktrees.trunkPath, "b.txt"), "utf8").trim()).toBe("solved-b");
+			} finally {
+				await os.dispose();
+			}
+		} finally {
+			rmSync(repo, { recursive: true, force: true });
+			rmSync(runDir, { recursive: true, force: true });
+		}
+	});
+
+	it("ensures every standalone multi-agent topology defaults to self-recursive spawn_topology([self]) while single remains non-recursive", async () => {
+		const multiAgentTopos = TOPOLOGY_NAMES.filter((t) => t !== "single" && t !== "adaptive");
+		for (const topo of multiAgentTopos) {
+			const repo = initTempGitRepo({ "out.txt": "0\n" });
+			const runDir = mkdtempSync(join(tmpdir(), `onepiece-selfrec-${topo}-`));
+			const store = new MemoryStore();
+			const plannerSpawnEnums: Array<readonly string[]> = [];
+			const deniedWrongResults: boolean[] = [];
+
+			try {
+				const driver = makeScriptedDriver(async (spec, prompt) => {
+					const ctx = {
+						runId: spec.runId,
+						agentId: spec.agentId,
+						role: spec.role,
+						workspace: spec.workspace,
+						signal: new AbortController().signal,
+					};
+					const spawnTopo = spec.tools?.find((t) => t.name === "spawn_topology");
+					if (spec.role === "planner") {
+						const enumVals = (spawnTopo?.inputSchema?.properties as Record<string, { enum?: string[] }> | undefined)?.topology?.enum;
+						if (enumVals) plannerSpawnEnums.push(enumVals);
+						if (spawnTopo && deniedWrongResults.length === 0) {
+							const wrongTopo = topo === "evolution" ? "elastic-phase" : "evolution";
+							const res = await spawnTopo.execute({ topology: wrongTopo, goal: "Forbidden cross-topology" }, ctx);
+							deniedWrongResults.push(Boolean(res.isError));
+						}
+					}
+					if (topo === "pull-refinery" && spec.role === "planner" && !prompt.includes("Worker slot")) {
+						return JSON.stringify({ tasks: [{ key: "t1", title: "Write out", description: "Write ok", depends_on: [], owned_paths: ["out.txt"], acceptance_criteria: [] }] });
+					}
+					if (topo === "elastic-phase" && spec.role === "planner" && !prompt.includes("Lane ")) {
+						return JSON.stringify({ lanes: [{ title: "Lane 1", description: "Write ok", owned_paths: ["out.txt"], cross_contracts: [] }] });
+					}
+					if (topo === "hierarchy" && spec.role === "planner" && !prompt.includes("Subtask:")) {
+						return JSON.stringify({ subtasks: [{ title: "Subtask 1", description: "Write ok" }] });
+					}
+					writeFileSync(join(spec.workspace, "out.txt"), "ok\n");
+					return "done";
+				});
+
+				const router = new DriverQuotaRouter({
+					drivers: [{ driver, config: { id: "scripted-adaptive", kind: "pi-in-process", maxConcurrent: 4 } }],
+					roles: { default: ["scripted-adaptive"], planner: ["scripted-adaptive"], worker: ["scripted-adaptive"], integrator: ["scripted-adaptive"] },
+				});
+				const os = await SwarmOS.create({
+					runId: `run-selfrec-${topo}`,
+					runDir,
+					workspace: repo,
+					topology: topo,
+					goal: { title: `Self-rec ${topo}`, text: "Write ok to out.txt" },
+					store,
+					router,
+				});
+				try {
+					await os.execute(createTopology(topo, { peers: 2, rounds: 1, maxWorkers: 2, concurrency: 1, eagerBaselineSeed: false }));
+					expect(plannerSpawnEnums.length).toBeGreaterThanOrEqual(1);
+					for (const e of plannerSpawnEnums) {
+						expect(e).toEqual([topo]);
+					}
+					expect(deniedWrongResults.length).toBeGreaterThanOrEqual(1);
+					expect(deniedWrongResults.every(Boolean)).toBe(true);
+				} finally {
+					await os.dispose();
+				}
+			} finally {
+				rmSync(repo, { recursive: true, force: true });
+				rmSync(runDir, { recursive: true, force: true });
+			}
+		}
+
+		// Verify `single` remains strictly non-recursive (leaf worker, zero spawn tools)
+		const singleRepo = initTempGitRepo({ "out.txt": "0\n" });
+		const singleRunDir = mkdtempSync(join(tmpdir(), "onepiece-single-nonrec-"));
+		const singleStore = new MemoryStore();
+		let singleTools: string[] = [];
+		try {
+			const driver = makeScriptedDriver(async (spec) => {
+				singleTools = (spec.tools ?? []).map((t) => t.name);
+				writeFileSync(join(spec.workspace, "out.txt"), "ok\n");
+				return "solo done";
+			});
+			const router = new DriverQuotaRouter({
+				drivers: [{ driver, config: { id: "scripted-adaptive", kind: "pi-in-process", maxConcurrent: 2 } }],
+				roles: { default: ["scripted-adaptive"] },
+			});
+			const os = await SwarmOS.create({
+				runId: "run-single-nonrec",
+				runDir: singleRunDir,
+				workspace: singleRepo,
+				topology: "single",
+				goal: { title: "Solo", text: "Write ok" },
+				store: singleStore,
+				router,
+			});
+			try {
+				await os.execute(createTopology("single"));
+				expect(singleTools).not.toContain("spawn_agents");
+				expect(singleTools).not.toContain("spawn_topology");
+			} finally {
+				await os.dispose();
+			}
+		} finally {
+			rmSync(singleRepo, { recursive: true, force: true });
+			rmSync(singleRunDir, { recursive: true, force: true });
+		}
+	});
+
+	it("in adaptive mode, hierarchy subtask leads AND child planners spawned via spawn_agents can ONLY recurse via 'adaptive', which can then route into any delegate (e.g. evolution)", async () => {
+		const repo = initTempGitRepo({ "a.txt": "0\n", "b.txt": "0\n" });
+		const runDir = mkdtempSync(join(tmpdir(), "onepiece-adapt-hier-evo-"));
+		const store = new MemoryStore();
+		const observedEnums = new Map<string, readonly string[]>();
+		let rejectedHierarchyDirect = false;
+		let rejectedEvoDirectFromChildPlanner = false;
+		let jevCalls = 0;
+
+		try {
+			const decisionClient = new MockDecisionClient((): Record<string, DecisionAnswer> => {
+				jevCalls += 1;
+				// Root adaptive -> hierarchy; Nested adaptive (from subtask-1's child planner) -> evolution!
+				const choice: AdaptiveDelegateName = jevCalls === 1 ? "hierarchy" : "evolution";
+				return {
+					initial_topology: { type: "choice", choice, confidence: 0.35, probabilities: { [choice]: 0.5 } },
+					enable_wave1_field_guide: { type: "noul", noul: 0.1, confidence: 0.8 },
+					enable_llm_dreaming: { type: "noul", noul: 0.1, confidence: 0.8 },
+					enable_board: { type: "noul", noul: 0.8, confidence: 0.8 },
+					estimate_first_principles_bound: { type: "noul", noul: 0.1, confidence: 0.8 },
+					initial_width_tier: { type: "choice", choice: "narrow", confidence: 0.8, probabilities: { narrow: 0.8 } },
+				};
+			});
+
+			const driver = makeScriptedDriver(async (spec, prompt) => {
+				const handle = store.get("agents", spec.agentId)?.handle ?? "";
+				const spawnTopo = spec.tools?.find((t) => t.name === "spawn_topology");
+				const enumVals = (spawnTopo?.inputSchema?.properties as Record<string, { enum?: string[] }> | undefined)?.topology?.enum;
+				if (enumVals) observedEnums.set(handle, enumVals);
+				const ctx = {
+					runId: spec.runId,
+					agentId: spec.agentId,
+					role: spec.role,
+					workspace: spec.workspace,
+					signal: new AbortController().signal,
+				};
+
+				if (spec.role === "planner" && !prompt.includes("Subtask:") && handle !== "subtask-1" && handle !== "subtask-2" && handle !== "child-planner-a" && !handle.startsWith("evo-director")) {
+					return JSON.stringify({
+						subtasks: [
+							{ title: "Solve A", description: "Write solved-a to a.txt" },
+							{ title: "Solve B", description: "Write solved-b to b.txt" },
+						],
+					});
+				}
+				if (handle === "subtask-1") {
+					// Subtask lead under hierarchy tries to spawn hierarchy directly -> MUST fail under adaptive!
+					const bad = await spawnTopo!.execute({ topology: "hierarchy", goal: "Must reject" }, ctx);
+					rejectedHierarchyDirect = Boolean(bad.isError);
+					// Spawn a child planner via spawn_agents; that child planner MUST also be locked to ["adaptive"]!
+					const spawnAgents = spec.tools?.find((t) => t.name === "spawn_agents")!;
+					const awaitAgents = spec.tools?.find((t) => t.name === "await_agents")!;
+					await spawnAgents.execute(
+						{ agents: [{ role: "planner", handle: "child-planner-a", prompt: "Recurse via adaptive to solve a.txt" }] },
+						ctx,
+					);
+					await awaitAgents.execute({ mode: "all" }, ctx);
+					return "subtask-1 delegated via child-planner-a";
+				}
+				if (handle === "child-planner-a") {
+					const badEvo = await spawnTopo!.execute({ topology: "evolution", goal: "Must reject direct evolution" }, ctx);
+					rejectedEvoDirectFromChildPlanner = Boolean(badEvo.isError);
+					const launched = await spawnTopo!.execute({ topology: "adaptive", handle: "sub-adapt-a", goal: "Solve a.txt" }, ctx);
+					expect(launched.isError).not.toBe(true);
+					await spec.tools?.find((t) => t.name === "await_agents")!.execute({ mode: "all" }, ctx);
+					return "child-planner-a delegated via adaptive";
+				}
+				if (handle.startsWith("evo-director")) {
+					const launchFam = spec.tools?.find((t) => t.name === "evo_launch_family")!;
+					const evoAwait = spec.tools?.find((t) => t.name === "evo_await")!;
+					await launchFam.execute(
+						{ name: "FamA", hypothesis: "Solve a.txt", niche_tag: "a", seed_prompt: "Write solved-a to a.txt" },
+						ctx,
+					);
+					await evoAwait.execute({ mode: "all" }, ctx);
+					return "evo director completed";
+				}
+				if (handle.startsWith("seed-")) {
+					writeFileSync(join(spec.workspace, "a.txt"), "solved-a\n");
+					return "seed solved a.txt";
+				}
+				if (handle === "subtask-2") {
+					writeFileSync(join(spec.workspace, "b.txt"), "solved-b\n");
+					return "subtask-2 solved b.txt";
+				}
+				if (spec.role === "integrator") {
+					writeFileSync(join(spec.workspace, "a.txt"), "solved-a\n");
+					writeFileSync(join(spec.workspace, "b.txt"), "solved-b\n");
+					return "integrated both";
+				}
+				return "done";
+			});
+
+			const router = new DriverQuotaRouter({
+				drivers: [{ driver, config: { id: "scripted-adaptive", kind: "pi-in-process", maxConcurrent: 6 } }],
+				roles: { default: ["scripted-adaptive"], planner: ["scripted-adaptive"], worker: ["scripted-adaptive"], integrator: ["scripted-adaptive"] },
+			});
+
+			const os = await SwarmOS.create({
+				runId: "run-adapt-hier-evo",
+				runDir,
+				workspace: repo,
+				topology: "adaptive",
+				goal: { title: "Adaptive Hierarchy -> Adaptive Evolution", text: "Update a.txt and b.txt" },
+				verifier: {
+					name: "ab-check",
+					version: "1.0.0",
+					scopes: ["deliverable"],
+					defaultScope: "deliverable",
+					async check({ workspace }) {
+						const a = readFileSync(join(workspace, "a.txt"), "utf8").trim() === "solved-a";
+						const b = readFileSync(join(workspace, "b.txt"), "utf8").trim() === "solved-b";
+						return { status: a && b ? "passed" : "failed", score: (a ? 0.5 : 0) + (b ? 0.5 : 0), message: `a=${a},b=${b}` };
+					},
+				},
+				decisionClient,
+				store,
+				router,
+			});
+
+			try {
+				const out = await os.execute(adaptiveTopology({ peers: 2, enableMidRunMorph: false }));
+				expect(out.status).toBe("done");
+				expect(out.nominatedFindingId).toBeTruthy();
+				expect(jevCalls).toBe(2);
+				expect(rejectedHierarchyDirect).toBe(true);
+				expect(rejectedEvoDirectFromChildPlanner).toBe(true);
+
+				// Every planner across root hierarchy, subtask leads, spawn_agents child planner, AND nested adaptive->evolution director is strictly locked to ["adaptive"]!
+				expect(observedEnums.get("subtask-1")).toEqual(["adaptive"]);
+				expect(observedEnums.get("subtask-2")).toEqual(["adaptive"]);
+				expect(observedEnums.get("child-planner-a")).toEqual(["adaptive"]);
+				const evoDirEntry = [...observedEnums.entries()].find(([h]) => h.startsWith("evo-director"));
+				expect(evoDirEntry).toBeDefined();
+				expect(evoDirEntry![1]).toEqual(["adaptive"]);
+			} finally {
+				await os.dispose();
+			}
+		} finally {
+			rmSync(repo, { recursive: true, force: true });
+			rmSync(runDir, { recursive: true, force: true });
+		}
+	});
+
+	it("forbids non-recursive topology modes and non-recursive spawning completely (either spawning is off entirely or recursion is allowed)", async () => {
+		const multiAgentTopos = TOPOLOGY_NAMES.filter((t) => t !== "single");
+		for (const topo of multiAgentTopos) {
+			expect(() => createTopology(topo, { recursive: false })).toThrow(/Non-recursive topology mode is not allowed/i);
+			expect(() => createTopology(topo, { allowPeerSpawning: false })).toThrow(/Non-recursive topology mode is not allowed/i);
+		}
+
+		const repo = initTempGitRepo({ "a.txt": "0\n" });
+		const runDir = mkdtempSync(join(tmpdir(), "onepiece-no-nonrec-"));
+		const store = new MemoryStore();
+		try {
+			const driver = makeScriptedDriver(async () => "ok");
+			const router = new DriverQuotaRouter({
+				drivers: [{ driver, config: { id: "scripted-adaptive", kind: "pi-in-process", maxConcurrent: 2 } }],
+				roles: { default: ["scripted-adaptive"] },
+			});
+			const os = await SwarmOS.create({
+				runId: "run-no-nonrec",
+				runDir,
+				workspace: repo,
+				topology: "elastic-phase",
+				goal: { title: "Binary invariant", text: "Verify no non-recursive spawning" },
+				store,
+				router,
+			});
+			try {
+				// 1. Spawning off entirely -> zero spawn tools
+				const offTools = os.defaultToolsFor("planner", { canSpawn: false, spawnAgents: false, spawnTopology: false }).map((t) => t.name);
+				expect(offTools).not.toContain("spawn_task");
+				expect(offTools).not.toContain("spawn_agents");
+				expect(offTools).not.toContain("spawn_topology");
+
+				// 2. Enabling ANY spawning automatically enables topology recursion (spawn_topology)
+				const canSpawnTools = os.defaultToolsFor("planner", { canSpawn: true }).map((t) => t.name);
+				expect(canSpawnTools).toContain("spawn_topology");
+				const spawnAgentsTools = os.defaultToolsFor("planner", { spawnAgents: true }).map((t) => t.name);
+				expect(spawnAgentsTools).toContain("spawn_topology");
+
+				// 3. Explicitly requesting spawning WITHOUT recursion throws in both defaultToolsFor and spawnWorker
+				expect(() => os.defaultToolsFor("planner", { canSpawn: true, spawnTopology: false })).toThrow(/Non-recursive spawning is not allowed/i);
+				expect(() => os.defaultToolsFor("planner", { spawnAgents: true, spawnTopology: false })).toThrow(/Non-recursive spawning is not allowed/i);
+				await expect(
+					os.spawnWorker({
+						role: "planner",
+						canSpawn: true,
+						toolScope: { canSpawn: true, spawnTopology: false } as unknown as Record<string, unknown>,
+					}),
+				).rejects.toThrow(/Non-recursive spawning is not allowed/i);
+
+				// 4. Non-recursive "single" topology can NEVER be spawned via runSubTopology
+				await expect(
+					os.runSubTopology({
+						parentAgentId: "agt-root",
+						topology: "single",
+						goal: "Must reject non-recursive single sub-topology",
+						subtreeId: "root/sub-single",
+						depth: 1,
+						signal: new AbortController().signal,
+					}),
+				).rejects.toThrow(/not permitted/i);
 			} finally {
 				await os.dispose();
 			}

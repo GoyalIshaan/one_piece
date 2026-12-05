@@ -79,9 +79,9 @@ describe("eval-lab <-> one_piece v2 SwarmOS end-to-end integration", () => {
 			// - For `single` and `silent_bon`: leaves starter unchanged (scores incumbent 2.6219, fails improvement bar)
 			// - For `substrate-peers` and `pull-refinery`: applies improved packing
 			let firstPeerRateLimited = false;
-			const driver = new ScriptedV2Driver("v2-sim", async (spec) => {
+			const driver = new ScriptedV2Driver("v2-sim", async (spec, prompt) => {
 				spec.onActivity?.({ type: "session", sessionId: `sess-${spec.agentId}`, model: "v2-sim-model" });
-				if (spec.role === "planner") {
+				if (spec.role === "planner" && !prompt.includes("Worker slot") && !prompt.includes("Peer #")) {
 					return {
 						status: "completed",
 						model: "v2-sim-model",

@@ -28,6 +28,10 @@ export interface ArmSpec {
 	/** Optional task seat count override (used so solo faces the same N-shard task as N-peer swarms). */
 	taskN?: number;
 	autoNominate?: boolean;
+	/** Optional arm-level DM mode override ("none" vs "read-write"). */
+	dmsMode?: "none" | "read-write";
+	/** Optional arm-level per-role reasoning effort overrides. */
+	effortPolicyByRole?: Record<string, string>;
 }
 
 export interface CampaignOptions {
@@ -518,6 +522,8 @@ export async function runCampaign(options: CampaignOptions): Promise<CampaignRes
 				autoNominate: arm.autoNominate ?? true,
 				sandboxProfile: prepared.sandboxProfile,
 				taskOptions,
+				...(arm.dmsMode !== undefined ? { dmsMode: arm.dmsMode } : {}),
+				...(arm.effortPolicyByRole ? { effortPolicyByRole: arm.effortPolicyByRole } : {}),
 			};
 
 			const receipt =

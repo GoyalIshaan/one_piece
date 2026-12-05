@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
 	toScorecardFaultState,
 	type AgentRoleCategory,
@@ -110,6 +111,330 @@ const WORK_TOOLS = new Set([
 	"kernel_read",
 	"kernel_finish",
 ]);
+
+const BOARD_WRITE_TOOLS = new Set(["board_post", "board_publish", "post_board", "board_edit", "board_react"]);
+const BOARD_READ_TOOLS = new Set(["board_search", "read_board", "search_board", "board_visit", "read_board_post", "board_wait"]);
+const BOARD_FEED_TOOLS = new Set(["board_feed"]);
+const BOARD_POLL_TOOLS = new Set(["board_search", "read_board", "search_board", "board_wait", "board_feed"]);
+const BOARD_ANY_TOOLS = new Set([...BOARD_WRITE_TOOLS, ...BOARD_READ_TOOLS, ...BOARD_FEED_TOOLS]);
+
+export interface TranscriptApiUsageStep {
+	inputTokens?: number;
+	cachedTokens?: number;
+	cacheWriteTokens?: number;
+	outputTokens?: number;
+	reasoningTokens?: number;
+	totalTokens?: number;
+	compacted?: boolean;
+}
+
+export interface CliKvCompactionMetrics {
+	freshInput: number;
+	cumulativeContextTokens: number;
+	inferredSilentCompactions: number;
+	postCompactionCacheMissTokens: number;
+}
+
+/**
+ * Parse per-API-request usage entries (`apiUsageSteps`) from `run/transcripts/*.jsonl`
+ * so intra-turn silent compactions inside long CLI worker turns are detected without
+ * leaving CLI subscription mode.
+ */
+export function readTranscriptApiUsageSteps(transcriptsDir: string): Map<string, TranscriptApiUsageStep[]> {
+	const byAgent = new Map<string, TranscriptApiUsageStep[]>();
+	if (!existsSync(transcriptsDir)) return byAgent;
+	let files: string[];
+	try {
+		files = readdirSync(transcriptsDir).filter((f) => f.endsWith(".jsonl")).sort();
+	} catch {
+		return byAgent;
+	}
+	for (const file of files) {
+		const agentId = file.slice(0, -".jsonl".length);
+		const steps: TranscriptApiUsageStep[] = [];
+		try {
+			const raw = readFileSync(join(transcriptsDir, file), "utf8");
+			for (const line of raw.split("\n")) {
+				const trimmed = line.trim();
+				if (!trimmed) continue;
+				const parsed = JSON.parse(trimmed) as { apiUsageSteps?: unknown };
+				if (!Array.isArray(parsed.apiUsageSteps)) continue;
+				for (const s of parsed.apiUsageSteps) {
+					if (s && typeof s === "object") steps.push(s as TranscriptApiUsageStep);
+				}
+			}
+		} catch {
+			// Best-effort transcript parsing; never fail scorecard extraction.
+		}
+		if (steps.length > 0) byAgent.set(agentId, steps);
+	}
+	return byAgent;
+}
+
+/**
+ * Compute CLI- and Pi-accurate uncached input (`freshInput`), cumulative KV attention footprint
+ * (`cumulativeContextTokens`), black-box CLI silent compaction count (`inferredSilentCompactions`),
+ * and post-compaction KV re-prefill cliffs (`postCompactionCacheMissTokens`).
+ */
+export function computeCliKvAndCompactionMetrics(
+	events: readonly CanonicalEvent[],
+	transcriptApiStepsByAgent?: ReadonlyMap<string, readonly TranscriptApiUsageStep[]>,
+): CliKvCompactionMetrics {
+	const hasModelCalls = events.some((e) => e.type === "model.call");
+	let freshInput = 0;
+	let cumulativeContextTokens = 0;
+	let inferredSilentCompactions = 0;
+	let postCompactionCacheMissTokens = 0;
+
+	const prevByAgent = new Map<string, { effectiveInput: number; hitRate?: number }>();
+	const pendingResetByAgent = new Set<string>();
+	let sawTurnInput = false;
+
+	for (const e of events) {
+		const aid = e.agentId ?? "root";
+		if (e.type === "agent.compacted" || e.type === "context.compacted" || e.type === "agent.handoff") {
+			pendingResetByAgent.add(aid);
+			continue;
+		}
+		if (hasModelCalls && e.type === "model.call") {
+			sawTurnInput = true;
+			const inTok = Number(e.data.input ?? 0);
+			const crTok = Number(e.data.cacheReadTokens ?? 0);
+			const cwTok = Number(e.data.cacheWriteTokens ?? 0);
+			const effectiveInput = inTok + crTok + cwTok;
+			const freshTok = Math.max(0, effectiveInput - crTok);
+			freshInput += freshTok;
+			cumulativeContextTokens += effectiveInput;
+			if (pendingResetByAgent.has(aid)) {
+				postCompactionCacheMissTokens += freshTok;
+				pendingResetByAgent.delete(aid);
+			}
+			const hitRate = effectiveInput > 0 ? crTok / effectiveInput : undefined;
+			prevByAgent.set(aid, { effectiveInput, hitRate });
+			continue;
+		}
+		if (!hasModelCalls && e.type === "agent.turn") {
+			const hasIn = typeof e.data.inputTokens === "number" && Number.isFinite(e.data.inputTokens);
+			const hasCr = typeof e.data.cachedTokens === "number" && Number.isFinite(e.data.cachedTokens);
+			if (!hasIn && !hasCr) continue;
+			sawTurnInput = true;
+			const inTok = hasIn ? Number(e.data.inputTokens) : 0;
+			const crTok = hasCr ? Number(e.data.cachedTokens) : 0;
+			const effectiveInput = Math.max(inTok, crTok);
+			const freshTok = Math.max(0, effectiveInput - crTok);
+			const hitRate =
+				typeof e.data.cacheHitRate === "number" && Number.isFinite(e.data.cacheHitRate)
+					? e.data.cacheHitRate
+					: hasCr && effectiveInput > 0
+						? Math.min(1, crTok / effectiveInput)
+						: undefined;
+
+			freshInput += freshTok;
+			cumulativeContextTokens += effectiveInput;
+
+			const prev = prevByAgent.get(aid);
+			if (pendingResetByAgent.has(aid)) {
+				postCompactionCacheMissTokens += freshTok;
+				pendingResetByAgent.delete(aid);
+			} else if (
+				!transcriptApiStepsByAgent?.has(aid) &&
+				prev &&
+				prev.effectiveInput >= 40_000 &&
+				effectiveInput > 0 &&
+				effectiveInput < prev.effectiveInput * 0.65 &&
+				prev.hitRate !== undefined &&
+				hitRate !== undefined &&
+				(prev.hitRate - hitRate > 0.30 || (prev.hitRate > 0.65 && hitRate < 0.35))
+			) {
+				inferredSilentCompactions++;
+				postCompactionCacheMissTokens += freshTok;
+			}
+			prevByAgent.set(aid, { effectiveInput, hitRate });
+		}
+	}
+
+	// Intra-turn silent compaction detection from per-API-request CLI transcript steps.
+	if (transcriptApiStepsByAgent) {
+		for (const steps of transcriptApiStepsByAgent.values()) {
+			let prev: { effectiveInput: number; hitRate?: number } | undefined;
+			let pendingReset = false;
+			for (const step of steps) {
+				if (step.compacted) {
+					pendingReset = true;
+					continue;
+				}
+				const hasIn = typeof step.inputTokens === "number" && Number.isFinite(step.inputTokens);
+				const hasCr = typeof step.cachedTokens === "number" && Number.isFinite(step.cachedTokens);
+				const hasCw = typeof step.cacheWriteTokens === "number" && Number.isFinite(step.cacheWriteTokens);
+				if (!hasIn && !hasCr && !hasCw) continue;
+				const inTok = hasIn ? Number(step.inputTokens) : 0;
+				const crTok = hasCr ? Number(step.cachedTokens) : 0;
+				const cwTok = hasCw ? Number(step.cacheWriteTokens) : 0;
+				const effectiveInput = Math.max(inTok, crTok + cwTok);
+				if (effectiveInput <= 0) continue;
+				const hitRate = hasCr || hasCw ? Math.min(1, crTok / effectiveInput) : undefined;
+				if (pendingReset) {
+					pendingReset = false;
+				} else if (prev && prev.effectiveInput >= 40_000 && effectiveInput < prev.effectiveInput * 0.65) {
+					const isDrop =
+						prev.hitRate !== undefined && hitRate !== undefined
+							? prev.hitRate - hitRate > 0.30 || (prev.hitRate > 0.65 && hitRate < 0.35)
+							: effectiveInput < prev.effectiveInput * 0.50;
+					if (isDrop) {
+						inferredSilentCompactions++;
+					}
+				}
+				prev = { effectiveInput, hitRate };
+			}
+		}
+	}
+
+	// Fallback for legacy traces emitting `budget.charged` without per-turn `agent.turn` input fields.
+	if (!sawTurnInput) {
+		for (const e of events) {
+			if (e.type !== "budget.charged") continue;
+			const inTok = Number(e.data.inputTokens ?? 0);
+			const crTok = Number(e.data.cachedTokens ?? 0);
+			const cwTok = Number(e.data.cacheWriteTokens ?? 0);
+			const effectiveInput = Math.max(inTok, crTok + cwTok);
+			const freshTok = Math.max(0, effectiveInput - crTok);
+			freshInput += freshTok;
+			cumulativeContextTokens += effectiveInput;
+		}
+	}
+
+	return {
+		freshInput,
+		cumulativeContextTokens,
+		inferredSilentCompactions,
+		postCompactionCacheMissTokens,
+	};
+}
+
+export interface BoardCommMetrics {
+	boardWriteTokens: number;
+	boardReadTokens: number;
+	feedReadTokens: number;
+	notificationTokensInjected: number;
+	emptyPollCount: number;
+	emptyPollRate: number;
+	maxTunnelVisionStreak: number;
+	medianTunnelVisionStreak: number;
+	uniquePostsExposed: number;
+}
+
+export function computeBoardCommMetrics(
+	events: readonly CanonicalEvent[],
+	postDocs: readonly PostDocSummary[],
+): BoardCommMetrics {
+	let writeBytes = 0;
+	let readBytes = 0;
+	let feedBytes = 0;
+	let notifBytes = 0;
+	let totalPolls = 0;
+	let emptyPollCount = 0;
+	const exposedPostIds = new Set<string>();
+	const authorByPostId = new Map<string, string>();
+	for (const p of postDocs) {
+		if (p.authorAgentId) authorByPostId.set(p.id, p.authorAgentId);
+	}
+	for (const e of events) {
+		if (e.type === "board.posted") {
+			const pid = typeof e.data.postId === "string" ? e.data.postId : typeof e.data.id === "string" ? e.data.id : undefined;
+			const author = e.agentId ?? (typeof e.data.authorAgentId === "string" ? e.data.authorAgentId : undefined);
+			if (pid && author) authorByPostId.set(pid, author);
+		}
+	}
+
+	const curStreakByAgent = new Map<string, number>();
+	const maxStreakByAgent = new Map<string, number>();
+	const totalToolCallsByAgent = new Map<string, number>();
+
+	for (const e of events) {
+		const isCall =
+			e.type === "tool.call" || e.type === "mcp.tool_call" || (e.type === "driver.tool_call" && e.data.isMcp !== true);
+		const isRes =
+			e.type === "tool.result" || e.type === "mcp.tool_result" || (e.type === "driver.tool_result" && e.data.isMcp !== true);
+
+		if (isCall) {
+			const tool = String(e.data.tool ?? "");
+			if (BOARD_WRITE_TOOLS.has(tool)) {
+				const b =
+					typeof e.data.argBytes === "number" && Number.isFinite(e.data.argBytes)
+						? e.data.argBytes
+						: Buffer.byteLength(JSON.stringify(e.data.args ?? ""));
+				writeBytes += b;
+			}
+			if (e.agentId) {
+				totalToolCallsByAgent.set(e.agentId, (totalToolCallsByAgent.get(e.agentId) ?? 0) + 1);
+				if (BOARD_ANY_TOOLS.has(tool)) {
+					curStreakByAgent.set(e.agentId, 0);
+				} else {
+					const next = (curStreakByAgent.get(e.agentId) ?? 0) + 1;
+					curStreakByAgent.set(e.agentId, next);
+					const prevMax = maxStreakByAgent.get(e.agentId) ?? 0;
+					if (next > prevMax) maxStreakByAgent.set(e.agentId, next);
+				}
+			}
+		} else if (isRes) {
+			const tool = String(e.data.tool ?? "");
+			const nBytes =
+				typeof e.data.notificationBytes === "number" && Number.isFinite(e.data.notificationBytes)
+					? Math.max(0, e.data.notificationBytes)
+					: 0;
+			notifBytes += nBytes;
+			const rawBytes =
+				typeof e.data.bytes === "number" && Number.isFinite(e.data.bytes)
+					? Math.max(0, e.data.bytes)
+					: Buffer.byteLength(String(e.data.outputPreview ?? ""));
+			const netBytes = Math.max(0, rawBytes - nBytes);
+
+			if (BOARD_FEED_TOOLS.has(tool)) {
+				feedBytes += netBytes;
+			} else if (BOARD_READ_TOOLS.has(tool)) {
+				readBytes += netBytes;
+			}
+
+			if (BOARD_POLL_TOOLS.has(tool) && e.data.isError !== true) {
+				totalPolls++;
+				const preview = String(e.data.outputPreview ?? "");
+				const isEmpty =
+					e.data.emptyResult === true ||
+					preview.startsWith("No matching posts") ||
+					/^Timed out after \d+s \(0\//.test(preview);
+				if (isEmpty) emptyPollCount++;
+			}
+
+			if (Array.isArray(e.data.returnedPostIds)) {
+				for (const rawPid of e.data.returnedPostIds) {
+					if (typeof rawPid !== "string" || !rawPid) continue;
+					const author = authorByPostId.get(rawPid);
+					if (!author || author !== e.agentId) {
+						exposedPostIds.add(rawPid);
+					}
+				}
+			}
+		}
+	}
+
+	const allMaxStreaks = [...maxStreakByAgent.values()];
+	const eligibleStreaks: number[] = [];
+	for (const [aid, count] of totalToolCallsByAgent.entries()) {
+		if (count >= 3) eligibleStreaks.push(maxStreakByAgent.get(aid) ?? 0);
+	}
+
+	return {
+		boardWriteTokens: Math.ceil(writeBytes / 4),
+		boardReadTokens: Math.ceil(readBytes / 4),
+		feedReadTokens: Math.ceil(feedBytes / 4),
+		notificationTokensInjected: Math.ceil(notifBytes / 4),
+		emptyPollCount,
+		emptyPollRate: totalPolls > 0 ? round4(emptyPollCount / totalPolls) : 0,
+		maxTunnelVisionStreak: allMaxStreaks.length ? Math.max(...allMaxStreaks) : 0,
+		medianTunnelVisionStreak: eligibleStreaks.length ? round4(medianNumber(eligibleStreaks)) : 0,
+		uniquePostsExposed: exposedPostIds.size,
+	};
+}
 
 function computeParallelism(events: readonly CanonicalEvent[], endTs: number): { avg: number; peak: number } {
 	const changes = events.filter(
@@ -509,6 +834,7 @@ function extractMechanismTelemetry(params: {
 
 	const fgEvents = events.filter((e) => e.type === "field_guide.updated");
 	const fieldGuideMaxBytes = fgEvents.reduce((m, e) => Math.max(m, Number(e.data.bytes ?? 0)), 0);
+	const boardComm = computeBoardCommMetrics(events, postDocs);
 
 	return {
 		board: {
@@ -528,6 +854,15 @@ function extractMechanismTelemetry(params: {
 			...(dmCount > 0 ? { dmCount } : {}),
 			...(reactionCount > 0 ? { reactionCount } : {}),
 			...(steerCount > 0 ? { steerCount } : {}),
+			boardWriteTokens: boardComm.boardWriteTokens,
+			boardReadTokens: boardComm.boardReadTokens,
+			feedReadTokens: boardComm.feedReadTokens,
+			notificationTokensInjected: boardComm.notificationTokensInjected,
+			emptyPollCount: boardComm.emptyPollCount,
+			emptyPollRate: boardComm.emptyPollRate,
+			maxTunnelVisionStreak: boardComm.maxTunnelVisionStreak,
+			medianTunnelVisionStreak: boardComm.medianTunnelVisionStreak,
+			uniquePostsExposed: boardComm.uniquePostsExposed,
 		},
 		forest: {
 			maxDepth,
@@ -870,6 +1205,8 @@ export async function extractScorecard(options: ExtractScorecardOptions): Promis
 			? Math.round((Math.min(cacheRead, input || cacheRead) / Math.max(input, cacheRead)) * 10000) / 10000
 			: 0;
 
+	const transcriptApiSteps = readTranscriptApiUsageSteps(join(dirname(spec.dbPath), "transcripts"));
+	const kvCompaction = computeCliKvAndCompactionMetrics(events, transcriptApiSteps);
 	const tokens: TokenBreakdown = {
 		total: totalTokens,
 		input,
@@ -881,6 +1218,9 @@ export async function extractScorecard(options: ExtractScorecardOptions): Promis
 		cacheReadReported,
 		cacheWriteReported,
 		reasoningReported,
+		freshInput: kvCompaction.freshInput,
+		cumulativeContextTokens: kvCompaction.cumulativeContextTokens,
+		postCompactionCacheMissTokens: kvCompaction.postCompactionCacheMissTokens,
 		peakInputPerCall,
 		estimatedUsd: Math.round(estimatedUsd * 1e6) / 1e6,
 		byRole,
@@ -1051,6 +1391,7 @@ export async function extractScorecard(options: ExtractScorecardOptions): Promis
 		messageCount,
 		messageBytes,
 		compactions,
+		inferredSilentCompactions: kvCompaction.inferredSilentCompactions,
 		artifactReads,
 		stallDetections,
 		failoverCount,
@@ -1139,7 +1480,24 @@ export async function extractScorecard(options: ExtractScorecardOptions): Promis
 			driverIds: receipt.driverIds ? [...receipt.driverIds] : driverIds,
 			modelIds: receipt.modelIds ? [...receipt.modelIds] : modelIds,
 		},
-		customMetrics: deliveredGrade.customMetrics,
+		customMetrics: (() => {
+			const cm = { ...deliveredGrade.customMetrics };
+			const totalCorpus = typeof cm.totalCorpusFiles === "number" ? cm.totalCorpusFiles : 0;
+			if (totalCorpus > 0) {
+				const seenCorpus = new Set<string>();
+				const corpusRe = /corpus\/([A-Za-z0-9_./-]+\.(?:rst|txt|md))/g;
+				for (const e of events) {
+					if (e.type !== "driver.tool_call" && e.type !== "mcp.tool_call" && e.type !== "tool.call") continue;
+					const blob = `${String(e.data.argsPreview ?? "")} ${JSON.stringify(e.data.args ?? "")}`;
+					for (const m of blob.matchAll(corpusRe)) {
+						if (m[1]) seenCorpus.add(m[1]);
+					}
+				}
+				cm.uniqueCorpusFilesRead = seenCorpus.size;
+				cm.corpusCoverage = round4(Math.min(1, seenCorpus.size / totalCorpus));
+			}
+			return cm;
+		})(),
 		gradeDetails: deliveredGrade.details,
 	};
 }

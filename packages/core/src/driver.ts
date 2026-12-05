@@ -133,6 +133,16 @@ export interface WorkerSpawnSpec {
 export type WorkerActivityEvent =
 	| { type: "session"; sessionId: string; model?: string }
 	| { type: "heartbeat"; kind?: "thought" | "usage" }
+	| {
+		type: "api_usage";
+		inputTokens?: number;
+		cachedTokens?: number;
+		cacheWriteTokens?: number;
+		outputTokens?: number;
+		reasoningTokens?: number;
+		totalTokens?: number;
+		compacted?: boolean;
+	}
 	| { type: "text"; delta: string }
 	| { type: "tool_call"; name: string; argsPreview?: string; isMcp?: boolean }
 	| { type: "tool_result"; name: string; isError?: boolean; outputPreview?: string; durationMs?: number; isMcp?: boolean }

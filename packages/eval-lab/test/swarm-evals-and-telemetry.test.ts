@@ -1,0 +1,279 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { extractEffortPolicyFromRunConfig, parseEffortOverrideMap } from "../src/adapters/v2.ts";
+import { runTaskCalibration } from "../src/calibration.ts";
+import type { CanonicalEvent } from "../src/contracts.ts";
+import { computeBoardCommMetrics, computeCliKvAndCompactionMetrics, readTranscriptApiUsageSteps } from "../src/scorecard.ts";
+import { parsePytestCounts } from "../src/tasks/commit0-dulwich/index.ts";
+import { cpythonContradictionAuditTask } from "../src/tasks/cpython-contradiction-audit/index.ts";
+import { scoreProgramBenchEvalJson } from "../src/tasks/programbench-lua/index.ts";
+import { extractPostExposureWindows, summarizePostAdoptionScores } from "../src/trace-indexer.ts";
+import type { OfflineTraceSnapshot } from "../src/trace-navigator.ts";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+
+function ev(seq: number, ts: number, type: string, data: Record<string, unknown>, agentId?: string): CanonicalEvent {
+	return { seq, ts, runId: "run_test", type, agentId, data };
+}
+
+describe("CLI-aware KV, silent-compaction & board communication telemetry", () => {
+	it("detects silent CLI black-box compactions and computes freshInput + cumulativeContextTokens accurately", () => {
+		const events: CanonicalEvent[] = [
+			ev(1, 1000, "agent.turn", { inputTokens: 100_000, cachedTokens: 90_000, cacheHitRate: 0.90 }, "agt_1"),
+			ev(2, 2000, "agent.turn", { inputTokens: 180_000, cachedTokens: 171_000, cacheHitRate: 0.95 }, "agt_1"),
+			// Silent CLI compaction: input plunges 180k -> 32k, cacheHitRate crashes 95% -> 6%
+			ev(3, 3000, "agent.turn", { inputTokens: 32_000, cachedTokens: 2_000, cacheHitRate: 0.0625 }, "agt_1"),
+			// Recovery on next turn
+			ev(4, 4000, "agent.turn", { inputTokens: 35_000, cachedTokens: 31_500, cacheHitRate: 0.90 }, "agt_1"),
+			// Explicit compaction on agt_2 should NOT increment inferredSilentCompactions, but counts postCompactionCacheMissTokens
+			ev(5, 5000, "agent.turn", { inputTokens: 80_000, cachedTokens: 72_000, cacheHitRate: 0.90 }, "agt_2"),
+			ev(6, 5500, "agent.compacted", { strategy: "anchor", beforeTokens: 80_000, afterTokens: 20_000 }, "agt_2"),
+			ev(7, 6000, "agent.turn", { inputTokens: 22_000, cachedTokens: 2_000, cacheHitRate: 0.09 }, "agt_2"),
+		];
+		const m = computeCliKvAndCompactionMetrics(events);
+		expect(m.inferredSilentCompactions).toBe(1);
+		expect(m.cumulativeContextTokens).toBe(100_000 + 180_000 + 32_000 + 35_000 + 80_000 + 22_000);
+		expect(m.freshInput).toBe(10_000 + 9_000 + 30_000 + 3_500 + 8_000 + 20_000);
+		expect(m.postCompactionCacheMissTokens).toBe(30_000 + 20_000);
+	});
+
+	it("parses intra-turn apiUsageSteps from run/transcripts/*.jsonl to detect silent CLI compactions", () => {
+		const dir = mkdtempSync(join(tmpdir(), "op-transcript-compaction-"));
+		try {
+			// Agent 1: single outer turn with 3 API calls where call #3 drops sharply from 160k -> 28k & 92% -> 7% cache hit
+			writeFileSync(
+				join(dir, "agt_cli_1.jsonl"),
+				JSON.stringify({
+					turn: 1,
+					apiUsageSteps: [
+						{ inputTokens: 90_000, cachedTokens: 81_000, outputTokens: 500 },
+						{ inputTokens: 160_000, cachedTokens: 147_200, outputTokens: 800 },
+						{ inputTokens: 28_000, cachedTokens: 2_000, outputTokens: 400 },
+					],
+				}) + "\n",
+				"utf8",
+			);
+			// Agent 2: explicit compaction marker resets without counting as silent compaction
+			writeFileSync(
+				join(dir, "agt_cli_2.jsonl"),
+				JSON.stringify({
+					turn: 1,
+					apiUsageSteps: [
+						{ inputTokens: 120_000, cachedTokens: 108_000 },
+						{ compacted: true },
+						{ inputTokens: 25_000, cachedTokens: 2_000 },
+					],
+				}) + "\n",
+				"utf8",
+			);
+			const stepsByAgent = readTranscriptApiUsageSteps(dir);
+			expect(stepsByAgent.size).toBe(2);
+			const m = computeCliKvAndCompactionMetrics(
+				[ev(1, 1000, "agent.turn", { inputTokens: 278_000, cachedTokens: 230_200 }, "agt_cli_1")],
+				stepsByAgent,
+			);
+			expect(m.inferredSilentCompactions).toBe(1);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("computes boardWriteTokens, boardReadTokens, notificationTokensInjected, emptyPollRate & tunnel-vision streaks", () => {
+		const events: CanonicalEvent[] = [
+			ev(1, 100, "board.posted", { postId: "pst_a1", authorAgentId: "agt_a" }, "agt_a"),
+			ev(2, 110, "mcp.tool_call", { tool: "board_post", argBytes: 400, args: { text: "x" } }, "agt_a"),
+			// agt_b executes 4 consecutive work calls before checking board
+			ev(3, 200, "driver.tool_call", { tool: "read_file" }, "agt_b"),
+			ev(4, 210, "driver.tool_call", { tool: "read_file" }, "agt_b"),
+			ev(5, 220, "driver.tool_call", { tool: "bash" }, "agt_b"),
+			ev(6, 230, "driver.tool_call", { tool: "edit_file" }, "agt_b"),
+			// Empty search poll
+			ev(7, 240, "mcp.tool_call", { tool: "board_search" }, "agt_b"),
+			ev(8, 250, "mcp.tool_result", { tool: "board_search", bytes: 120, emptyResult: true, returnedPostIds: [] }, "agt_b"),
+			// Non-empty search poll with piggyback notification bytes
+			ev(9, 260, "mcp.tool_call", { tool: "board_search" }, "agt_b"),
+			ev(
+				10,
+				270,
+				"mcp.tool_result",
+				{ tool: "board_search", bytes: 1000, notificationBytes: 200, emptyResult: false, returnedPostIds: ["pst_a1"] },
+				"agt_b",
+			),
+		];
+		const m = computeBoardCommMetrics(events, []);
+		expect(m.boardWriteTokens).toBe(100);
+		expect(m.boardReadTokens).toBe(Math.ceil((120 + 800) / 4));
+		expect(m.notificationTokensInjected).toBe(50);
+		expect(m.emptyPollCount).toBe(1);
+		expect(m.emptyPollRate).toBe(0.5);
+		expect(m.maxTunnelVisionStreak).toBe(4);
+		expect(m.uniquePostsExposed).toBe(1);
+	});
+});
+
+describe("Offline Jev post_adoption exposure extractor & summary", () => {
+	it("extracts exact post -> recipient exposure -> follow-up action windows and summarizes latency", () => {
+		const snapshot: OfflineTraceSnapshot = {
+			runId: "run_adopt",
+			traceDbPath: "/tmp/trace.db",
+			events: [
+				ev(1, 10_000, "board.posted", { postId: "pst_001", channel: "swarm", topic: "lua-vm", summary: "table.sort comparator rule", body: "Lua 5.4 rejects non-strict weak ordering." }, "agt_author"),
+				ev(2, 15_000, "mcp.tool_result", { tool: "board_search", returnedPostIds: ["pst_001"], emptyResult: false, bytes: 320 }, "agt_reader"),
+				ev(3, 18_000, "driver.tool_call", { tool: "edit_file", argsPreview: "stdlib_table.c" }, "agt_reader"),
+				ev(4, 21_000, "driver.tool_call", { tool: "bash", argsPreview: "bash compile.sh" }, "agt_reader"),
+			],
+			agents: [],
+			posts: [
+				{
+					id: "pst_001",
+					authorAgentId: "agt_author",
+					visibility: "global",
+					title: "table.sort comparator rule",
+					body: "Lua 5.4 rejects non-strict weak ordering.",
+					createdAt: 10_000,
+				},
+			],
+			findings: [],
+		};
+		const windows = extractPostExposureWindows(snapshot);
+		expect(windows.length).toBe(1);
+		expect(windows[0]!.scope).toBe("post_exposure_adoption");
+		expect(windows[0]!.exposureMeta?.adoptionLatencyMs).toBe(8_000);
+		expect(windows[0]!.exposureMeta?.exposureToActionMs).toBe(3_000);
+
+		const now = new Date().toISOString();
+		const summary = summarizePostAdoptionScores([
+			{
+				scoreId: "s1",
+				runKey: "r1",
+				traceDbPath: "",
+				agentId: "agt_reader",
+				seqStart: 2,
+				seqEnd: 4,
+				locality: "nearby_window",
+				source: "system1_jev",
+				judgeName: "post_adoption",
+				judgeVersion: "v1@abc",
+				model: "jev-latest",
+				prob: 0.92,
+				confidence: 0.88,
+				label: "flagged",
+				evidenceSeqs: [1, 2, 3],
+				indexedAt: now,
+			},
+			{
+				scoreId: "s1_meta",
+				runKey: "r1",
+				traceDbPath: "",
+				agentId: "agt_reader",
+				seqStart: 2,
+				seqEnd: 4,
+				locality: "nearby_window",
+				source: "deterministic",
+				judgeName: "post_adoption_meta",
+				judgeVersion: "det-v1",
+				model: "deterministic",
+				prob: 0.92,
+				confidence: 0.88,
+				label: "flagged",
+				evidenceSeqs: [1, 2, 3],
+				rationale: "postId=pst_001 author=agt_author via=board_search adoptionLatencyMs=8000 exposureToActionMs=3000",
+				indexedAt: now,
+			},
+			{
+				scoreId: "s2",
+				runKey: "r1",
+				traceDbPath: "",
+				agentId: "agt_other",
+				seqStart: 5,
+				seqEnd: 7,
+				locality: "nearby_window",
+				source: "system1_jev",
+				judgeName: "post_adoption",
+				judgeVersion: "v1@abc",
+				model: "jev-latest",
+				prob: 0.12,
+				confidence: 0.85,
+				label: "clean",
+				evidenceSeqs: [1, 5, 6],
+				indexedAt: now,
+			},
+		]);
+		expect(summary.evaluatedPairs).toBe(2);
+		expect(summary.adoptedPairs).toBe(1);
+		expect(summary.adoptionRate).toBe(0.5);
+		expect(summary.medianAdoptionLatencyMs).toBe(8_000);
+		expect(summary.medianExposureToActionMs).toBe(3_000);
+	});
+});
+
+describe("Base-run 8-model CLI config & dynamic effort policy", () => {
+	it("excludes gemini-carbon, keeps neon+hydrogen, is uncapped, and supports tweakable effort overrides", () => {
+		const cfgPath = join(REPO_ROOT, "tools", "swarm-base-run.config.json");
+		const cfg = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+			budgets: { uncapped: boolean; tokens: number; active_ms: null; wall_ms: null };
+			models: Array<{ id: string }>;
+			routing: { roles: Record<string, string[]> };
+			swarm: { dms_schedule: string[]; topology: string };
+		};
+		const ids = cfg.models.map((m) => m.id);
+		expect(ids).toHaveLength(8);
+		expect(ids).not.toContain("gemini-carbon");
+		expect(ids).toContain("gemini-neon");
+		expect(ids).toContain("gemini-hydrogen");
+		for (const list of Object.values(cfg.routing.roles)) {
+			expect(list).not.toContain("gemini-carbon");
+		}
+		expect(cfg.budgets.uncapped).toBe(true);
+		expect(cfg.budgets.tokens).toBe(0);
+		expect(cfg.swarm.dms_schedule).toEqual(["none", "none", "none"]);
+
+		const byRole = extractEffortPolicyFromRunConfig(cfgPath, {
+			byRoleOverride: parseEffortOverrideMap("worker=xhigh,planner=low"),
+		});
+		expect(byRole?.worker).toBe("xhigh");
+		expect(byRole?.planner).toBe("low");
+		expect(byRole?.explorer).toBe("low");
+	});
+});
+
+describe("3 Real-world swarm eval task graders & calibration", () => {
+	it("passes full 6-check calibration on cpython-contradiction-audit (synthetic fixture)", async () => {
+		const report = await runTaskCalibration(cpythonContradictionAuditTask, {
+			repoRoot: REPO_ROOT,
+			seed: 7,
+			taskOptions: { synthetic: "1", maxFiles: "40" },
+		});
+		expect(report.passed).toBe(true);
+		expect(report.checks.every((c) => c.passed)).toBe(true);
+	});
+
+	it("parses Commit0 dulwich pytest summary counts cleanly", () => {
+		const c = parsePytestCounts("..F.E\n=== 1210 passed, 14 failed, 3 errors, 9 skipped in 12.40s ===\n");
+		expect(c.passed).toBe(1210);
+		expect(c.failed).toBe(14);
+		expect(c.errors).toBe(3);
+		expect(c.skipped).toBe(9);
+		expect(c.total).toBe(1227);
+	});
+
+	it("scores ProgramBench lua eval.json respecting ignored tests", () => {
+		const s = scoreProgramBenchEvalJson(
+			{
+				test_results: [
+					{ name: "t1", branch: "b1", status: "passed" },
+					{ name: "t2", branch: "b1", status: "passed" },
+					{ name: "t3", branch: "b1", status: "failure" },
+					{ name: "flaky", branch: "b1", status: "failure" },
+				],
+			},
+			new Set(["b1/flaky"]),
+		);
+		expect(s.passed).toBe(2);
+		expect(s.total).toBe(3);
+		expect(s.passRate).toBeCloseTo(2 / 3, 5);
+	});
+});

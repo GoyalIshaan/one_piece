@@ -3,7 +3,14 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDecisionClientFromEnv } from "@one-piece/drivers";
 import { createMockAdapter } from "./adapters/mock.ts";
-import { createCliV2Router, createRouterFromRunConfig, createV2Adapter } from "./adapters/v2.ts";
+import {
+	createCliV2Router,
+	createRouterFromRunConfig,
+	createV2Adapter,
+	extractEffortPolicyFromRunConfig,
+	parseEffortOverrideMap,
+} from "./adapters/v2.ts";
+import type { ReasoningEffort } from "@one-piece/core";
 import { runTaskCalibration } from "./calibration.ts";
 import type { BudgetMode, ControlRung, Scorecard } from "./contracts.ts";
 import {
@@ -81,7 +88,8 @@ async function main(): Promise<void> {
 				"  verify [--skip-typecheck] [--out <cert.json>]  Run full Harness Verification Gate & emit Health Certificate",
 				"  run --task <id> [--rungs solo,silent_bon,swarm] [--topology pull-refinery] [--topologies a,b] [--n 2] [--seeds 1..5]",
 				"      [--budget-tokens 120000] [--wall-ms 300000] [--active-ms 300000] [--worker-timeout-ms 180000] [--budget-mode tokens|active_runtime|wall_clock] [--opt key=val]",
-				"      [--no-field-guide] [--no-semantic-repair] [--out <dir>] [--adapter mock:reference|mock:starter|v2]",
+				"      [--no-field-guide] [--no-semantic-repair] [--no-dms | --dms-mode read-write|none] [--effort low|medium|high|xhigh|max]",
+				"      [--effort-by-role planner=medium,worker=high] [--out <dir>] [--adapter mock:reference|mock:starter|v2]",
 				"      [--drivers codex,gemini,grok-acp[:model],grok-cli[:model]] [--deny-read <path> ...]",
 				"  correlate --dirs <dir1,dir2,...> [--out <report.md>]  Compute proxy-to-long-horizon rank correlations",
 				"  ledger <backfill|ingest|status> [--root <dir>] [--dir <campaignDir>] [--gen <id>] [--label <name>] [--ledger <db>] [--index]",
@@ -216,21 +224,38 @@ async function main(): Promise<void> {
 				? true
 				: undefined;
 		const checkpointPolicy = (parseFlag(rest, "--checkpoint-policy") ?? "coalesce") as "coalesce" | "interactive";
+		const dmsModeFlag = parseFlag(rest, "--dms-mode");
+		const dmsMode: "none" | "read-write" | undefined = rest.includes("--no-dms")
+			? "none"
+			: dmsModeFlag === "none" || dmsModeFlag === "read-write"
+				? dmsModeFlag
+				: undefined;
+		const globalEffortRaw = parseFlag(rest, "--effort")?.trim().toLowerCase();
+		const globalEffort: ReasoningEffort | undefined =
+			globalEffortRaw === "low" || globalEffortRaw === "medium" || globalEffortRaw === "high" || globalEffortRaw === "xhigh" || globalEffortRaw === "max"
+				? globalEffortRaw
+				: undefined;
+		const effortByRoleOverride = parseEffortOverrideMap(parseFlag(rest, "--effort-by-role"));
+		const resolvedRouterConfigPath = routerConfigPath ? resolve(routerConfigPath) : undefined;
+		const effortPolicyByRole = extractEffortPolicyFromRunConfig(resolvedRouterConfigPath, {
+			globalEffort,
+			byRoleOverride: effortByRoleOverride,
+		});
 		const decisionClient = createDecisionClientFromEnv({ provider: decisionArg, cwd: REPO_ROOT });
 
 		const arms: ArmSpec[] = [];
 		for (const rung of rungs) {
 			if (rung === "solo") {
-				arms.push({ id: "solo-n1", controlRung: "solo", topology: "single", swarmSize: 1 });
+				arms.push({ id: "solo-n1", controlRung: "solo", topology: "single", swarmSize: 1, ...(dmsMode ? { dmsMode } : {}) });
 			} else if (rung === "swarm") {
 				for (const topo of swarmTopologies) {
 					for (const n of nValues) {
-						arms.push({ id: `${topo}-n${n}`, controlRung: "swarm", topology: topo, swarmSize: n });
+						arms.push({ id: `${topo}-n${n}`, controlRung: "swarm", topology: topo, swarmSize: n, ...(dmsMode ? { dmsMode } : {}) });
 					}
 				}
 			} else {
 				for (const n of nValues) {
-					arms.push({ id: `${rung}-n${n}`, controlRung: rung, topology: rung, swarmSize: n });
+					arms.push({ id: `${rung}-n${n}`, controlRung: rung, topology: rung, swarmSize: n, ...(dmsMode ? { dmsMode } : {}) });
 				}
 			}
 		}
@@ -238,12 +263,14 @@ async function main(): Promise<void> {
 		const adapter =
 			adapterArg === "v2"
 				? createV2Adapter({
-						router: routerConfigPath
-							? createRouterFromRunConfig(resolve(routerConfigPath), { concurrencyMode })
+						router: resolvedRouterConfigPath
+							? createRouterFromRunConfig(resolvedRouterConfigPath, { concurrencyMode, globalEffort })
 							: createCliV2Router(driversArg.split(","), { concurrencyMode: concurrencyMode ?? "fixed" }),
 						task,
 						enableFieldGuide,
 						decisionClient,
+						...(dmsMode ? { dmsMode } : {}),
+						...(effortPolicyByRole ? { effortPolicyByRole } : {}),
 						topologyOptions: {
 							enableSemanticRepair,
 							...(explicitNoFieldGuide ? { enableFieldGuideOverride: false } : explicitFieldGuide ? { enableFieldGuideOverride: true } : {}),

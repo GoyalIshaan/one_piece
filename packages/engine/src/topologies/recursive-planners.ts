@@ -29,22 +29,27 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 			if ((await os.waitIfPaused?.(signal)) === "coalescing") {
 				return { status: "stopped", summary: "Recursive-Planners coalesced before launch." };
 			}
+			const preExistingAgentIds = new Set(os.store.list("agents", { runId: os.runId }).map((a) => a.id));
+			const ownSubtree = os.subtreeId ?? "root";
+			const baseDepth = os.depth ?? 0;
+			const isRootForest = baseDepth === 0 && ownSubtree === "root";
 			os.bus.emit(os.runId, "phase.changed", {
 				to: "recursive-forest",
-				reason: "Launching root recursive Planner with Board v3 read-write, Planner/Worker spawning, and composable spawn_topology",
+				reason: `Launching recursive Planner (depth=${baseDepth}, subtree=${ownSubtree}) with Board v3 read-write, Planner/Worker spawning, and recursive spawn_topology`,
 			});
 
+			const dmAllowed = os.dmsMode !== "none";
 			const root = await os.spawnWorker({
 				role: "planner",
-				handle: "root-planner",
-				subtreeId: "root",
-				depth: 0,
+				handle: isRootForest ? "root-planner" : `planner-d${baseDepth}`,
+				subtreeId: ownSubtree,
+				depth: baseDepth,
 				canSpawn: true,
 				passiveSnapshotOnExit: true,
 				cacheKeyPrefix: `${os.runId}:recursive-planner`,
 				toolScope: {
 					board: "read-write",
-					defaultChannel: "swarm",
+					defaultChannel: isRootForest ? "swarm" : `team-${ownSubtree}`,
 					artifacts: true,
 					findings: true,
 					tasks: false,
@@ -54,18 +59,20 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 					spawnAgents: true,
 					spawnTopology: true,
 					passiveSnapshotOnExit: true,
-					subtreeId: "root",
-					defaultPostVisibility: "global",
+					subtreeId: ownSubtree,
+					defaultPostVisibility: isRootForest ? "global" : "subtree",
 					codeMode: true,
 				},
 				systemPrompt: [
-					"You are the root recursive Planner of a physics-bounded swarm operating in isolated git worktrees.",
+					"You are a recursive Planner of a physics-bounded swarm operating in isolated git worktrees.",
 					"There are strictly two roles: `planner` (recursive search-tree manager with Board read-write + spawning) and `worker` (leaf executor, cannot spawn).",
 					"You may:",
-					"1. Spawn multiple `planner` and/or `worker` agents in parallel or back-to-back via `spawn_agents(agents=[...])`, or compose any registered sub-topology via `spawn_topology(topology, goal)`.",
+					"1. Spawn multiple `planner` and/or `worker` agents in parallel or back-to-back via `spawn_agents(agents=[...])` (optionally tuning per-child `effort`: low/medium/high/xhigh based on subtask complexity), or launch a recursive sub-topology via `spawn_topology(topology, goal)`.",
 					"2. Collect child results reactively with `await_agents(mode='all'|'any')` and redirect/prune branches with `steer_or_cancel_agent`.",
-					"3. Share discoveries, blockers, and dead-ends via Swarm Reddit (`board_post` with flair `kind` on `#swarm` or `#team-<subtree>`, `board_react` to endorse helpful peer posts, `swarm_users` to inspect teammates, and `dm_send`/`dm_inbox` for private 1:1 questions); crosspost verified child findings from `#team-X` up to `#swarm` with `board_post(quote_post_id=..., channel='swarm')`, and mark stale claims `outdated: true` via `board_edit`.",
-					"4. Solve compact tasks directly in your own worktree when decomposition is unnecessary.",
+					dmAllowed
+						? "3. Share discoveries, blockers, and dead-ends via Swarm Reddit (`board_post` with flair `kind` on `#swarm` or `#team-<subtree>`, `board_react` to endorse helpful peer posts, `swarm_users` to inspect teammates, and `dm_send`/`dm_inbox` for private 1:1 questions); crosspost verified child findings from `#team-X` up to `#swarm` with `board_post(quote_post_id=..., channel='swarm')`, and mark stale claims `outdated: true` via `board_edit`."
+						: "3. Share discoveries, blockers, and dead-ends via Swarm Reddit (`board_post` with flair `kind` on `#swarm` or `#team-<subtree>`, `board_react` to endorse helpful peer posts, `board_search`/`board_visit`/`board_wait`, and `swarm_users` to inspect teammates); crosspost verified child findings from `#team-X` up to `#swarm` with `board_post(quote_post_id=..., channel='swarm')`, and mark stale claims `outdated: true` via `board_edit`.",
+					"4. Solve compact tasks directly in your own worktree when decomposition is unnecessary; for large multi-module or large-corpus tasks, recursively decompose into sub-planners and leaf workers so broad work executes in parallel.",
 					"All committed branches across your forest are automatically snapshotted, verified, and mechanically assembled onto trunk at closeout.",
 				].join("\n"),
 			});
@@ -73,12 +80,15 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 			let rootSummary = "";
 			let rootRawText = "";
 			try {
-				const pulse = os.board.digest(os.runId, { subtreeId: "root" });
+				const pulse = os.board.digest(os.runId, { subtreeId: ownSubtree });
+				const coordHint = dmAllowed
+					? "coordinate via Swarm Reddit (`board_post`/`board_react`/`board_search`/`board_wait`, `swarm_users`, `dm_send`/`dm_inbox`)"
+					: "coordinate via Swarm Reddit (`board_post`/`board_react`/`board_search`/`board_visit`/`board_wait`, `swarm_users`)";
 				const prompt = [
 					`Goal: ${goal}`,
 					rubric ? `Rubric: ${rubric}` : "",
 					pulse,
-					"Decide the best search/execution structure for this problem: solve directly if compact, or spawn parallel child Planners/Workers for independent search subtrees or modules, coordinate via Swarm Reddit (`board_post`/`board_react`/`board_search`/`board_wait`, `swarm_users`, `dm_send`/`dm_inbox`), and await them before concluding.",
+					`Decide the best search/execution structure for this problem: solve directly if compact, or spawn parallel child Planners/Workers for independent search subtrees or modules, ${coordHint}, and await them before concluding.`,
 				].filter(Boolean).join("\n\n");
 				const res = await root.runTurn(prompt, { signal });
 				rootRawText = res.finalText;
@@ -89,7 +99,15 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 
 			// Fallback resilience: if the root Planner replied with a JSON `{ subtasks }` plan instead of
 			// calling `spawn_agents` (and committed no files itself), dispatch those subtasks as leaf Workers!
-			const spawnedCount = os.store.list("agents", { runId: os.runId }).length - 1;
+			const ownAgentsAfterRoot = os.store
+				.list("agents", { runId: os.runId })
+				.filter(
+					(a) =>
+						!preExistingAgentIds.has(a.id) &&
+						a.id !== root.agent.id &&
+						(isRootForest || a.subtreeId === ownSubtree || a.subtreeId?.startsWith(`${ownSubtree}/`)),
+				);
+			const spawnedCount = ownAgentsAfterRoot.length;
 			const rootHead = os.worktrees.headSha(root.workspace);
 			const rootCommitted = Boolean(rootHead && rootHead !== os.worktrees.baseSha);
 			if (spawnedCount === 0 && !rootCommitted && !signal.aborted && !os.isInCloseoutReserve()) {
@@ -116,8 +134,8 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 							role: "worker",
 							handle: `leaf-${idx + 1}`,
 							parentAgentId: root.agent.id,
-							subtreeId: "root",
-							depth: 1,
+							subtreeId: ownSubtree,
+							depth: baseDepth + 1,
 							canSpawn: false,
 							passiveSnapshotOnExit: true,
 							cacheKeyPrefix: `${os.runId}:recursive-worker`,
@@ -129,7 +147,7 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 								nominate: false,
 								scheduler: "auto",
 								passiveSnapshotOnExit: true,
-								subtreeId: "root",
+								subtreeId: ownSubtree,
 								defaultPostVisibility: "subtree",
 							},
 							systemPrompt: "You are a focused leaf Worker in an isolated git worktree. Complete your assigned subtask cleanly.",
@@ -150,7 +168,7 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 				await os.consolidateFieldGuide?.({ mode: opts.dreamingMode ?? "deterministic" });
 			}
 
-			// Collect every agent branch in the forest that committed edits beyond baseSha.
+			// Collect every agent branch in this forest that committed edits beyond baseSha.
 			os.bus.emit(os.runId, "phase.changed", {
 				from: "recursive-forest",
 				to: "trunk-assembly",
@@ -163,6 +181,11 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 			const seenBranches = new Set<string>();
 
 			for (const ag of allAgents) {
+				if (preExistingAgentIds.has(ag.id)) continue;
+				if (ag.role === "integrator" || ag.role === "reviewer" || ag.role === "explorer") continue;
+				if (!isRootForest && ag.id !== root.agent.id && ag.subtreeId !== ownSubtree && !ag.subtreeId?.startsWith(`${ownSubtree}/`)) {
+					continue;
+				}
 				if (!ag.branch || seenBranches.has(ag.branch)) continue;
 				const headSha = ag.workspace ? os.worktrees.headSha(ag.workspace) : undefined;
 				const hasDiff = headSha
@@ -209,7 +232,11 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 				}
 			}
 
-			const best = os.trust.bestVerifiedFinding(os.runId);
+			const rawBest = os.trust.bestVerifiedFinding(os.runId);
+			const best =
+				rawBest && (isRootForest || !preExistingAgentIds.has(rawBest.finding.authorAgentId))
+					? rawBest
+					: undefined;
 			if (best) {
 				os.nominate(best.finding.id, best.revision, true);
 				return {

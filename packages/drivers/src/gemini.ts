@@ -81,8 +81,8 @@ export class GeminiCliDriver implements WorkerDriver {
 	private async spawnHeadless(spec: WorkerSpawnSpec): Promise<WorkerSession> {
 		const binary = this.config.binary ?? "gemini";
 		const env = this.config.subscriptionMode === false
-			? buildCliEnv([])
-			: buildCliEnv(["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
+			? buildCliEnv([], { ONE_PIECE_RUN_ID: spec.runId })
+			: buildCliEnv(["GEMINI_API_KEY", "GOOGLE_API_KEY"], { ONE_PIECE_RUN_ID: spec.runId });
 		let currentSessionId = spec.resumeSessionId;
 		type HeadlessState =
 			| { readonly kind: "idle" }
@@ -241,8 +241,8 @@ export class GeminiCliDriver implements WorkerDriver {
 	private async spawnAcp(spec: WorkerSpawnSpec): Promise<WorkerSession> {
 		const binary = this.config.binary ?? "gemini";
 		const env = this.config.subscriptionMode === false
-			? buildCliEnv([])
-			: buildCliEnv(["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
+			? buildCliEnv([], { ONE_PIECE_RUN_ID: spec.runId })
+			: buildCliEnv(["GEMINI_API_KEY", "GOOGLE_API_KEY"], { ONE_PIECE_RUN_ID: spec.runId });
 		const model = spec.model ?? this.config.model;
 		const args = [
 			"--acp",

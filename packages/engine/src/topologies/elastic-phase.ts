@@ -1,4 +1,4 @@
-import { type JsonSchema, type SwarmOsApi, type TopologyOutcome, type TopologyPlugin } from "@one-piece/core";
+import { type SwarmOsApi, type TopologyOutcome, type TopologyPlugin } from "@one-piece/core";
 import { IntegrationPipeline } from "../integration.ts";
 import type { SubstrateSeatConfig } from "./substrate-peers.ts";
 
@@ -13,31 +13,7 @@ export interface ElasticPhaseOptions {
 	enableDreaming?: boolean;
 	/** Disable Phase-4 semantic repair for ablation studies (default true). */
 	enableSemanticRepair?: boolean;
-	/** Allow Scout and Wide-Phase lane leads to recursively spawn child planners/workers (`spawn_agents`) and nested sub-topologies (`spawn_topology`) (default false; always enabled under `adaptive`). */
-	recursive?: boolean;
 }
-
-const PARTITION_SCHEMA: JsonSchema = {
-	type: "object",
-	additionalProperties: false,
-	properties: {
-		lanes: {
-			type: "array",
-			items: {
-				type: "object",
-				additionalProperties: false,
-				properties: {
-					title: { type: "string" },
-					description: { type: "string" },
-					owned_paths: { type: "array", items: { type: "string" } },
-					cross_contracts: { type: "array", items: { type: "string" } },
-				},
-				required: ["title", "description", "owned_paths", "cross_contracts"],
-			},
-		},
-	},
-	required: ["lanes"],
-};
 
 interface ExploreLane {
 	title: string;
@@ -120,11 +96,10 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 	const targetPeers = Math.max(2, opts.peers ?? opts.maxWorkers ?? opts.seatConfigs?.length ?? 3);
 	const enableDreaming = opts.enableDreaming ?? true;
 	const enableSemanticRepair = opts.enableSemanticRepair ?? true;
-	const recursive = opts.recursive ?? false;
 
 	return {
 		name: "elastic-phase",
-		description: "Dynamic N(t) phase-switching: Scout (N=1) -> Wide Parallel Explore (N=K, optionally recursive) -> Dream & Reset -> Narrow Verified Integration & Semantic Repair (N=1).",
+		description: "Dynamic N(t) phase-switching: recursive Scout (N=1) -> Wide Parallel Recursive Lane Leads (N=K) -> Dream & Reset -> Narrow Verified Integration & Semantic Repair (N=1).",
 		async run(os: SwarmOsApi, { goal, rubric, signal, closeoutSignal }): Promise<TopologyOutcome> {
 			const hasSeatConfigs = Boolean(opts.seatConfigs && opts.seatConfigs.length > 0);
 			const preExistingAgentIds = new Set(os.store.list("agents", { runId: os.runId }).map((a) => a.id));
@@ -189,15 +164,15 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 				return { status: "stopped", summary: "Elastic-Phase coalesced before scouting." };
 			}
 			if (!hasSeatConfigs && !signal.aborted && !os.isInCloseoutReserve()) {
-				os.bus.emit(os.runId, "phase.changed", { to: "elastic-scout", reason: `Scouting & partitioning into <= ${targetPeers} parallel lanes${recursive ? " (recursive)" : ""}` });
+				os.bus.emit(os.runId, "phase.changed", { to: "elastic-scout", reason: `Scouting & partitioning into <= ${targetPeers} parallel lanes (recursive)` });
 				const scout = await os.spawnWorker({
 					role: "planner",
 					handle: "scout",
 					subtreeId: scoutSubtree,
 					depth: baseDepth,
-					readOnly: !recursive,
-					canSpawn: recursive,
-					requireOutputSchema: !recursive,
+					readOnly: false,
+					canSpawn: true,
+					requireOutputSchema: true,
 					cacheKeyPrefix: `${os.runId}:elastic-scout`,
 					toolScope: {
 						board: "read-write",
@@ -208,22 +183,20 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 						findings: false,
 						tasks: false,
 						nominate: false,
-						scheduler: recursive ? "auto" : "never",
+						scheduler: "auto",
 						skills: false,
-						canSpawn: recursive,
-						spawnAgents: recursive,
-						spawnTopology: recursive,
+						canSpawn: true,
+						spawnAgents: true,
+						spawnTopology: true,
 					},
 					systemPrompt: [
 						"You are a fast Scout & Architect for an elastic-phase swarm.",
 						"Be FAST (read ONLY the spec doc like SPEC.md / FEATURES.md / TASK.md — the Field Guide already lists the repo layout).",
 						"Identify cross-module invariants/contracts that parallel workers must preserve so merged code won't break, and partition the goal into clean parallel lanes immediately.",
-						recursive
-							? "You also have recursive spawning tools (`spawn_agents` + `await_agents` and `spawn_topology`) if you want to delegate specialized subproblems or nested sub-topologies directly; otherwise return the JSON lane partition for Phase 2 (where each lane lead can also spawn recursively)."
-							: "",
+						"You also have recursive spawning tools (`spawn_agents` + `await_agents` and `spawn_topology`) if you want to delegate specialized subproblems or recursive sub-topologies directly; otherwise return the JSON lane partition for Phase 2 (where each lane lead can also spawn recursively).",
 						"If any shell command or lookup is restricted, DO NOT abort — still return your best JSON partition from the spec/files you read.",
 						'Respond ONLY with JSON: {"lanes":[{"title":"...","description":"...","owned_paths":["..."],"cross_contracts":["..."]}]}',
-					].filter(Boolean).join("\n"),
+					].join("\n"),
 				});
 				try {
 					const scoutPrompt = [
@@ -231,18 +204,13 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 						rubric ? `Rubric: ${rubric}` : "",
 						`Read the spec quickly (at most 2 file reads) and partition into 2 to ${targetPeers} disjoint parallel lanes with explicit cross_contracts (invariants every lane must preserve).`,
 					].filter(Boolean).join("\n\n");
-					const res = await scout.runTurn(scoutPrompt, {
-						signal,
-						...(recursive ? {} : { outputSchema: PARTITION_SCHEMA }),
-					});
-					if (recursive) {
-						os.worktrees.commitWip(scout.workspace, "elastic(scout)");
-					}
+					const res = await scout.runTurn(scoutPrompt, { signal });
+					os.worktrees.commitWip(scout.workspace, "elastic(scout)");
 					const extracted = extractExploreLanes(res.finalText, targetPeers);
-					const scoutCommits = recursive ? collectDescendantBranches() : 0;
+					const scoutCommits = collectDescendantBranches();
 					if (extracted) {
 						lanes = extracted;
-					} else if (recursive && scoutCommits > 0) {
+					} else if (scoutCommits > 0) {
 						lanes = [];
 						scoutHandledDirectly = true;
 					} else {
@@ -275,7 +243,7 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 				os.bus.emit(os.runId, "phase.changed", {
 					from: hasSeatConfigs ? undefined : "elastic-scout",
 					to: "elastic-wide-explore",
-					reason: `Launching ${wideCount} parallel isolated exploration ${recursive ? "recursive lane planners" : "workers"}`,
+					reason: `Launching ${wideCount} parallel isolated exploration recursive lane planners`,
 				});
 
 				const workers = await Promise.all(
@@ -294,50 +262,40 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 								createdBy: "scout",
 							})
 							: undefined;
-						const sharedScope = {
-							board: "read-write" as const,
-							defaultChannel: "swarm",
-							artifacts: true,
-							// When running multiple parallel lanes, individual 1/K branches are partial;
-							// hide report_finding so lanes never pollute findings or waste turns on partial rejections —
-							// Phase 4 integrated trunk assembly owns deliverable verification & nomination.
-							findings: wideCount <= 1 && !hasSeatConfigs,
-							tasks: false,
-							nominate: false,
-							scheduler: "auto" as const,
-							...(recursive ? { subtreeId: laneSubtree, defaultPostVisibility: "global" as const } : {}),
-						};
-						const baseReq = {
+						return os.spawnWorker({
+							role: "planner",
 							handle,
 							taskId: task?.id,
-							...(recursive ? { subtreeId: laneSubtree, depth: baseDepth } : {}),
+							subtreeId: laneSubtree,
+							depth: baseDepth,
+							canSpawn: true,
+							preferInProcess: false,
+							preferFastOrchestrator: false,
 							deniedReadPaths: seatCfg?.deniedReadPaths,
 							cacheKeyPrefix: `${os.runId}:elastic-worker`,
-							systemPrompt: [
-								recursive
-									? "You are a recursive lane lead in the Wide Exploration phase of an elastic swarm."
-									: "You are a focused specialist engineer in the Wide Exploration phase of an elastic swarm.",
-								"Work cleanly in your isolated git worktree, share key contracts/discoveries/blockers on `#swarm` via Swarm Reddit (`board_post` with flair `kind`, `board_react` to endorse helpful peer posts, `board_wait` when waiting for sibling data, `swarm_users` + `dm_send`/`dm_inbox` for private 1:1 questions), preserve all cross-module invariants, verify locally, and exit cleanly.",
-								recursive
-									? "For straightforward lanes, implement directly; for complex or multi-part lanes, you may recursively spawn child `planner`/`worker` agents via `spawn_agents` + `await_agents` or compose any nested sub-topology via `spawn_topology` (all committed branches in your subtree are assembled in Phase 4)."
-									: "",
-							].filter(Boolean).join("\n"),
-						};
-						return recursive
-							? os.spawnWorker({
-								...baseReq,
-								role: "planner",
+							toolScope: {
+								board: "read-write",
+								defaultChannel: "swarm",
+								artifacts: true,
+								// When running multiple parallel lanes, individual 1/K branches are partial;
+								// hide report_finding so lanes never pollute findings or waste turns on partial rejections —
+								// Phase 4 integrated trunk assembly owns deliverable verification & nomination.
+								findings: wideCount <= 1 && !hasSeatConfigs,
+								tasks: false,
+								nominate: false,
+								scheduler: "auto",
+								subtreeId: laneSubtree,
+								defaultPostVisibility: "global",
 								canSpawn: true,
-								preferInProcess: false,
-								preferFastOrchestrator: false,
-								toolScope: { ...sharedScope, canSpawn: true, spawnAgents: true, spawnTopology: true },
-							})
-							: os.spawnWorker({
-								...baseReq,
-								role: "worker",
-								canSpawn: false,
-								toolScope: sharedScope,
-							});
+								spawnAgents: true,
+								spawnTopology: true,
+							},
+							systemPrompt: [
+								"You are a recursive lane lead in the Wide Exploration phase of an elastic swarm.",
+								"Work cleanly in your isolated git worktree, share key contracts/discoveries/blockers on `#swarm` via Swarm Reddit (`board_post` with flair `kind`, `board_react` to endorse helpful peer posts, `board_wait` when waiting for sibling data, `swarm_users` + `dm_send`/`dm_inbox` for private 1:1 questions), preserve all cross-module invariants, verify locally, and exit cleanly.",
+								"For straightforward lanes, implement directly; for complex or multi-part lanes, you may recursively spawn child `planner`/`worker` agents via `spawn_agents` + `await_agents` or launch a recursive sub-topology via `spawn_topology` (all committed branches in your subtree are assembled in Phase 4).",
+							].join("\n"),
+						});
 					}),
 				);
 
@@ -366,9 +324,7 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 										? `Cross-module contracts to preserve:\n${lane.cross_contracts.map((c) => `- ${c}`).join("\n")}`
 										: "",
 									pulse,
-									recursive
-										? "Implement your lane cleanly (or recursively delegate complex subproblems via `spawn_agents` / `spawn_topology` + `await_agents`), coordinate interfaces on the board if needed, run tests, and finish promptly so Phase 4 trunk assembly verifies the integrated codebase."
-										: "Implement your lane cleanly, coordinate interfaces on the board if needed, run tests, and finish promptly so Phase 4 trunk assembly verifies the integrated codebase.",
+									"Implement your lane cleanly (or recursively delegate complex subproblems via `spawn_agents` / `spawn_topology` + `await_agents`), coordinate interfaces on the board if needed, run tests, and finish promptly so Phase 4 trunk assembly verifies the integrated codebase.",
 								].filter(Boolean).join("\n\n");
 
 							const res = await worker.runTurn(prompt, { signal });
@@ -425,9 +381,7 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 				}
 			}
 
-			if (recursive) {
-				collectDescendantBranches();
-			}
+			collectDescendantBranches();
 
 			if (enableDreaming && !signal.aborted) {
 				os.bus.emit(os.runId, "phase.changed", {
@@ -552,7 +506,11 @@ export function elasticPhaseTopology(opts: ElasticPhaseOptions = {}): TopologyPl
 				}
 			}
 
-			const best = os.trust.bestVerifiedFinding(os.runId);
+			const rawBest = os.trust.bestVerifiedFinding(os.runId);
+			const best =
+				rawBest && (baseDepth === 0 || !preExistingAgentIds.has(rawBest.finding.authorAgentId))
+					? rawBest
+					: undefined;
 			const status = signal.aborted ? "stopped" : best || mergedCount > 0 ? "done" : "failed";
 			const summary = `Elastic-Phase (wide=${wideCount}, merged=${mergedCount}, conflicts=${resolvedConflicts}/${conflictCount}, trunkAccepted=${trunkAccepted}).`;
 			if (best) {

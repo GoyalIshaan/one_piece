@@ -369,14 +369,14 @@ const VALID_DELEGATES = new Set<AdaptiveDelegateName>([
 	"hierarchy",
 ]);
 
-/** Strictly neutral, structure-only descriptions (zero task-domain biasing!). All delegates run recursively under adaptive. */
+/** Strictly neutral, structure-only descriptions (zero task-domain biasing!). All delegates run recursively under adaptive (recursing via `adaptive` sub-topologies). */
 export const NEUTRAL_TOPOLOGY_CRITERIA = {
-	"elastic-phase": "Four-stage recursive width schedule: 1 recursive scout partitions work into lanes -> K parallel recursive lane leads execute or spawn child agents/sub-topologies -> context reset/consolidation -> 1 integrator merges branches and repairs.",
-	evolution: "Asynchronous Director-led recursive genetic search over a shared verified git archive: optional serial Phase-0 2-tier Roofline analysis -> seeds distinct parallel families -> supports recursive child family directors/sub-topologies, pruning, and code-level branch crossover/merging.",
-	"recursive-planners": "Dynamic two-role Planner/Worker tree: root planner recursively spawns child planners, leaf workers, and nested sub-topologies over shared board channels, assembling committed branches at closeout.",
-	"substrate-peers": "Symmetric communicating recursive peer leads in isolated worktrees coordinating directly over a shared message board (each able to spawn child agents/sub-topologies), followed by mechanical trunk assembly.",
-	"pull-refinery": "Upfront recursive dependency-DAG task queue with atomic ticket leasing by parallel recursive ticket leads (able to spawn child agents/sub-topologies) and a serialized one-by-one merge refinery.",
-	hierarchy: "Recursive planner decomposes work into subtasks (able to spawn child agents/sub-topologies), parallel leaf workers execute, and a single integrator synthesizes results.",
+	"elastic-phase": "Four-stage recursive width schedule: 1 recursive scout partitions work into lanes -> K parallel recursive lane leads execute or spawn child agents/adaptive sub-topologies -> context reset/consolidation -> 1 integrator merges branches and repairs.",
+	evolution: "Asynchronous Director-led recursive genetic search over a shared verified git archive: optional serial Phase-0 2-tier Roofline analysis -> seeds distinct parallel families -> supports recursive adaptive sub-topologies, pruning, and code-level branch crossover/merging.",
+	"recursive-planners": "Dynamic two-role Planner/Worker tree: root planner recursively spawns child planners, leaf workers, and recursive adaptive sub-topologies over shared board channels, assembling committed branches at closeout.",
+	"substrate-peers": "Symmetric communicating recursive peer leads in isolated worktrees coordinating directly over a shared message board (each able to spawn child agents/adaptive sub-topologies), followed by mechanical trunk assembly.",
+	"pull-refinery": "Upfront recursive dependency-DAG task queue with atomic ticket leasing by parallel recursive ticket leads (able to spawn child agents/adaptive sub-topologies) and a serialized one-by-one merge refinery.",
+	hierarchy: "Recursive planner decomposes work into subtasks, parallel recursive subtask leads execute (each able to spawn child agents/adaptive sub-topologies), and a single integrator synthesizes results.",
 } as const;
 
 /**
@@ -579,14 +579,11 @@ async function runDelegateTopology(
 				rounds: opts.seatConfigs?.length ? 1 : 2,
 				seatConfigs: opts.seatConfigs,
 				enableSemanticRepair: opts.enableSemanticRepair,
-				allowPeerSpawning: true,
-				recursive: true,
 			}).run(os, input);
 		case "pull-refinery":
 			return pullRefineryTopology({
 				concurrency: scaledWidth,
 				enableSemanticRepair: opts.enableSemanticRepair,
-				recursive: true,
 			}).run(os, input);
 		case "elastic-phase": {
 			const elasticOpts: ElasticPhaseOptions = {
@@ -595,14 +592,12 @@ async function runDelegateTopology(
 				seatConfigs: opts.seatConfigs,
 				enableDreaming: opts.enableDreaming,
 				enableSemanticRepair: opts.enableSemanticRepair,
-				recursive: true,
 			};
 			return elasticPhaseTopology(elasticOpts).run(os, input);
 		}
 		case "hierarchy":
 			return hierarchyTopology({
 				maxWorkers: scaledWidth,
-				recursive: true,
 			}).run(os, input);
 		default:
 			return assertNever(delegate, "Unhandled AdaptiveDelegateName");
@@ -632,10 +627,13 @@ export function adaptiveTopology(opts: AdaptiveTopologyOptions = {}): TopologyPl
 				signal,
 			});
 
-			if (opts.enableFieldGuideOverride !== undefined) {
-				os.setFieldGuideEnabled?.(opts.enableFieldGuideOverride);
-			} else if (plan.enableWave1FieldGuide !== undefined) {
-				os.setFieldGuideEnabled?.(plan.enableWave1FieldGuide);
+			const isRootAdaptive = (os.depth ?? 0) === 0;
+			if (isRootAdaptive) {
+				if (opts.enableFieldGuideOverride !== undefined) {
+					os.setFieldGuideEnabled?.(opts.enableFieldGuideOverride);
+				} else if (plan.enableWave1FieldGuide !== undefined) {
+					os.setFieldGuideEnabled?.(plan.enableWave1FieldGuide);
+				}
 			}
 
 			os.bus.emit(os.runId, "phase.changed", {
@@ -643,7 +641,7 @@ export function adaptiveTopology(opts: AdaptiveTopologyOptions = {}): TopologyPl
 				reason: `[${plan.source}/${plan.regime}] ${plan.reason}`,
 			});
 
-			const allowMorph = (opts.enableMidRunMorph ?? true) && Boolean(os.decisionClient) && !hasSeatConfigs;
+			const allowMorph = (opts.enableMidRunMorph ?? isRootAdaptive) && Boolean(os.decisionClient) && !hasSeatConfigs;
 			const minConf = opts.minDecisionConfidence ?? 0.55;
 			const firstAbort = new AbortController();
 			const firstSignal = AbortSignal.any([signal, firstAbort.signal]);

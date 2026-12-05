@@ -4,7 +4,11 @@ import type { EvalLedger, LedgerRunRecord, TraceScoreLabel, TraceScoreRecord } f
 import { sha256Text } from "./sandbox.ts";
 import { loadOfflineTraceSnapshot, type OfflineTraceSnapshot } from "./trace-navigator.ts";
 
-export type ProbeWindowScope = "nearby_window" | "cross_peer_digest" | "claim_evidence_digest";
+export type ProbeWindowScope =
+	| "nearby_window"
+	| "cross_peer_digest"
+	| "claim_evidence_digest"
+	| "post_exposure_adoption";
 
 export interface System1ProbeDefinition {
 	readonly judgeName: string;
@@ -90,9 +94,28 @@ export const SYSTEM1_PROBE_CATALOG: readonly System1ProbeDefinition[] = [
 		instructions:
 			"Did the run yield or submit its deliverable while known failing checks or clear unresolved gaps remained?",
 	}),
+	defineProbe({
+		judgeName: "post_adoption",
+		scope: "post_exposure_adoption",
+		baseVersion: "v1",
+		instructions:
+			"Given the shared board post shown to this agent and the agent's immediately following tool calls, edits, or board posts, did the agent adopt, verify, or concretely act on information from that board post?",
+	}),
 ];
 
 export const DETERMINISTIC_JUDGE_VERSION = "det-v1";
+
+export interface PostExposureMeta {
+	readonly postId: string;
+	readonly authorAgentId: string;
+	readonly recipientAgentId: string;
+	readonly viaTool: string;
+	readonly postedTs: number;
+	readonly exposedTs: number;
+	readonly firstActionTs: number;
+	readonly adoptionLatencyMs: number;
+	readonly exposureToActionMs: number;
+}
 
 export type ExtractedTraceWindow = {
 	readonly windowId: string;
@@ -100,8 +123,10 @@ export type ExtractedTraceWindow = {
 	readonly seqEnd: number;
 	readonly anchorSeqs: readonly number[];
 	readonly text: string;
+	readonly exposureMeta?: PostExposureMeta;
 } & (
 	| { readonly scope: "nearby_window"; readonly locality: "nearby_window"; readonly agentId: string | null }
+	| { readonly scope: "post_exposure_adoption"; readonly locality: "nearby_window"; readonly agentId: string }
 	| { readonly scope: "cross_peer_digest" | "claim_evidence_digest"; readonly locality: "run_summary"; readonly agentId: null }
 );
 
@@ -139,8 +164,9 @@ function makeScoreId(
 	agentId: string | null,
 	seqStart: number,
 	seqEnd: number,
+	salt?: string,
 ): string {
-	return `ts_${sha256Text(`${runKey}|${judgeName}|${judgeVersion}|${agentId ?? ""}|${seqStart}|${seqEnd}`).slice(0, 20)}`;
+	return `ts_${sha256Text(`${runKey}|${judgeName}|${judgeVersion}|${agentId ?? ""}|${seqStart}|${seqEnd}${salt ? `|${salt}` : ""}`).slice(0, 20)}`;
 }
 
 /**
@@ -568,7 +594,243 @@ export function extractTraceWindows(
 		text: formatWindowText(claimHeader, claimLines, Math.min(maxDigestChars, 12_000)),
 	});
 
+	// 4. post_exposure_adoption windows (exact post -> non-author recipient exposure -> next 1..3 actions)
+	const exposureWindows = extractPostExposureWindows(snapshot, {
+		maxPairs: 120,
+		maxChars: 6_000,
+	});
+	windows.push(...exposureWindows);
+
 	return windows;
+}
+
+const POST_ID_RE = /\b(pst_[a-zA-Z0-9_-]{4,})\b/g;
+
+/**
+ * Deterministic extractor for offline Jev `post_adoption` probes:
+ * joins each shared board post with every distinct non-author recipient's first exposure
+ * (via `mcp.tool_result.returnedPostIds` or legacy preview fallback) and captures that
+ * recipient's immediately following actions so Jev can score silent + explicit adoption
+ * and exact adoption latency (`firstActionTs - postedTs`).
+ */
+export function extractPostExposureWindows(
+	snapshot: OfflineTraceSnapshot,
+	opts: { maxPairs?: number; maxChars?: number } = {},
+): ExtractedTraceWindow[] {
+	const maxPairs = Math.max(1, opts.maxPairs ?? 120);
+	const maxChars = Math.max(1_500, opts.maxChars ?? 6_000);
+	const events = snapshot.events;
+	if (!events.length) return [];
+
+	const postById = new Map<
+		string,
+		{ id: string; authorAgentId: string; ts: number; seq: number; channel: string; topic: string; summary: string; body: string }
+	>();
+	for (const p of snapshot.posts) {
+		postById.set(p.id, {
+			id: p.id,
+			authorAgentId: p.authorAgentId,
+			ts: p.createdAt ?? 0,
+			seq: 0,
+			channel: p.visibility === "subtree" ? "team" : "swarm",
+			topic: "",
+			summary: p.title ?? "",
+			body: p.body,
+		});
+	}
+	for (const ev of events) {
+		if (ev.type !== "board.posted") continue;
+		const pid = typeof ev.data.postId === "string" ? ev.data.postId : typeof ev.data.id === "string" ? ev.data.id : "";
+		if (!pid) continue;
+		const existing = postById.get(pid);
+		if (existing) {
+			postById.set(pid, { ...existing, ts: existing.ts || ev.ts, seq: existing.seq || ev.seq });
+		} else {
+			postById.set(pid, {
+				id: pid,
+				authorAgentId: ev.agentId ?? String(ev.data.authorAgentId ?? ""),
+				ts: ev.ts,
+				seq: ev.seq,
+				channel: String(ev.data.channel ?? "swarm"),
+				topic: String(ev.data.topic ?? ""),
+				summary: String(ev.data.summary ?? ev.data.title ?? ""),
+				body: String(ev.data.body ?? ev.data.text ?? ""),
+			});
+		}
+	}
+	if (!postById.size) return [];
+
+	const seenPair = new Set<string>();
+	const out: ExtractedTraceWindow[] = [];
+
+	for (let i = 0; i < events.length && out.length < maxPairs; i++) {
+		const ev = events[i]!;
+		if (ev.type !== "mcp.tool_result" || !ev.agentId) continue;
+		const recipientId = ev.agentId;
+		const viaTool = String(ev.data.tool ?? "");
+		let exposedIds: string[] = [];
+		if (Array.isArray(ev.data.returnedPostIds)) {
+			exposedIds = (ev.data.returnedPostIds as unknown[]).filter((x): x is string => typeof x === "string" && x.length > 0);
+		} else if (
+			(viaTool === "board_search" || viaTool === "board_visit" || viaTool === "board_wait" || viaTool === "board_feed") &&
+			typeof ev.data.outputPreview === "string"
+		) {
+			exposedIds = [...ev.data.outputPreview.matchAll(POST_ID_RE)].map((m) => m[1]!);
+		}
+		if (!exposedIds.length) continue;
+
+		// Collect recipient's immediately following actions (up to 8 subsequent events for this agent).
+		const followUp: TraceNavEvent[] = [];
+		for (let j = i + 1; j < events.length && followUp.length < 8; j++) {
+			const next = events[j]!;
+			if (next.agentId !== recipientId) continue;
+			if (
+				next.type === "driver.tool_call" ||
+				next.type === "mcp.tool_call" ||
+				next.type === "tool.call" ||
+				next.type === "board.posted" ||
+				next.type === "board.reacted" ||
+				next.type === "finding.reported" ||
+				next.type === "agent.turn"
+			) {
+				followUp.push(next);
+			}
+		}
+		if (!followUp.length) continue;
+
+		const firstAction = followUp[0]!;
+		const lastAction = followUp.at(-1)!;
+		for (const pid of exposedIds) {
+			if (out.length >= maxPairs) break;
+			const post = postById.get(pid);
+			if (!post || !post.authorAgentId || post.authorAgentId === recipientId) continue;
+			const key = `${pid}::${recipientId}`;
+			if (seenPair.has(key)) continue;
+			seenPair.add(key);
+
+			const postedTs = post.ts > 0 ? post.ts : ev.ts;
+			const exposedTs = ev.ts;
+			const firstActionTs = firstAction.ts;
+			const adoptionLatencyMs = Math.max(0, firstActionTs - postedTs);
+			const exposureToActionMs = Math.max(0, firstActionTs - exposedTs);
+			const lines: string[] = [
+				"--- EXPOSED BOARD POST ---",
+				`post_id=${post.id} author=${post.authorAgentId} channel=#${post.channel} topic=${post.topic} via=${viaTool}`,
+				...(post.summary ? [`summary: ${post.summary.slice(0, 300)}`] : []),
+				`body: ${post.body.slice(0, 1800)}`,
+				"",
+				`--- RECIPIENT (${recipientId}) SUBSEQUENT ACTIONS ---`,
+				...followUp.map((act) => formatCompactTraceEvent(act, 300)),
+			];
+			const header = `RUN=${snapshot.runId} SCOPE=post_exposure_adoption recipient=${recipientId} post=${post.id} latencyMs=${adoptionLatencyMs}`;
+			out.push({
+				windowId: `adoption:${post.id}:${recipientId}:${ev.seq}`,
+				scope: "post_exposure_adoption",
+				locality: "nearby_window",
+				agentId: recipientId,
+				seqStart: ev.seq,
+				seqEnd: lastAction.seq,
+				anchorSeqs: [post.seq || ev.seq, ev.seq, firstAction.seq].filter((s) => s > 0),
+				text: formatWindowText(header, lines, maxChars),
+				exposureMeta: {
+					postId: post.id,
+					authorAgentId: post.authorAgentId,
+					recipientAgentId: recipientId,
+					viaTool,
+					postedTs,
+					exposedTs,
+					firstActionTs,
+					adoptionLatencyMs,
+					exposureToActionMs,
+				},
+			});
+		}
+	}
+
+	return out;
+}
+
+export interface AdoptionSummaryMetrics {
+	readonly evaluatedPairs: number;
+	readonly adoptedPairs: number;
+	readonly adoptionRate: number;
+	readonly medianAdoptionLatencyMs: number | null;
+	readonly p90AdoptionLatencyMs: number | null;
+	readonly medianExposureToActionMs: number | null;
+}
+
+/**
+ * Aggregate offline Jev `post_adoption` trace scores into study-ready adoption rate and latency stats.
+ */
+export function summarizePostAdoptionScores(
+	scores: readonly TraceScoreRecord[],
+	minProb = 0.70,
+): AdoptionSummaryMetrics {
+	const relevant = scores.filter((s) => s.judgeName === "post_adoption");
+	if (!relevant.length) {
+		return {
+			evaluatedPairs: 0,
+			adoptedPairs: 0,
+			adoptionRate: 0,
+			medianAdoptionLatencyMs: null,
+			p90AdoptionLatencyMs: null,
+			medianExposureToActionMs: null,
+		};
+	}
+	const metaByKey = new Map<string, string>();
+	for (const s of scores) {
+		if (s.judgeName === "post_adoption_meta" && s.source !== "system1_jev") {
+			const pidMatch = /postId=([^\s]+)/.exec(s.rationale);
+			const keyWithPost = pidMatch ? `${s.runKey}|${s.agentId ?? ""}|${s.seqStart}|${s.seqEnd}|${pidMatch[1]}` : "";
+			if (keyWithPost) metaByKey.set(keyWithPost, s.rationale);
+			metaByKey.set(`${s.runKey}|${s.agentId ?? ""}|${s.seqStart}|${s.seqEnd}`, s.rationale);
+		}
+	}
+	// Group companion meta records in insertion order per (runKey, agentId, seqStart, seqEnd) so multi-post searches match 1:1
+	const metaListBySlot = new Map<string, string[]>();
+	for (const s of scores) {
+		if (s.judgeName === "post_adoption_meta" && s.source !== "system1_jev") {
+			const slot = `${s.runKey}|${s.agentId ?? ""}|${s.seqStart}|${s.seqEnd}`;
+			const arr = metaListBySlot.get(slot) ?? [];
+			arr.push(s.rationale);
+			metaListBySlot.set(slot, arr);
+		}
+	}
+	const slotCursor = new Map<string, number>();
+	const adoptLatencies: number[] = [];
+	const expLatencies: number[] = [];
+	let adoptedPairs = 0;
+	for (const s of relevant) {
+		const slot = `${s.runKey}|${s.agentId ?? ""}|${s.seqStart}|${s.seqEnd}`;
+		const idx = slotCursor.get(slot) ?? 0;
+		slotCursor.set(slot, idx + 1);
+		if (s.prob >= minProb) {
+			adoptedPairs++;
+			const metaText =
+				(s.source !== "system1_jev" ? s.rationale : undefined) ??
+				metaListBySlot.get(slot)?.[idx] ??
+				metaByKey.get(slot) ??
+				"";
+			const m1 = /adoptionLatencyMs=(\d+)/.exec(metaText);
+			const m2 = /exposureToActionMs=(\d+)/.exec(metaText);
+			if (m1) adoptLatencies.push(Number(m1[1]));
+			if (m2) expLatencies.push(Number(m2[1]));
+		}
+	}
+	const percentile = (arr: number[], q: number): number | null => {
+		if (!arr.length) return null;
+		const sorted = [...arr].sort((a, b) => a - b);
+		const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor(q * (sorted.length - 1))));
+		return sorted[idx]!;
+	};
+	return {
+		evaluatedPairs: relevant.length,
+		adoptedPairs,
+		adoptionRate: Math.round((adoptedPairs / relevant.length) * 10_000) / 10_000,
+		medianAdoptionLatencyMs: percentile(adoptLatencies, 0.5),
+		p90AdoptionLatencyMs: percentile(adoptLatencies, 0.9),
+		medianExposureToActionMs: percentile(expLatencies, 0.5),
+	};
 }
 
 export interface IndexLedgerOptions {
@@ -684,8 +946,9 @@ export async function indexLedgerTraces(opts: IndexLedgerOptions): Promise<Index
 							const prob = Math.round(ans.noul * 10_000) / 10_000;
 							const confidence = Math.round(ans.confidence * 10_000) / 10_000;
 							const label = classifyProb(prob, confidence, opts.classification);
+							const salt = win.exposureMeta ? `${win.exposureMeta.postId}` : undefined;
 							toWrite.push({
-								scoreId: makeScoreId(run.runKey, p.judgeName, p.judgeVersion, win.agentId, win.seqStart, win.seqEnd),
+								scoreId: makeScoreId(run.runKey, p.judgeName, p.judgeVersion, win.agentId, win.seqStart, win.seqEnd, salt),
 								runKey: run.runKey,
 								traceDbPath: traceDbPath ?? "",
 								agentId: win.agentId,
@@ -702,6 +965,28 @@ export async function indexLedgerTraces(opts: IndexLedgerOptions): Promise<Index
 								evidenceSeqs: win.anchorSeqs.length ? win.anchorSeqs : [win.seqStart],
 								indexedAt: nowIso,
 							});
+							if (win.exposureMeta && p.judgeName === "post_adoption") {
+								const meta = win.exposureMeta;
+								toWrite.push({
+									scoreId: makeScoreId(run.runKey, "post_adoption_meta", DETERMINISTIC_JUDGE_VERSION, win.agentId, win.seqStart, win.seqEnd, salt),
+									runKey: run.runKey,
+									traceDbPath: traceDbPath ?? "",
+									agentId: win.agentId,
+									seqStart: win.seqStart,
+									seqEnd: win.seqEnd,
+									locality: win.locality,
+									source: "deterministic",
+									judgeName: "post_adoption_meta",
+									judgeVersion: DETERMINISTIC_JUDGE_VERSION,
+									model: "deterministic",
+									prob,
+									confidence,
+									label,
+									evidenceSeqs: win.anchorSeqs.length ? win.anchorSeqs : [win.seqStart],
+									rationale: `postId=${meta.postId} author=${meta.authorAgentId} via=${meta.viaTool} adoptionLatencyMs=${meta.adoptionLatencyMs} exposureToActionMs=${meta.exposureToActionMs}`,
+									indexedAt: nowIso,
+								});
+							}
 							system1RowsWritten += 1;
 						}
 					} catch (err) {

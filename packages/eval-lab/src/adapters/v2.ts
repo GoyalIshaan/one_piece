@@ -31,6 +31,10 @@ export interface V2AdapterOptions {
 	reservePct?: number;
 	/** Optional System-1 calibrated Decision Model client (e.g., TypeSafe Jev). */
 	decisionClient?: DecisionModelClient;
+	/** Optional default DM exposure policy for runs using this adapter (overridden by `spec.dmsMode`). */
+	dmsMode?: "none" | "read-write";
+	/** Optional per-role reasoning effort defaults (merged with `spec.effortPolicyByRole`). */
+	effortPolicyByRole?: Partial<Record<string, ReasoningEffort>>;
 	/** Optional overrides passed to `createTopology(name, options)`. */
 	topologyOptions?: Record<string, unknown>;
 }
@@ -127,6 +131,17 @@ export function createV2Adapter(options: V2AdapterOptions): HarnessAdapter {
 					enableFieldGuide: options.enableFieldGuide ?? true,
 					decisionClient: options.decisionClient,
 					controlMode: "eval",
+					dmsMode: spec.dmsMode ?? options.dmsMode,
+					effortPolicyByRole: (() => {
+						const merged: Record<string, ReasoningEffort> = {};
+						for (const [role, eff] of Object.entries(options.effortPolicyByRole ?? {})) {
+							if (eff) merged[role] = eff;
+						}
+						for (const [role, eff] of Object.entries(spec.effortPolicyByRole ?? {})) {
+							if (eff) merged[role] = eff as ReasoningEffort;
+						}
+						return Object.keys(merged).length ? (merged as Partial<Record<import("@one-piece/core").Role, ReasoningEffort>>) : undefined;
+					})(),
 					networkOffWorkers: true,
 					allowDockerSocket: spec.allowDockerSocket ?? false,
 					rawConfig: {
@@ -335,7 +350,52 @@ export interface EvalRunRouterConfig {
 		concurrency_mode?: "physics" | "fixed";
 		roles?: Record<string, string[]>;
 	};
+	effort_policy?: {
+		default_by_role?: Record<string, ReasoningEffort>;
+		escalate_on_stall_or_retry?: Record<string, ReasoningEffort>;
+		clamp_to_model_supported?: boolean;
+		allow_director_per_spawn_override?: boolean;
+		allow_planner_per_spawn_override?: boolean;
+	};
 	models: RunConfigModelEntry[];
+}
+
+const VALID_EFFORTS = new Set<ReasoningEffort>(["low", "medium", "high", "xhigh", "max"]);
+
+export function parseEffortOverrideMap(raw?: string): Partial<Record<string, ReasoningEffort>> {
+	if (!raw?.trim()) return {};
+	const out: Partial<Record<string, ReasoningEffort>> = {};
+	for (const part of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
+		const eq = part.indexOf("=");
+		if (eq <= 0) continue;
+		const role = part.slice(0, eq).trim().toLowerCase();
+		const eff = part.slice(eq + 1).trim().toLowerCase() as ReasoningEffort;
+		if (role && VALID_EFFORTS.has(eff)) out[role] = eff;
+	}
+	return out;
+}
+
+export function extractEffortPolicyFromRunConfig(
+	configPathOrObj: string | EvalRunRouterConfig | undefined,
+	opts: { globalEffort?: ReasoningEffort; byRoleOverride?: Partial<Record<string, ReasoningEffort>> } = {},
+): Partial<Record<string, ReasoningEffort>> | undefined {
+	const parsed: EvalRunRouterConfig | undefined =
+		typeof configPathOrObj === "string"
+			? (JSON.parse(readFileSync(configPathOrObj, "utf8")) as EvalRunRouterConfig)
+			: configPathOrObj;
+	const merged: Partial<Record<string, ReasoningEffort>> = {};
+	for (const [role, eff] of Object.entries(parsed?.effort_policy?.default_by_role ?? {})) {
+		if (VALID_EFFORTS.has(eff)) merged[role.toLowerCase()] = eff;
+	}
+	if (opts.globalEffort && VALID_EFFORTS.has(opts.globalEffort)) {
+		for (const role of ["root", "planner", "worker", "explorer", "integrator", "reviewer"]) {
+			merged[role] = opts.globalEffort;
+		}
+	}
+	for (const [role, eff] of Object.entries(opts.byRoleOverride ?? {})) {
+		if (eff && VALID_EFFORTS.has(eff)) merged[role.toLowerCase()] = eff;
+	}
+	return Object.keys(merged).length ? merged : undefined;
 }
 
 /**
@@ -344,7 +404,7 @@ export interface EvalRunRouterConfig {
  */
 export function createRouterFromRunConfig(
 	configPathOrObj: string | EvalRunRouterConfig,
-	opts: { concurrencyMode?: "physics" | "fixed" } = {},
+	opts: { concurrencyMode?: "physics" | "fixed"; globalEffort?: ReasoningEffort } = {},
 ): DriverQuotaRouter {
 	const parsed: EvalRunRouterConfig = typeof configPathOrObj === "string"
 		? (JSON.parse(readFileSync(configPathOrObj, "utf8")) as EvalRunRouterConfig)
@@ -352,6 +412,7 @@ export function createRouterFromRunConfig(
 	if (!Array.isArray(parsed.models) || parsed.models.length === 0) {
 		throw new Error("Router config must define a non-empty `models` array");
 	}
+	const effortOverride = opts.globalEffort && VALID_EFFORTS.has(opts.globalEffort) ? opts.globalEffort : undefined;
 	const configs: DriverConfig[] = parsed.models.map((m) => ({
 		id: m.id,
 		kind: m.driver,
@@ -359,8 +420,8 @@ export function createRouterFromRunConfig(
 		...(m.model ? { model: m.model } : {}),
 		...(m.model_prefix ? { modelPrefix: m.model_prefix } : {}),
 		...(m.orchestrator_model ? { orchestratorModel: m.orchestrator_model } : {}),
-		...(m.default_effort ? { effort: m.default_effort } : {}),
-		...(m.orchestrator_effort ? { orchestratorEffort: m.orchestrator_effort } : {}),
+		...((effortOverride ?? m.default_effort) ? { effort: effortOverride ?? m.default_effort } : {}),
+		...((effortOverride ?? m.orchestrator_effort) ? { orchestratorEffort: effortOverride ?? m.orchestrator_effort } : {}),
 		...(m.supported_efforts?.length ? { supportedEfforts: m.supported_efforts } : {}),
 		maxConcurrent: m.max_concurrent ?? 2,
 		subscriptionMode: m.subscription_mode ?? true,

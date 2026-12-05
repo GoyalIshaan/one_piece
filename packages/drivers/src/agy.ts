@@ -196,7 +196,7 @@ export class AgyAcpDriver implements WorkerDriver {
 
 	async spawn(spec: WorkerSpawnSpec): Promise<WorkerSession> {
 		const binary = this.config.binary ?? "agy";
-		const env = buildCliEnv([]);
+		const env = buildCliEnv([], { ONE_PIECE_RUN_ID: spec.runId });
 		const args = [
 			"acp",
 			"--stdio",
@@ -319,6 +319,7 @@ export class AgyAcpDriver implements WorkerDriver {
 					const used = Number(update.used ?? 0) || 0;
 					if (used > 0 && sessionState.kind === "running") {
 						sessionState.streamedTotalTokens += used;
+						spec.onActivity?.({ type: "api_usage", inputTokens: used, totalTokens: used });
 					}
 					spec.onActivity?.({ type: "heartbeat", kind: "usage" });
 				} else if (update?.sessionUpdate === "agent_thought_chunk") {

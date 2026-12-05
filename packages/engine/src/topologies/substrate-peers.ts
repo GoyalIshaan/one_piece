@@ -13,10 +13,6 @@ export interface SubstratePeersOptions {
 	seatConfigs?: readonly SubstrateSeatConfig[];
 	/** Automatically run a 1-turn semantic repair integrator if assembled trunk fails verification (default true). */
 	enableSemanticRepair?: boolean;
-	/** Allow peers to act as Planner-capable peers that can dynamically spawn child Planners/Workers (default false for classic flat peers). */
-	allowPeerSpawning?: boolean;
-	/** Alias for `allowPeerSpawning` for uniform recursive option across topologies (always enabled under `adaptive`). */
-	recursive?: boolean;
 }
 
 /**
@@ -41,7 +37,6 @@ export function substratePeersTopology(opts: SubstratePeersOptions = {}): Topolo
 			os.bus.emit(os.runId, "phase.changed", { to: "peer-explore", reason: `Launching ${peerCount} peers over Swarm Reddit #swarm substrate` });
 
 			const isSharded = Boolean(opts.seatConfigs && opts.seatConfigs.length > 0);
-			const peerSpawning = Boolean(opts.allowPeerSpawning || opts.recursive);
 			const preExistingAgentIds = new Set(os.store.list("agents", { runId: os.runId }).map((a) => a.id));
 			const baseDepth = os.depth ?? 0;
 			const peerSubtrees: Array<{ laneIdx: number; subtreeId: string }> = [];
@@ -50,18 +45,35 @@ export function substratePeersTopology(opts: SubstratePeersOptions = {}): Topolo
 					const seatCfg = opts.seatConfigs?.[idx];
 					const peerHandle = seatCfg?.handle ?? `peer-${idx + 1}`;
 					const peerSubtree = os.subtreeId ? `${os.subtreeId}/${peerHandle}` : peerHandle;
-					if (peerSpawning) peerSubtrees.push({ laneIdx: idx, subtreeId: peerSubtree });
-					const baseReq = {
+					peerSubtrees.push({ laneIdx: idx, subtreeId: peerSubtree });
+					return os.spawnWorker({
+						role: "planner",
 						handle: peerHandle,
-						// Strictly flat #swarm board when peerSpawning is false (zero artificial per-peer subtree hierarchy!)
-						...(peerSpawning ? { subtreeId: peerSubtree } : {}),
+						subtreeId: peerSubtree,
 						depth: baseDepth,
+						canSpawn: true,
+						preferInProcess: false,
+						preferFastOrchestrator: false,
 						deniedReadPaths: seatCfg?.deniedReadPaths,
 						cacheKeyPrefix: `${os.runId}:substrate-peer`,
+						toolScope: {
+							board: "read-write",
+							defaultChannel: "swarm",
+							artifacts: true,
+							// On privately sharded tasks, a single 1/N seat cannot satisfy the full N-seat verifier;
+							// hide report_finding so peers don't waste turns retrying partial rejections before trunk assembly.
+							findings: !isSharded,
+							tasks: false,
+							nominate: false,
+							scheduler: "auto",
+							subtreeId: peerSubtree,
+							defaultPostVisibility: "global",
+							canSpawn: true,
+							spawnAgents: true,
+							spawnTopology: true,
+						},
 						systemPrompt: [
-							peerSpawning
-								? "You are a recursive peer lead in a substrate swarm working in an isolated git worktree."
-								: "You are a peer engineer in a flat substrate swarm working in an isolated git worktree.",
+							"You are a recursive peer lead in a substrate swarm working in an isolated git worktree.",
 							"Coordinate cleanly with peers via Swarm Reddit (`#swarm` message board, Users directory, and private DMs):",
 							"- `board_post(text, title?, kind?, channel?, topic?, reply_to?, quote_post_id?, references?)` to publish results with flair (`discovery`, `hypothesis`, `blocker`, `dead_end`, `question`, `update`), reply in a thread, or quote/build on a peer's post.",
 							"- `board_react(post_id, reaction)` to endorse (`useful`, `confirm`) or flag (`dispute`) a peer post without thread clutter.",
@@ -70,42 +82,12 @@ export function substratePeersTopology(opts: SubstratePeersOptions = {}): Topolo
 							"- `board_wait(channel?, topic?, kind?, after?, min_posts?, timeout_seconds?)` to wait reactively (up to 25s, zero polling) for peers to publish.",
 							"- `board_visit(post_id)` to read full untruncated posts, reactions, and replies.",
 							"- `swarm_users()` to see active teammates and their `@handles`, and `dm_send`/`dm_inbox` for private 1:1 messages away from `#swarm`.",
-							peerSpawning
-								? "For complex subproblems, you may also recursively spawn child `planner`/`worker` agents via `spawn_agents` + `await_agents` or compose any nested sub-topology via `spawn_topology` (all committed branches in your subtree are assembled onto trunk at closeout)."
-								: "",
+							"For complex subproblems, you may also recursively spawn child `planner`/`worker` agents via `spawn_agents` + `await_agents` or launch a recursive sub-topology via `spawn_topology` (all committed branches in your subtree are assembled onto trunk at closeout).",
 							isSharded
 								? "Quote or reply to useful peer post IDs via `quote_post_id` / `reply_to`, write ONLY your seat deliverable cleanly, and exit once verified — trunk assembly verifies the combined N-seat output."
 								: "Quote or reply to useful peer post IDs via `quote_post_id` / `reply_to`, avoid overwriting peers' files unnecessarily, and call `report_finding` when your worktree has a verified deliverable.",
-						].filter(Boolean).join("\n"),
-					};
-					const sharedScope = {
-						board: "read-write" as const,
-						defaultChannel: "swarm",
-						artifacts: true,
-						// On privately sharded tasks, a single 1/N seat cannot satisfy the full N-seat verifier;
-						// hide report_finding so peers don't waste turns retrying partial rejections before trunk assembly.
-						findings: !isSharded,
-						tasks: false,
-						nominate: false,
-						scheduler: "auto" as const,
-						...(peerSpawning ? { subtreeId: peerSubtree } : {}),
-						defaultPostVisibility: "global" as const,
-					};
-					return peerSpawning
-						? os.spawnWorker({
-							...baseReq,
-							role: "planner",
-							canSpawn: true,
-							preferInProcess: false,
-							preferFastOrchestrator: false,
-							toolScope: { ...sharedScope, canSpawn: true, spawnAgents: true, spawnTopology: true },
-						})
-						: os.spawnWorker({
-							...baseReq,
-							role: "worker",
-							canSpawn: false,
-							toolScope: { ...sharedScope, canSpawn: false, spawnAgents: false, spawnTopology: false },
-						});
+						].join("\n"),
+					});
 				}),
 			);
 
@@ -199,33 +181,31 @@ export function substratePeersTopology(opts: SubstratePeersOptions = {}): Topolo
 						accepted,
 					});
 				}
-				if (peerSpawning) {
-					for (const ag of os.store.list("agents", { runId: os.runId })) {
-						if (preExistingAgentIds.has(ag.id) || !ag.branch || seenBranches.has(ag.branch)) continue;
-						if (ag.role === "integrator" || ag.role === "reviewer" || ag.role === "explorer") continue;
-						const matched = ag.subtreeId
-							? peerSubtrees.find((ps) => ag.subtreeId === ps.subtreeId || ag.subtreeId!.startsWith(`${ps.subtreeId}/`))
-							: undefined;
-						if (!matched) continue;
-						const headSha = ag.workspace ? os.worktrees.headSha(ag.workspace) : undefined;
-						const hasDiff = headSha
-							? headSha !== os.worktrees.baseSha
-							: Boolean(os.worktrees.diffRefs?.(os.worktrees.baseSha, ag.branch, { maxChars: 64 }).trim());
-						if (!hasDiff) continue;
-						seenBranches.add(ag.branch);
-						const agFindings = findings.filter((f) => f.authorAgentId === ag.id);
-						const bestScore = agFindings.reduce((max, f) => Math.max(max, f.score ?? f.confidence ?? 0), -Infinity);
-						const accepted = agFindings.some((f) => f.status === "accepted") ? 1 : 0;
-						peerCandidates.push({
-							handle: ag.handle,
-							branch: ag.branch,
-							agentId: ag.id,
-							driverId: ag.driverId,
-							laneIdx: matched.laneIdx,
-							bestScore,
-							accepted,
-						});
-					}
+				for (const ag of os.store.list("agents", { runId: os.runId })) {
+					if (preExistingAgentIds.has(ag.id) || !ag.branch || seenBranches.has(ag.branch)) continue;
+					if (ag.role === "integrator" || ag.role === "reviewer" || ag.role === "explorer") continue;
+					const matched = ag.subtreeId
+						? peerSubtrees.find((ps) => ag.subtreeId === ps.subtreeId || ag.subtreeId!.startsWith(`${ps.subtreeId}/`))
+						: undefined;
+					if (!matched) continue;
+					const headSha = ag.workspace ? os.worktrees.headSha(ag.workspace) : undefined;
+					const hasDiff = headSha
+						? headSha !== os.worktrees.baseSha
+						: Boolean(os.worktrees.diffRefs?.(os.worktrees.baseSha, ag.branch, { maxChars: 64 }).trim());
+					if (!hasDiff) continue;
+					seenBranches.add(ag.branch);
+					const agFindings = findings.filter((f) => f.authorAgentId === ag.id);
+					const bestScore = agFindings.reduce((max, f) => Math.max(max, f.score ?? f.confidence ?? 0), -Infinity);
+					const accepted = agFindings.some((f) => f.status === "accepted") ? 1 : 0;
+					peerCandidates.push({
+						handle: ag.handle,
+						branch: ag.branch,
+						agentId: ag.id,
+						driverId: ag.driverId,
+						laneIdx: matched.laneIdx,
+						bestScore,
+						accepted,
+					});
 				}
 
 				const integration = os.integration ?? new IntegrationPipeline(os);

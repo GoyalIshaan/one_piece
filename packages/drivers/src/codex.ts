@@ -88,8 +88,8 @@ export class CodexAppServerDriver implements WorkerDriver {
 			extraEnv.CODEX_HOME = prepareCleanCodexHome();
 		}
 		const env = this.config.subscriptionMode === false
-			? buildCliEnv([], extraEnv)
-			: buildCliEnv(["OPENAI_API_KEY"], extraEnv);
+			? buildCliEnv([], { ...extraEnv, ONE_PIECE_RUN_ID: spec.runId })
+			: buildCliEnv(["OPENAI_API_KEY"], { ...extraEnv, ONE_PIECE_RUN_ID: spec.runId });
 		const effort = clampReasoningEffort(spec.effort ?? this.config.effort, this.config.supportedEfforts);
 		const args = [
 			"app-server",
@@ -263,6 +263,26 @@ export class CodexAppServerDriver implements WorkerDriver {
 					spec.onActivity?.({ type: "tool_result", name: toolName, isError, outputPreview, isMcp });
 				}
 			} else if (method === "thread/tokenUsage/updated") {
+				const last = params.tokenUsage?.last;
+				if (last && typeof last === "object") {
+					const lIn = Number(last.inputTokens ?? last.input_tokens ?? 0) || 0;
+					const lCached = Number(last.cachedInputTokens ?? last.cached_input_tokens ?? 0) || 0;
+					const lCacheWrite = Number(last.cacheWriteInputTokens ?? last.cache_write_input_tokens ?? 0) || 0;
+					const lOut = Number(last.outputTokens ?? last.output_tokens ?? 0) || 0;
+					const lReason = Number(last.reasoningOutputTokens ?? last.reasoning_output_tokens ?? 0) || 0;
+					const lTotal = Number(last.totalTokens ?? last.total_tokens ?? 0) || 0;
+					if (lIn > 0 || lCached > 0 || lTotal > 0) {
+						spec.onActivity?.({
+							type: "api_usage",
+							inputTokens: lIn || undefined,
+							cachedTokens: lCached || undefined,
+							cacheWriteTokens: lCacheWrite || undefined,
+							outputTokens: lOut || undefined,
+							reasoningTokens: lReason || undefined,
+							totalTokens: lTotal || (lIn + lOut) || undefined,
+						});
+					}
+				}
 				const tot = params.tokenUsage?.total;
 				if (tot && typeof tot === "object") {
 					const next = {
@@ -296,6 +316,8 @@ export class CodexAppServerDriver implements WorkerDriver {
 						};
 					}
 				}
+			} else if (method === "thread/compacted") {
+				spec.onActivity?.({ type: "api_usage", compacted: true });
 			} else if ((method === "turn/completed" || method === "turn/failed" || method === "error") && active) {
 				const errText = String(params.error?.message ?? params.turn?.error?.message ?? params.message ?? stderrBuf).trim();
 				if (method === "error" && (params.willRetry === true || /^reconnecting\b/i.test(errText))) {
@@ -499,8 +521,8 @@ export class CodexExecDriver implements WorkerDriver {
 			extraEnv.CODEX_HOME = prepareCleanCodexHome();
 		}
 		const env = this.config.subscriptionMode === false
-			? buildCliEnv([], extraEnv)
-			: buildCliEnv(["OPENAI_API_KEY"], extraEnv);
+			? buildCliEnv([], { ...extraEnv, ONE_PIECE_RUN_ID: spec.runId })
+			: buildCliEnv(["OPENAI_API_KEY"], { ...extraEnv, ONE_PIECE_RUN_ID: spec.runId });
 		let currentSessionId = spec.resumeSessionId;
 		type ExecSessionState =
 			| { readonly kind: "idle" }

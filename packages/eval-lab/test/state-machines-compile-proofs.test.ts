@@ -3,6 +3,7 @@ import type {
 	CrosspostOutcome,
 	DriverHealth,
 	MarkOutdatedPostOutcome,
+	PlannerToolScope,
 	QuotaDriverStatus,
 	RunControlPayload,
 	RunControlState,
@@ -43,14 +44,23 @@ describe("Compile-time negative proofs (@ts-expect-error) for encoded v3 & v4 st
 		// @ts-expect-error — arbitrary typo status string is rejected
 		const illegalChildStatus: SpawnedChildOutcome = { agentId: "a1", handle: "w1", role: "worker", status: "done", summary: "typo" };
 
-		// 4. v4 Compile-Time Worker Non-Spawning Invariant: leaf workers CANNOT receive spawnAgents / spawnTopology / evolutionDirector
+		// 4. v4 Compile-Time Worker Non-Spawning Invariant: leaf workers CANNOT receive spawnAgents / spawnTopology / allowedSpawnTopologies / evolutionDirector
 		const validWorkerScope: WorkerToolScope = { board: "read-write", artifacts: true, findings: true };
 		// @ts-expect-error — leaf WorkerToolScope forbids spawnTopology: true
 		const illegalWorkerTopology: WorkerToolScope = { board: "read-write", spawnTopology: true };
+		// @ts-expect-error — leaf WorkerToolScope forbids allowedSpawnTopologies
+		const illegalWorkerAllowedTopos: WorkerToolScope = { board: "read-write", allowedSpawnTopologies: ["adaptive"] };
 		// @ts-expect-error — leaf WorkerToolScope forbids evolutionDirector: true
 		const illegalWorkerEvo: WorkerToolScope = { board: "read-write", evolutionDirector: true };
 		// @ts-expect-error — SpawnWorkerRequest with role: "worker" forbids spawnAgents: true
 		const illegalWorkerSpawnReq: SpawnWorkerRequest = { role: "worker", handle: "w-rogue", toolScope: { spawnAgents: true } };
+		// Binary spawning/recursion invariant on PlannerToolScope: either spawning is off entirely or spawnTopology is allowed
+		const validNonSpawningPlannerScope: PlannerToolScope = { board: "read", spawnTopology: false };
+		const validRecursivePlannerScope: PlannerToolScope = { board: "read-write", canSpawn: true, spawnAgents: true, spawnTopology: true };
+		// @ts-expect-error — non-recursive spawning (canSpawn: true + spawnTopology: false) is forbidden
+		const illegalNonRecPlannerCanSpawn: PlannerToolScope = { canSpawn: true, spawnTopology: false };
+		// @ts-expect-error — non-recursive spawning (spawnAgents: true + spawnTopology: false) is forbidden
+		const illegalNonRecPlannerSpawnAgents: PlannerToolScope = { spawnAgents: true, spawnTopology: false };
 
 		// 5. v4 Board v3 MarkOutdatedPostOutcome & CrosspostOutcome
 		const okOutdatedErr: MarkOutdatedPostOutcome = { ok: false, reason: "already_outdated" };
@@ -97,8 +107,13 @@ describe("Compile-time negative proofs (@ts-expect-error) for encoded v3 & v4 st
 			illegalChildStatus,
 			validWorkerScope,
 			illegalWorkerTopology,
+			illegalWorkerAllowedTopos,
 			illegalWorkerEvo,
 			illegalWorkerSpawnReq,
+			validNonSpawningPlannerScope,
+			validRecursivePlannerScope,
+			illegalNonRecPlannerCanSpawn,
+			illegalNonRecPlannerSpawnAgents,
 			okOutdatedErr,
 			illegalOutdatedErr,
 			okCrosspostErr,
@@ -109,7 +124,7 @@ describe("Compile-time negative proofs (@ts-expect-error) for encoded v3 & v4 st
 			illegalRunningPausedAt,
 			validParadigmShift,
 			illegalContinueAssumptions,
-		].length).toBe(24);
+		].length).toBe(29);
 	});
 
 	it("rejects illegal DockerRunResult, ScorecardFaultState, Scorecard v2, GenerationTransition, MleMedalAssessment & SweBenchScoreOutcome states at compile time", () => {

@@ -386,8 +386,10 @@ export interface ToolScope {
 	canSpawn?: boolean;
 	/** Expose first-class recursive Planner spawning tools (`spawn_agents`, `await_agents`, `steer_or_cancel_agent`). Strictly denied for `role === "worker"`. */
 	spawnAgents?: boolean;
-	/** Expose composable `spawn_topology` tool so planners/directors can recursively invoke any registered topology. Strictly denied for `role === "worker"`. */
+	/** Expose composable `spawn_topology` tool so planners/directors can recursively invoke sub-topologies. Strictly denied for `role === "worker"`. */
 	spawnTopology?: boolean;
+	/** Restrict `spawn_topology` to a specific subset of topologies (e.g. `["adaptive"]` inside adaptive runs or `[self]` inside standalone topologies). Strictly denied for `role === "worker"`. */
+	allowedSpawnTopologies?: readonly string[];
 	/** Mark agent as an Evolution v4 Director (used for strict compile-time role enforcement). Strictly denied for `role === "worker"`. */
 	evolutionDirector?: boolean;
 	/** Automatically capture & verify a passive snapshot whenever a worker exits with new commits. */
@@ -418,12 +420,29 @@ export interface ToolScope {
 	editFormat?: "search_replace" | "apply_patch";
 }
 
-export type WorkerToolScope = Omit<ToolScope, "canSpawn" | "spawnAgents" | "spawnTopology" | "evolutionDirector"> & {
+export type WorkerToolScope = Omit<ToolScope, "canSpawn" | "spawnAgents" | "spawnTopology" | "allowedSpawnTopologies" | "evolutionDirector"> & {
 	readonly canSpawn?: false;
 	readonly spawnAgents?: false;
 	readonly spawnTopology?: false;
+	readonly allowedSpawnTopologies?: never;
 	readonly evolutionDirector?: false;
 };
+
+/**
+ * Binary spawning/recursion invariant for non-worker roles:
+ * either spawning is off entirely (`canSpawn`, `spawnAgents`, `spawnTopology` all false/omitted),
+ * or topology recursion is allowed (`spawnTopology` cannot be `false`).
+ */
+export type PlannerToolScope = ToolScope & (
+	| {
+		readonly canSpawn?: false;
+		readonly spawnAgents?: false;
+		readonly spawnTopology?: false;
+	}
+	| {
+		readonly spawnTopology?: true;
+	}
+);
 
 interface SpawnWorkerRequestBase {
 	/** Optional OS-assigned readable handle (e.g. "peer-1", "integrator") shown on board posts. */
@@ -487,7 +506,7 @@ export type SpawnWorkerRequest = SpawnWorkerRequestBase & (
 		readonly role: Exclude<Role, "worker">;
 		readonly canSpawn?: boolean;
 		readonly allowDuringCloseout?: boolean;
-		readonly toolScope?: ToolScope;
+		readonly toolScope?: PlannerToolScope;
 	}
 );
 
@@ -666,6 +685,8 @@ export interface SwarmOsApi {
 	readonly board: BoardService;
 	/** Unified Swarm Reddit service (message board, users directory, private DMs). */
 	readonly reddit?: SwarmRedditService;
+	/** Optional run-level DM exposure policy ("none" disables private dm_send/dm_inbox tools across the run). */
+	readonly dmsMode?: "none" | "read-write";
 	readonly scheduler: ResourceScheduler;
 	readonly secrets: SecretBroker;
 	readonly trust: TrustService;
