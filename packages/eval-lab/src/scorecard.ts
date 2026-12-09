@@ -237,6 +237,7 @@ export function computeCliKvAndCompactionMetrics(
 				postCompactionCacheMissTokens += freshTok;
 				pendingResetByAgent.delete(aid);
 			} else if (
+				e.data.ledgerYield !== true &&
 				!transcriptApiStepsByAgent?.has(aid) &&
 				prev &&
 				prev.effectiveInput >= 40_000 &&
@@ -249,7 +250,9 @@ export function computeCliKvAndCompactionMetrics(
 				inferredSilentCompactions++;
 				postCompactionCacheMissTokens += freshTok;
 			}
-			prevByAgent.set(aid, { effectiveInput, hitRate });
+			if (e.data.ledgerYield !== true) {
+				prevByAgent.set(aid, { effectiveInput, hitRate });
+			}
 		}
 	}
 
@@ -321,6 +324,9 @@ export interface BoardCommMetrics {
 	maxTunnelVisionStreak: number;
 	medianTunnelVisionStreak: number;
 	uniquePostsExposed: number;
+	ledgerPushCount: number;
+	ledgerPushByVia: Record<string, number>;
+	maxUninformedStreak: number;
 }
 
 export function computeBoardCommMetrics(
@@ -348,9 +354,39 @@ export function computeBoardCommMetrics(
 
 	const curStreakByAgent = new Map<string, number>();
 	const maxStreakByAgent = new Map<string, number>();
+	const curUninformedByAgent = new Map<string, number>();
+	const maxUninformedByAgent = new Map<string, number>();
 	const totalToolCallsByAgent = new Map<string, number>();
+	let ledgerPushCount = 0;
+	const ledgerPushByVia: Record<string, number> = {};
 
 	for (const e of events) {
+		if (e.type === "board.ledger_pushed") {
+			const recipient =
+				e.agentId ?? (typeof e.data.recipientAgentId === "string" && e.data.recipientAgentId ? e.data.recipientAgentId : undefined);
+			const via = typeof e.data.via === "string" && e.data.via ? e.data.via : "unknown";
+			ledgerPushCount++;
+			ledgerPushByVia[via] = (ledgerPushByVia[via] ?? 0) + 1;
+			// `mcp_piggyback` bytes are already accounted via `mcp.tool_result.notificationBytes`;
+			// count all live push paths (`native_steer`, `claude_hook`, `checkpoint_resume`) here without double-counting.
+			if (via !== "mcp_piggyback") {
+				const b = typeof e.data.bytes === "number" && Number.isFinite(e.data.bytes) ? Math.max(0, e.data.bytes) : 0;
+				notifBytes += b;
+			}
+			if (Array.isArray(e.data.postIds)) {
+				for (const rawPid of e.data.postIds) {
+					if (typeof rawPid !== "string" || !rawPid) continue;
+					const author = authorByPostId.get(rawPid);
+					if (!author || author !== recipient) {
+						exposedPostIds.add(rawPid);
+					}
+				}
+			}
+			if (recipient) {
+				curUninformedByAgent.set(recipient, 0);
+			}
+			continue;
+		}
 		const isCall =
 			e.type === "tool.call" || e.type === "mcp.tool_call" || (e.type === "driver.tool_call" && e.data.isMcp !== true);
 		const isRes =
@@ -369,11 +405,17 @@ export function computeBoardCommMetrics(
 				totalToolCallsByAgent.set(e.agentId, (totalToolCallsByAgent.get(e.agentId) ?? 0) + 1);
 				if (BOARD_ANY_TOOLS.has(tool)) {
 					curStreakByAgent.set(e.agentId, 0);
+					curUninformedByAgent.set(e.agentId, 0);
 				} else {
 					const next = (curStreakByAgent.get(e.agentId) ?? 0) + 1;
 					curStreakByAgent.set(e.agentId, next);
 					const prevMax = maxStreakByAgent.get(e.agentId) ?? 0;
 					if (next > prevMax) maxStreakByAgent.set(e.agentId, next);
+
+					const nextUninf = (curUninformedByAgent.get(e.agentId) ?? 0) + 1;
+					curUninformedByAgent.set(e.agentId, nextUninf);
+					const prevMaxUninf = maxUninformedByAgent.get(e.agentId) ?? 0;
+					if (nextUninf > prevMaxUninf) maxUninformedByAgent.set(e.agentId, nextUninf);
 				}
 			}
 		} else if (isRes) {
@@ -418,6 +460,7 @@ export function computeBoardCommMetrics(
 	}
 
 	const allMaxStreaks = [...maxStreakByAgent.values()];
+	const allMaxUninformed = [...maxUninformedByAgent.values()];
 	const eligibleStreaks: number[] = [];
 	for (const [aid, count] of totalToolCallsByAgent.entries()) {
 		if (count >= 3) eligibleStreaks.push(maxStreakByAgent.get(aid) ?? 0);
@@ -433,6 +476,9 @@ export function computeBoardCommMetrics(
 		maxTunnelVisionStreak: allMaxStreaks.length ? Math.max(...allMaxStreaks) : 0,
 		medianTunnelVisionStreak: eligibleStreaks.length ? round4(medianNumber(eligibleStreaks)) : 0,
 		uniquePostsExposed: exposedPostIds.size,
+		ledgerPushCount,
+		ledgerPushByVia,
+		maxUninformedStreak: allMaxUninformed.length ? Math.max(...allMaxUninformed) : 0,
 	};
 }
 
@@ -863,6 +909,14 @@ function extractMechanismTelemetry(params: {
 			maxTunnelVisionStreak: boardComm.maxTunnelVisionStreak,
 			medianTunnelVisionStreak: boardComm.medianTunnelVisionStreak,
 			uniquePostsExposed: boardComm.uniquePostsExposed,
+			...(spec.boardPushMode !== undefined || boardComm.ledgerPushCount > 0
+				? {
+					boardPushMode: spec.boardPushMode ?? (boardComm.ledgerPushCount > 0 ? "push-ledger" : "off"),
+					ledgerPushCount: boardComm.ledgerPushCount,
+					ledgerPushByVia: boardComm.ledgerPushByVia,
+					maxUninformedStreak: boardComm.maxUninformedStreak,
+				}
+				: {}),
 		},
 		forest: {
 			maxDepth,

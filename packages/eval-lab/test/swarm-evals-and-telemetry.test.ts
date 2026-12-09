@@ -277,3 +277,90 @@ describe("3 Real-world swarm eval task graders & calibration", () => {
 		expect(s.passRate).toBeCloseTo(2 / 3, 5);
 	});
 });
+
+describe("Arm B Push-Ledger telemetry, silent-compaction guard, and stratified Jev exposure windows", () => {
+	it("counts live push bytes without double-counting mcp_piggyback and tracks maxUninformedStreak vs maxTunnelVisionStreak", () => {
+		const events: CanonicalEvent[] = [
+			ev(1, 100, "board.posted", { postId: "pst_1", authorAgentId: "agt_a" }, "agt_a"),
+			ev(2, 110, "board.posted", { postId: "pst_2", authorAgentId: "agt_a" }, "agt_a"),
+			// agt_b does 3 local calls, receives native_steer push (400 bytes), then 2 more local calls (tunnelVision=5, uninformed=3)
+			ev(3, 200, "driver.tool_call", { tool: "bash" }, "agt_b"),
+			ev(4, 210, "driver.tool_call", { tool: "read_file" }, "agt_b"),
+			ev(5, 220, "driver.tool_call", { tool: "edit_file" }, "agt_b"),
+			ev(6, 230, "board.ledger_pushed", { recipientAgentId: "agt_b", via: "native_steer", trigger: "tool_streak", postIds: ["pst_1"], bytes: 400 }, "agt_b"),
+			ev(7, 240, "driver.tool_call", { tool: "bash" }, "agt_b"),
+			ev(8, 250, "driver.tool_call", { tool: "bash" }, "agt_b"),
+			// MCP piggyback reports 200 bytes in mcp.tool_result AND emits board.ledger_pushed(via: "mcp_piggyback", bytes: 200) -> MUST NOT double-count!
+			ev(9, 260, "board.ledger_pushed", { recipientAgentId: "agt_b", via: "mcp_piggyback", trigger: "mcp_piggyback", postIds: ["pst_2"], bytes: 200 }, "agt_b"),
+			ev(10, 270, "mcp.tool_result", { tool: "board_post", bytes: 320, notificationBytes: 200, returnedPostIds: ["pst_2"] }, "agt_b"),
+		];
+		const m = computeBoardCommMetrics(events, [
+			{ id: "pst_1", authorAgentId: "agt_a" },
+			{ id: "pst_2", authorAgentId: "agt_a" },
+		]);
+		expect(m.maxTunnelVisionStreak).toBe(5);
+		expect(m.maxUninformedStreak).toBe(3);
+		expect(m.ledgerPushCount).toBe(2);
+		expect(m.ledgerPushByVia).toEqual({ native_steer: 1, mcp_piggyback: 1 });
+		// 400 (native_steer) + 200 (mcp.tool_result.notificationBytes, NOT 400!) = 600 bytes -> 150 tokens
+		expect(m.notificationTokensInjected).toBe(150);
+		expect(m.uniquePostsExposed).toBe(2);
+	});
+
+	it("does not misclassify ledgerYield checkpoint sub-turns as inferredSilentCompactions", () => {
+		const events: CanonicalEvent[] = [
+			ev(1, 1000, "agent.turn", { inputTokens: 120_000, cachedTokens: 110_000, cacheHitRate: 0.9167 }, "agt_acp"),
+			// Short checkpoint-resume sub-turn reports lower summed inputTokens with ledgerYield=true -> must NOT increment inferredSilentCompactions
+			ev(2, 2000, "agent.turn", { inputTokens: 30_000, cachedTokens: 2_000, cacheHitRate: 0.0667, ledgerYield: true }, "agt_acp"),
+			ev(3, 3000, "agent.turn", { inputTokens: 130_000, cachedTokens: 120_000, cacheHitRate: 0.923 }, "agt_acp"),
+		];
+		const kv = computeCliKvAndCompactionMetrics(events);
+		expect(kv.inferredSilentCompactions).toBe(0);
+		expect(kv.cumulativeContextTokens).toBe(120_000 + 30_000 + 130_000);
+	});
+
+	it("extracts post_exposure_adoption windows from board.ledger_pushed and stratifies high fan-out broadcasts", () => {
+		const posts = Array.from({ length: 6 }, (_, i) => ({
+			id: `pst_${i + 1}`,
+			authorAgentId: "agt_author",
+			visibility: "global" as const,
+			title: `Post ${i + 1}`,
+			body: `Body for post ${i + 1}`,
+			createdAt: (i + 1) * 1000,
+		}));
+		const events: CanonicalEvent[] = [];
+		let seq = 1;
+		for (const p of posts) {
+			events.push(ev(seq++, p.createdAt, "board.posted", { postId: p.id }, "agt_author"));
+			// Broadcast each post to 10 recipients
+			for (let r = 1; r <= 10; r++) {
+				const rec = `agt_r${r}`;
+				events.push(
+					ev(
+						seq++,
+						p.createdAt + 100,
+						"board.ledger_pushed",
+						{ recipientAgentId: rec, via: "native_steer", trigger: "interval", postIds: [p.id], bytes: 120 },
+						rec,
+					),
+				);
+				events.push(ev(seq++, p.createdAt + 300, "driver.tool_call", { tool: "edit_file" }, rec));
+			}
+		}
+		const snapshot: OfflineTraceSnapshot = {
+			runId: "run_strat",
+			traceDbPath: "/tmp/trace.db",
+			agents: [],
+			findings: [],
+			posts,
+			events,
+		};
+		const windows = extractPostExposureWindows(snapshot, { maxPairs: 12 });
+		expect(windows).toHaveLength(12);
+		expect(windows[0]!.exposureMeta?.viaTool).toBe("ledger:native_steer");
+		// Must cover late posts too (not saturated on pst_1 & pst_2!)
+		const coveredPosts = new Set(windows.map((w) => w.exposureMeta?.postId));
+		expect(coveredPosts.has("pst_6")).toBe(true);
+		expect(coveredPosts.size).toBeGreaterThanOrEqual(4);
+	});
+});

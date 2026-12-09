@@ -89,6 +89,7 @@ async function main(): Promise<void> {
 				"  run --task <id> [--rungs solo,silent_bon,swarm] [--topology pull-refinery] [--topologies a,b] [--n 2] [--seeds 1..5]",
 				"      [--budget-tokens 120000] [--wall-ms 300000] [--active-ms 300000] [--worker-timeout-ms 180000] [--budget-mode tokens|active_runtime|wall_clock] [--opt key=val]",
 				"      [--no-field-guide] [--no-semantic-repair] [--no-dms | --dms-mode read-write|none] [--effort low|medium|high|xhigh|max]",
+				"      [--board-push-mode off|push-ledger] [--board-push-interval-ms <ms>] [--board-push-tool-streak <n>] [--board-push-min-gap-ms <ms>] [--board-push-max-bytes <n>] [--no-board-push-checkpoint-resume]",
 				"      [--effort-by-role planner=medium,worker=high] [--out <dir>] [--adapter mock:reference|mock:starter|v2]",
 				"      [--drivers codex,gemini,grok-acp[:model],grok-cli[:model]] [--deny-read <path> ...]",
 				"  correlate --dirs <dir1,dir2,...> [--out <report.md>]  Compute proxy-to-long-horizon rank correlations",
@@ -230,6 +231,36 @@ async function main(): Promise<void> {
 			: dmsModeFlag === "none" || dmsModeFlag === "read-write"
 				? dmsModeFlag
 				: undefined;
+		const boardPushModeRaw = parseFlag(rest, "--board-push-mode");
+		if (boardPushModeRaw !== undefined && boardPushModeRaw !== "off" && boardPushModeRaw !== "push-ledger") {
+			throw new Error(`Unknown --board-push-mode "${boardPushModeRaw}". Supported: off, push-ledger`);
+		}
+		const boardPushMode: "off" | "push-ledger" | undefined = boardPushModeRaw;
+		const parseOptionalPositiveInt = (flag: string): number | undefined => {
+			const raw = parseFlag(rest, flag);
+			if (raw === undefined) return undefined;
+			const n = Number(raw);
+			return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
+		};
+		const boardPushIntervalMs = parseOptionalPositiveInt("--board-push-interval-ms");
+		const boardPushToolStreak = parseOptionalPositiveInt("--board-push-tool-streak");
+		const boardPushMinGapMs = parseOptionalPositiveInt("--board-push-min-gap-ms");
+		const boardPushMaxBytes = parseOptionalPositiveInt("--board-push-max-bytes");
+		const noCheckpointResume = rest.includes("--no-board-push-checkpoint-resume");
+		const boardPushConfig =
+			boardPushIntervalMs !== undefined ||
+			boardPushToolStreak !== undefined ||
+			boardPushMinGapMs !== undefined ||
+			boardPushMaxBytes !== undefined ||
+			noCheckpointResume
+				? {
+					...(boardPushIntervalMs !== undefined ? { intervalMs: boardPushIntervalMs } : {}),
+					...(boardPushToolStreak !== undefined ? { localToolStreakThreshold: boardPushToolStreak } : {}),
+					...(boardPushMinGapMs !== undefined ? { minGapMs: boardPushMinGapMs } : {}),
+					...(boardPushMaxBytes !== undefined ? { maxBytesPerPush: boardPushMaxBytes } : {}),
+					...(noCheckpointResume ? { allowCheckpointResume: false } : {}),
+				}
+				: undefined;
 		const globalEffortRaw = parseFlag(rest, "--effort")?.trim().toLowerCase();
 		const globalEffort: ReasoningEffort | undefined =
 			globalEffortRaw === "low" || globalEffortRaw === "medium" || globalEffortRaw === "high" || globalEffortRaw === "xhigh" || globalEffortRaw === "max"
@@ -243,19 +274,24 @@ async function main(): Promise<void> {
 		});
 		const decisionClient = createDecisionClientFromEnv({ provider: decisionArg, cwd: REPO_ROOT });
 
+		const pushArmOverrides = {
+			...(dmsMode ? { dmsMode } : {}),
+			...(boardPushMode ? { boardPushMode } : {}),
+			...(boardPushConfig ? { boardPushConfig } : {}),
+		};
 		const arms: ArmSpec[] = [];
 		for (const rung of rungs) {
 			if (rung === "solo") {
-				arms.push({ id: "solo-n1", controlRung: "solo", topology: "single", swarmSize: 1, ...(dmsMode ? { dmsMode } : {}) });
+				arms.push({ id: "solo-n1", controlRung: "solo", topology: "single", swarmSize: 1, ...pushArmOverrides });
 			} else if (rung === "swarm") {
 				for (const topo of swarmTopologies) {
 					for (const n of nValues) {
-						arms.push({ id: `${topo}-n${n}`, controlRung: "swarm", topology: topo, swarmSize: n, ...(dmsMode ? { dmsMode } : {}) });
+						arms.push({ id: `${topo}-n${n}`, controlRung: "swarm", topology: topo, swarmSize: n, ...pushArmOverrides });
 					}
 				}
 			} else {
 				for (const n of nValues) {
-					arms.push({ id: `${rung}-n${n}`, controlRung: rung, topology: rung, swarmSize: n, ...(dmsMode ? { dmsMode } : {}) });
+					arms.push({ id: `${rung}-n${n}`, controlRung: rung, topology: rung, swarmSize: n, ...pushArmOverrides });
 				}
 			}
 		}
@@ -270,6 +306,8 @@ async function main(): Promise<void> {
 						enableFieldGuide,
 						decisionClient,
 						...(dmsMode ? { dmsMode } : {}),
+						...(boardPushMode ? { boardPushMode } : {}),
+						...(boardPushConfig ? { boardPushConfig } : {}),
 						...(effortPolicyByRole ? { effortPolicyByRole } : {}),
 						topologyOptions: {
 							enableSemanticRepair,

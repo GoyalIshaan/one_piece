@@ -661,15 +661,28 @@ export function extractPostExposureWindows(
 	if (!postById.size) return [];
 
 	const seenPair = new Set<string>();
-	const out: ExtractedTraceWindow[] = [];
+	const pushedRecipientsPerPost = new Map<string, number>();
+	const MAX_PUSH_RECIPIENTS_PER_POST = 4;
+	const candidates: ExtractedTraceWindow[] = [];
 
-	for (let i = 0; i < events.length && out.length < maxPairs; i++) {
+	for (let i = 0; i < events.length; i++) {
 		const ev = events[i]!;
-		if (ev.type !== "mcp.tool_result" || !ev.agentId) continue;
-		const recipientId = ev.agentId;
-		const viaTool = String(ev.data.tool ?? "");
+		const isMcpRes = ev.type === "mcp.tool_result";
+		const isLedgerPush = ev.type === "board.ledger_pushed";
+		if (!isMcpRes && !isLedgerPush) continue;
+		const recipientId =
+			ev.agentId ?? (typeof ev.data.recipientAgentId === "string" && ev.data.recipientAgentId ? ev.data.recipientAgentId : "");
+		if (!recipientId) continue;
+
+		const viaTool = isLedgerPush
+			? `ledger:${String(ev.data.via ?? "push")}`
+			: String(ev.data.tool ?? "");
 		let exposedIds: string[] = [];
-		if (Array.isArray(ev.data.returnedPostIds)) {
+		if (isLedgerPush) {
+			if (Array.isArray(ev.data.postIds)) {
+				exposedIds = (ev.data.postIds as unknown[]).filter((x): x is string => typeof x === "string" && x.length > 0);
+			}
+		} else if (Array.isArray(ev.data.returnedPostIds)) {
 			exposedIds = (ev.data.returnedPostIds as unknown[]).filter((x): x is string => typeof x === "string" && x.length > 0);
 		} else if (
 			(viaTool === "board_search" || viaTool === "board_visit" || viaTool === "board_wait" || viaTool === "board_feed") &&
@@ -701,11 +714,16 @@ export function extractPostExposureWindows(
 		const firstAction = followUp[0]!;
 		const lastAction = followUp.at(-1)!;
 		for (const pid of exposedIds) {
-			if (out.length >= maxPairs) break;
 			const post = postById.get(pid);
 			if (!post || !post.authorAgentId || post.authorAgentId === recipientId) continue;
 			const key = `${pid}::${recipientId}`;
 			if (seenPair.has(key)) continue;
+			if (isLedgerPush) {
+				const prevCount = pushedRecipientsPerPost.get(pid) ?? 0;
+				const isUrgentTrigger = ev.data.trigger === "mention_urgent";
+				if (!isUrgentTrigger && prevCount >= MAX_PUSH_RECIPIENTS_PER_POST) continue;
+				pushedRecipientsPerPost.set(pid, prevCount + 1);
+			}
 			seenPair.add(key);
 
 			const postedTs = post.ts > 0 ? post.ts : ev.ts;
@@ -723,7 +741,7 @@ export function extractPostExposureWindows(
 				...followUp.map((act) => formatCompactTraceEvent(act, 300)),
 			];
 			const header = `RUN=${snapshot.runId} SCOPE=post_exposure_adoption recipient=${recipientId} post=${post.id} latencyMs=${adoptionLatencyMs}`;
-			out.push({
+			candidates.push({
 				windowId: `adoption:${post.id}:${recipientId}:${ev.seq}`,
 				scope: "post_exposure_adoption",
 				locality: "nearby_window",
@@ -747,6 +765,13 @@ export function extractPostExposureWindows(
 		}
 	}
 
+	if (candidates.length <= maxPairs) return candidates;
+	// Stratify evenly across the run timeline so high-fanout Push-Ledger runs don't saturate on minute-1 posts.
+	const out: ExtractedTraceWindow[] = [];
+	const step = candidates.length / maxPairs;
+	for (let k = 0; k < maxPairs; k++) {
+		out.push(candidates[Math.min(candidates.length - 1, Math.floor(k * step))]!);
+	}
 	return out;
 }
 

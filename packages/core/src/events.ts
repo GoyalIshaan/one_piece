@@ -64,6 +64,8 @@ export interface LifecycleEvents {
 		promptBytes?: number;
 		finalTextBytes?: number;
 		transcriptFile?: string;
+		/** True when this turn yielded strictly for an Arm B Push-Ledger ACP checkpoint-resume continuation. */
+		ledgerYield?: boolean;
 	};
 	"agent.stalled": { agentId: string; reason: string; repeatCount?: number };
 	"agent.escalated": { agentId: string; fromDriver: string; toDriver: string; fromTier: string; toTier: string; reason: string };
@@ -77,8 +79,8 @@ export interface LifecycleEvents {
 	"field_guide.updated": { lines: number; bytes: number; mode: "deterministic" | "llm"; path: string; wave: number };
 	"skill.loaded": { skill: string; source: string; bytes: number };
 	"codemode.executed": { exitCode: number; durationMs: number; outputBytes: number; artifactId?: string };
-	"driver.tool_call": { tool: string; argsPreview?: string; isMcp?: boolean; driverId?: string };
-	"driver.tool_result": { tool: string; isError: boolean; outputPreview?: string; durationMs?: number; isMcp?: boolean; driverId?: string };
+	"driver.tool_call": { tool: string; callId?: string; argsPreview?: string; isMcp?: boolean; driverId?: string };
+	"driver.tool_result": { tool: string; callId?: string; isError: boolean; outputPreview?: string; durationMs?: number; isMcp?: boolean; driverId?: string };
 	"driver.error": { message: string; driverId?: string };
 	"task.created": { taskId: string; title: string; dependsOn: string[] };
 	"task.ready": { taskId: string; title: string; reason?: string; avoidedDriver?: string };
@@ -103,7 +105,25 @@ export interface LifecycleEvents {
 	"board.delivered": {
 		postId: string;
 		recipientAgentId: string;
-		via: "mcp_piggyback" | "await_wakeup" | "native_steer";
+		via:
+			| "mcp_piggyback"
+			| "await_wakeup"
+			| "native_steer"
+			| "push_ledger_piggyback"
+			| "push_ledger_steer"
+			| "push_ledger_hook"
+			| "push_ledger_resume";
+	};
+	"board.ledger_pushed": {
+		recipientAgentId: string;
+		via: "mcp_piggyback" | "native_steer" | "claude_hook" | "checkpoint_resume";
+		trigger: "interval" | "tool_streak" | "mcp_piggyback" | "mention_urgent";
+		postIds: string[];
+		fromCursor: number;
+		toCursor: number;
+		bytes: number;
+		localToolStreak: number;
+		droppedOverflowCount?: number;
 	};
 	"board.edited": { postId: string; authorAgentId: string; outdated?: boolean; outdatedReason?: string };
 	"board.outdated": { postId: string; actorAgentId: string; reason: string };

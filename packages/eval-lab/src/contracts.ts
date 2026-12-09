@@ -222,6 +222,18 @@ export interface HarnessRunSpec {
 	taskOptions?: Record<string, string>;
 	/** Optional run-level DM exposure policy ("none" disables private dm_send/dm_inbox across the run). */
 	dmsMode?: "none" | "read-write";
+	/** Optional run-level Push-Ledger notification mode ("off" default; "push-ledger" enables Arm B). */
+	boardPushMode?: "off" | "push-ledger";
+	/** Optional Push-Ledger cadence/budget overrides when `boardPushMode === "push-ledger"`. */
+	boardPushConfig?: {
+		intervalMs?: number;
+		localToolStreakThreshold?: number;
+		minGapMs?: number;
+		maxPushesPerTurn?: number;
+		maxItemsPerPush?: number;
+		maxBytesPerPush?: number;
+		allowCheckpointResume?: boolean;
+	};
 	/** Optional per-role reasoning effort overrides (e.g. `{ planner: "medium", worker: "high" }`). */
 	effortPolicyByRole?: Record<string, string>;
 	/** Optional counterfactual injection applied at start or fork point. */
@@ -432,8 +444,16 @@ export interface BoardMechanismTelemetry {
 	maxTunnelVisionStreak?: number;
 	/** Median max consecutive non-board work-turn streak across agents with >= 3 turns. */
 	medianTunnelVisionStreak?: number;
-	/** Distinct non-author board posts surfaced to agents via `mcp.tool_result` (`returnedPostIds`). */
+	/** Distinct non-author board posts surfaced to agents via `mcp.tool_result` (`returnedPostIds`) or `board.ledger_pushed`. */
 	uniquePostsExposed?: number;
+	/** Push-Ledger mode active during this run ("off" | "push-ledger"). */
+	boardPushMode?: "off" | "push-ledger";
+	/** Total Arm B Push-Ledger deliveries emitted during this run. */
+	ledgerPushCount?: number;
+	/** Breakdown of Push-Ledger deliveries by delivery path (`mcp_piggyback`, `native_steer`, `claude_hook`, `checkpoint_resume`). */
+	ledgerPushByVia?: Record<string, number>;
+	/** Maximum consecutive non-board work calls without EITHER a board tool call OR a Push-Ledger delivery. */
+	maxUninformedStreak?: number;
 }
 
 export interface ForestMechanismTelemetry {

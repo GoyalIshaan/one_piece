@@ -252,6 +252,26 @@ export interface DirectMessage {
 
 export type SteerType = "human" | "parent" | "director" | "insight_fanout";
 
+export type BoardPushMode = "off" | "push-ledger";
+
+export interface BoardPushPolicy {
+	readonly mode: BoardPushMode;
+	/** Wall-clock interval between ledger push checks per active agent (default 120_000 ms). */
+	readonly intervalMs?: number;
+	/** Consecutive non-board local tool calls before triggering a ledger push if unread items exist (default 20). */
+	readonly localToolStreakThreshold?: number;
+	/** Minimum cooldown between two live pushes to the same agent (default 45_000 ms; HF Legion `wake.min_gap`). */
+	readonly minGapMs?: number;
+	/** Hard cap on live pushes per outer handle.runTurn() call (default 12; HF Legion `wake.max`). */
+	readonly maxPushesPerTurn?: number;
+	/** Maximum unread posts included in a single ledger push (default 8). */
+	readonly maxItemsPerPush?: number;
+	/** Hard UTF-8 byte cap per pushed ledger block (default 2_400 bytes / ~600 tokens). */
+	readonly maxBytesPerPush?: number;
+	/** Allow safe post-tool_result checkpoint-and-resume on resumable ACP drivers (default true). */
+	readonly allowCheckpointResume?: boolean;
+}
+
 export type IncomingAgentEnvelope = Exclusive<
 	| { readonly kind: "dm"; readonly dm: DirectMessage }
 	| { readonly kind: "mention"; readonly post: BoardPost }

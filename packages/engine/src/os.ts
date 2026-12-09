@@ -5,6 +5,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
 	type AgentRecord,
 	assertNever,
+	type BoardPushMode,
+	type BoardPushPolicy,
 	type BoardService,
 	type BoundOverride,
 	type BudgetVector,
@@ -69,6 +71,7 @@ import {
 	writeFieldGuideFile,
 } from "./field-guide.ts";
 import { IntegrationPipeline } from "./integration.ts";
+import { PushLedgerController } from "./push-ledger.ts";
 import { FileSkillRegistry, loadSkillTool } from "./skills.ts";
 import { createTopology, TOPOLOGY_NAMES, type TopologyName } from "./topologies/index.ts";
 import { TriggerEngine } from "./triggers.ts";
@@ -113,6 +116,10 @@ export interface SwarmOsConfig {
 	controlMode?: ExecutionControlMode;
 	/** Optional run-level DM exposure policy ("none" disables private dm_send/dm_inbox across all agents in the run). */
 	dmsMode?: "none" | "read-write";
+	/** Optional run-level Push-Ledger notification mode ("off" default; "push-ledger" enables Arm B). */
+	boardPushMode?: BoardPushMode;
+	/** Optional cadence/budget overrides when `boardPushMode === "push-ledger"`. */
+	boardPushPolicy?: Omit<BoardPushPolicy, "mode">;
 	/** Optional per-role reasoning effort defaults (tweakable at run/config/CLI level; per-spawn `effort` still takes precedence). */
 	effortPolicyByRole?: Partial<Record<Role, ReasoningEffort>>;
 	rawConfig?: Record<string, unknown>;
@@ -224,6 +231,8 @@ export class SwarmOS implements SwarmOsApi {
 	private readonly networkOffWorkers: boolean;
 	private readonly allowDockerSocket: boolean;
 	readonly dmsMode?: "none" | "read-write";
+	readonly boardPushMode: BoardPushMode;
+	private readonly pushLedger?: PushLedgerController;
 	private readonly effortPolicyByRole?: Partial<Record<Role, ReasoningEffort>>;
 	private readonly autoHandoffOnSecondCompaction: boolean;
 	private readonly fieldGuideMaxLines: number;
@@ -294,6 +303,7 @@ export class SwarmOS implements SwarmOsApi {
 		this.networkOffWorkers = cfg.networkOffWorkers ?? false;
 		this.allowDockerSocket = cfg.allowDockerSocket ?? false;
 		this.dmsMode = cfg.dmsMode;
+		this.boardPushMode = cfg.boardPushMode ?? "off";
 		this.effortPolicyByRole = cfg.effortPolicyByRole;
 		this.autoHandoffOnSecondCompaction = cfg.autoHandoffOnSecondCompaction ?? true;
 		this.fieldGuideMaxLines = cfg.fieldGuideMaxLines ?? DEFAULT_FIELD_GUIDE_MAX_LINES;
@@ -327,6 +337,18 @@ export class SwarmOS implements SwarmOsApi {
 			isLiveReachable: (agentId) => this.activeHandles.has(agentId),
 		});
 		this.board = this.reddit.board;
+		this.pushLedger =
+			this.boardPushMode === "push-ledger"
+				? new PushLedgerController({
+					runId: this.runId,
+					runDir: this.runDir,
+					bus: this.bus,
+					store: this.store,
+					policy: { mode: "push-ledger", ...(cfg.boardPushPolicy ?? {}) },
+					isAgentParked: (id) => Boolean(this.activeHandles.get(id)?.isParked),
+					resolveHandle: (id) => this.store.get("agents", id)?.handle,
+				})
+				: undefined;
 		this.decisionClient = cfg.decisionClient;
 		this.controlMode = cfg.controlMode ?? "research";
 		this.control = new RunControlController({
@@ -392,7 +414,17 @@ export class SwarmOS implements SwarmOsApi {
 				const recipients = new Set<string>(post.mentions);
 				recipients.delete(post.authorAgentId);
 				for (const recipientId of recipients) {
-					this.enqueueDelivery(recipientId, { kind: "mention", post });
+					if (this.pushLedger) {
+						// Under Push-Ledger, only wake actively parked awaiters via unreadInbox;
+						// active workers receive `@mentions` exclusively through PushLedgerController (no double-steer).
+						const waiters = this.incomingWaiters.get(recipientId);
+						if (waiters && waiters.size > 0) {
+							this.enqueueDelivery(recipientId, { kind: "mention", post });
+							this.pushLedger.markSeen(recipientId, [post.id]);
+						}
+					} else {
+						this.enqueueDelivery(recipientId, { kind: "mention", post });
+					}
 				}
 				return;
 			}
@@ -982,30 +1014,39 @@ export class SwarmOS implements SwarmOsApi {
 				const out = await tool.execute(args, ctx);
 				// `evo_await` and `await_agents` drain and format wakeup messages directly when waking early;
 				// any remaining unread messages still piggyback cleanly onto the response.
+				let result = out;
 				const unread = this.drainIncomingMessages(agentId, "mcp_piggyback");
-				if (!unread.length) return out;
-				const footer = this.formatIncomingMessagesFooter(unread);
-				const notificationBytes = Buffer.byteLength(footer);
-				const piggybackPostIds = unread
-					.filter((env): env is Extract<IncomingAgentEnvelope, { kind: "mention" }> => env.kind === "mention")
-					.map((env) => env.post.id);
-				const prevData = out.data && typeof out.data === "object" ? (out.data as Record<string, unknown>) : {};
-				const prevReturned = Array.isArray(prevData.returnedPostIds)
-					? (prevData.returnedPostIds as unknown[]).filter((x): x is string => typeof x === "string")
-					: undefined;
-				const mergedReturned =
-					piggybackPostIds.length > 0
-						? [...new Set([...(prevReturned ?? []), ...piggybackPostIds])]
-						: prevReturned;
-				return {
-					...out,
-					text: `${out.text}${footer}`,
-					data: {
-						...prevData,
-						notificationBytes,
-						...(mergedReturned !== undefined ? { returnedPostIds: mergedReturned } : {}),
-					},
-				};
+				if (unread.length) {
+					const footer = this.formatIncomingMessagesFooter(unread);
+					const notificationBytes = Buffer.byteLength(footer);
+					const piggybackPostIds = unread
+						.filter((env): env is Extract<IncomingAgentEnvelope, { kind: "mention" }> => env.kind === "mention")
+						.map((env) => env.post.id);
+					if (this.pushLedger && piggybackPostIds.length) {
+						this.pushLedger.markSeen(agentId, piggybackPostIds);
+					}
+					const prevData = result.data && typeof result.data === "object" ? (result.data as Record<string, unknown>) : {};
+					const prevReturned = Array.isArray(prevData.returnedPostIds)
+						? (prevData.returnedPostIds as unknown[]).filter((x): x is string => typeof x === "string")
+						: undefined;
+					const mergedReturned =
+						piggybackPostIds.length > 0
+							? [...new Set([...(prevReturned ?? []), ...piggybackPostIds])]
+							: prevReturned;
+					result = {
+						...result,
+						text: `${result.text}${footer}`,
+						data: {
+							...prevData,
+							notificationBytes,
+							...(mergedReturned !== undefined ? { returnedPostIds: mergedReturned } : {}),
+						},
+					};
+				}
+				if (this.pushLedger) {
+					result = this.pushLedger.appendMcpPiggyback(agentId, tool.name, result);
+				}
+				return result;
 			},
 		}));
 	}
@@ -1612,6 +1653,10 @@ export class SwarmOS implements SwarmOsApi {
 											? `or launch a recursive \`${allowedChildTopos[0]}\` sub-topology via \`spawn_topology(topology='${allowedChildTopos[0]}', goal=...)\`.`
 											: "or compose a nested sub-topology via `spawn_topology`.";
 								const dmAllowed = this.dmsMode !== "none";
+								const pushLedgerNote =
+									this.boardPushMode === "push-ledger"
+										? "Automatic Push-Ledger notifications are active: the OS periodically delivers unread `[Swarm Ledger Update]` digests of `@mentions`, replies to your threads, and new `#swarm`/`#team` posts. Avoid redundant empty `board_search` polls; react to pushed updates and use `board_visit(\"<id>\")` when you need full details."
+										: undefined;
 								const child = childRole === "planner"
 									? await this.spawnWorker({
 										...sharedChildReq,
@@ -1632,6 +1677,7 @@ export class SwarmOS implements SwarmOsApi {
 											dmAllowed
 												? "Use Swarm Reddit (`board_post` with flair `kind`, `board_react`, `board_edit`, `board_search`, `board_visit`, `board_wait`, `swarm_users`, and private `dm_send`/`dm_inbox`): crosspost verified child discoveries from `#team-<subtree>` up to `#swarm` via `board_post(quote_post_id=..., channel='swarm')`, and mark debunked claims `outdated: true` via `board_edit`."
 												: "Use Swarm Reddit (`board_post` with flair `kind`, `board_react`, `board_edit`, `board_search`, `board_visit`, `board_wait`, `swarm_users`): crosspost verified child discoveries from `#team-<subtree>` up to `#swarm` via `board_post(quote_post_id=..., channel='swarm')`, and mark debunked claims `outdated: true` via `board_edit`.",
+											...(pushLedgerNote ? [pushLedgerNote] : []),
 										].join("\n"),
 									})
 									: await this.spawnWorker({
@@ -1651,6 +1697,7 @@ export class SwarmOS implements SwarmOsApi {
 											dmAllowed
 												? "Implement and verify your assigned task cleanly. Share insights/blockers/dead-ends on your team channel via `board_post` (with flair `kind`), use `board_react` to endorse helpful peer posts, `swarm_users` to inspect teammates, and `dm_send`/`dm_inbox` for private 1:1 questions away from the board."
 												: "Implement and verify your assigned task cleanly. Share insights/blockers/dead-ends on your team channel or `#swarm` via `board_post` (with flair `kind`), use `board_react` to endorse helpful peer posts, and `board_search`/`board_visit` to stay aligned with teammates.",
+											...(pushLedgerNote ? [pushLedgerNote] : []),
 										].join("\n"),
 									});
 								resolvedAgentId = child.agent.id;
@@ -2489,6 +2536,7 @@ export class SwarmOS implements SwarmOsApi {
 			artifacts: this.artifacts,
 			reddit: this.reddit,
 			dmsMode: this.dmsMode,
+			boardPushMode: this.boardPushMode,
 			board: this.board,
 			scheduler: this.scheduler,
 			secrets: this.secrets,
@@ -2909,7 +2957,13 @@ export class SwarmOS implements SwarmOsApi {
 				this.bus.emit(
 					this.runId,
 					"driver.tool_call",
-					{ tool: ev.name, argsPreview: cleanArgs, isMcp: Boolean(ev.isMcp), driverId: selection.driver.id },
+					{
+						tool: ev.name,
+						...(ev.callId ? { callId: ev.callId } : {}),
+						argsPreview: cleanArgs,
+						isMcp: Boolean(ev.isMcp),
+						driverId: selection.driver.id,
+					},
 					agentId,
 				);
 			} else if (ev.type === "tool_result") {
@@ -2928,6 +2982,7 @@ export class SwarmOS implements SwarmOsApi {
 					"driver.tool_result",
 					{
 						tool: ev.name,
+						...(ev.callId ? { callId: ev.callId } : {}),
 						isError: Boolean(ev.isError),
 						outputPreview: cleanOut,
 						durationMs: ev.durationMs,
@@ -2954,6 +3009,12 @@ export class SwarmOS implements SwarmOsApi {
 			}
 		};
 
+		const resolveLedgerHookFile = (driverKind: typeof selection.driver.kind): string | undefined =>
+			this.pushLedger && driverKind === "claude-cli"
+				? this.pushLedger.resolveClaudeHookFile(agentId, effectiveDeniedReadPaths)
+				: undefined;
+		let currentLedgerHookFile = resolveLedgerHookFile(selection.driver.kind);
+
 		let session: WorkerSession;
 		try {
 			session = await selection.driver.spawn({
@@ -2972,6 +3033,7 @@ export class SwarmOS implements SwarmOsApi {
 				compaction: compactionPolicy,
 				mcp: mcpReg.connection,
 				tools,
+				...(currentLedgerHookFile ? { ledgerHookFile: currentLedgerHookFile } : {}),
 				onActivity: handleActivity,
 			});
 		} catch (error) {
@@ -3144,6 +3206,7 @@ export class SwarmOS implements SwarmOsApi {
 					selection.driver.id,
 					params.reasonKind === "stall_escalation" ? currentEffort : undefined,
 				);
+				currentLedgerHookFile = resolveLedgerHookFile(selection.driver.kind);
 				session = await selection.driver.spawn({
 					runId: this.runId,
 					agentId,
@@ -3160,7 +3223,15 @@ export class SwarmOS implements SwarmOsApi {
 					compaction: compactionPolicy,
 					mcp: mcpReg.connection,
 					tools,
+					...(currentLedgerHookFile ? { ledgerHookFile: currentLedgerHookFile } : {}),
 					onActivity: handleActivity,
+				});
+				this.pushLedger?.updateAgentDriver({
+					agentId,
+					driverKind: selection.driver.kind,
+					supportsSteer: selection.driver.capabilities.supportsSteer,
+					supportsResume: selection.driver.capabilities.supportsResume,
+					hookFile: currentLedgerHookFile,
 				});
 			} catch (error) {
 				handleState = { kind: "broken", error: error instanceof Error ? error.message : String(error) };
@@ -3197,6 +3268,7 @@ export class SwarmOS implements SwarmOsApi {
 				handleState = { kind: "running_turn", lastOutcome: prevOutcome };
 				let currentPrompt = prompt;
 				let rpmRetries = 0;
+				this.pushLedger?.onOuterTurnStart(agentId, { hasOutputSchema: Boolean(opts.outputSchema) });
 
 				try {
 					// Tier 2 Clean-Slate Handoff rollover before starting a new turn on a heavily compacted session.
@@ -3250,9 +3322,21 @@ export class SwarmOS implements SwarmOsApi {
 							turnTiming = endActiveTurn();
 							unsubMcpAct();
 						}
-						// Automatically capture WIP + content-addressed tree snapshot on every write-worker turn exit/interrupt.
+						const isLedgerYield = Boolean(
+							this.pushLedger &&
+							rawRes.status === "yielded" &&
+							this.pushLedger.hasPendingCheckpoint(agentId) &&
+							!combinedSignal.aborted,
+						);
+						if (!isLedgerYield && this.pushLedger?.hasPendingCheckpoint(agentId)) {
+							this.pushLedger.cancelPendingCheckpoint(agentId, {
+								disableForAgent: rawRes.status === "failed",
+							});
+						}
+						// Automatically capture WIP + content-addressed tree snapshot on every write-worker turn exit/interrupt
+						// (skipped on transparent Arm B ledger checkpoint yields so git history stays clean).
 						let workspaceSnapshot = rawRes.workspaceSnapshot;
-						if (!req.readOnly && branch) {
+						if (!isLedgerYield && !req.readOnly && branch) {
 							const wipSha = this.worktrees.commitWip(workspace, `one-piece(${agent.handle}): turn ${agent.turns + 1}`);
 							const headSha = this.worktrees.headSha(workspace);
 							const treeSha = this.worktrees.treeSha?.(workspace);
@@ -3359,6 +3443,7 @@ export class SwarmOS implements SwarmOsApi {
 								promptBytes: Buffer.byteLength(currentPrompt),
 								finalTextBytes: Buffer.byteLength(res.finalText ?? ""),
 								transcriptFile: transcriptRel,
+								...(isLedgerYield ? { ledgerYield: true } : {}),
 							},
 							agentId,
 						);
@@ -3375,8 +3460,19 @@ export class SwarmOS implements SwarmOsApi {
 								signal: combinedSignal,
 							});
 							if (escalated.escalated) {
+								if (isLedgerYield) this.pushLedger?.cancelPendingCheckpoint(agentId);
 								currentPrompt = escalated.prompt;
 								rpmRetries = 0;
+								continue;
+							}
+						}
+
+						// Transparent Arm B ACP checkpoint-resume continuation: emit `board.ledger_pushed` strictly
+						// AFTER the yielded `agent.turn` event and immediately resume the same KV-cached session.
+						if (isLedgerYield && this.pushLedger) {
+							const delta = this.pushLedger.commitCheckpointYield(agentId);
+							if (delta) {
+								currentPrompt = `${delta.text}\n\nContinue your task from where you left off. Do not repeat completed work.`;
 								continue;
 							}
 						}
@@ -3506,6 +3602,7 @@ export class SwarmOS implements SwarmOsApi {
 
 								try {
 									currentEffort = resolveEffortForDriver(selection.driver.id);
+									currentLedgerHookFile = resolveLedgerHookFile(selection.driver.kind);
 									session = await selection.driver.spawn({
 										runId: this.runId,
 										agentId,
@@ -3522,7 +3619,15 @@ export class SwarmOS implements SwarmOsApi {
 										compaction: compactionPolicy,
 										mcp: mcpReg.connection,
 										tools,
+										...(currentLedgerHookFile ? { ledgerHookFile: currentLedgerHookFile } : {}),
 										onActivity: handleActivity,
+									});
+									this.pushLedger?.updateAgentDriver({
+										agentId,
+										driverKind: selection.driver.kind,
+										supportsSteer: selection.driver.capabilities.supportsSteer,
+										supportsResume: selection.driver.capabilities.supportsResume,
+										hookFile: currentLedgerHookFile,
 									});
 								} catch (error) {
 									handleState = { kind: "broken", error: error instanceof Error ? error.message : String(error) };
@@ -3543,6 +3648,8 @@ export class SwarmOS implements SwarmOsApi {
 						error: error instanceof Error ? error.message : String(error),
 					});
 					throw error;
+				} finally {
+					this.pushLedger?.onOuterTurnEnd(agentId);
 				}
 			},
 			steer: (msg) => (handleState.kind === "closed" || handleState.kind === "broken" ? Promise.resolve() : (session.steer?.(msg) ?? Promise.resolve())),
@@ -3591,6 +3698,7 @@ export class SwarmOS implements SwarmOsApi {
 								: "done";
 				const finalReason = handleState.kind === "broken" ? handleState.error : handleState.lastOutcome?.error;
 				handleState = { kind: "closed", finalStatus, reason: finalReason };
+				this.pushLedger?.unregisterAgent(agentId);
 				this.activeHandles.delete(agentId);
 				const latestClose = this.store.get("agents", agentId) ?? agent;
 				if (latestClose.status === "running") {
@@ -3611,6 +3719,14 @@ export class SwarmOS implements SwarmOsApi {
 			armEscalation,
 			isParked: false,
 			currentTurnParkedWaitMs: 0,
+		});
+		this.pushLedger?.registerAgent({
+			agentId,
+			handle,
+			driverKind: selection.driver.kind,
+			supportsSteer: selection.driver.capabilities.supportsSteer,
+			supportsResume: selection.driver.capabilities.supportsResume,
+			hookFile: currentLedgerHookFile,
 		});
 		return handle;
 	}
@@ -3748,6 +3864,7 @@ export class SwarmOS implements SwarmOsApi {
 		this.clearWallBudgetTimers();
 		this.unsubBestPointer();
 		this.unsubBoardInbox();
+		this.pushLedger?.dispose();
 		this.incomingWaiters.clear();
 		this.triggers.stop();
 		this.workAbort.abort();

@@ -38,6 +38,13 @@ const { values } = parseArgs({
 		config: { type: "string", default: DEFAULT_CONFIG },
 		out: { type: "string" },
 		"dms-schedule": { type: "string" },
+		"board-push-mode": { type: "string" },
+		"board-push-interval-ms": { type: "string" },
+		"board-push-tool-streak": { type: "string" },
+		"board-push-min-gap-ms": { type: "string" },
+		"board-push-max-bytes": { type: "string" },
+		"no-board-push-checkpoint-resume": { type: "boolean", default: false },
+		"arm-label": { type: "string" },
 		topology: { type: "string" },
 		n: { type: "string" },
 		effort: { type: "string" },
@@ -65,6 +72,12 @@ const dmsSchedule = (values["dms-schedule"] ?? (cfg.swarm?.dms_schedule ?? ["non
 if (!dmsSchedule.length) {
 	throw new Error("dms-schedule must contain at least one of 'read-write' or 'none'");
 }
+
+const boardPushMode = values["board-push-mode"] ?? cfg.swarm?.board_push_mode ?? "off";
+if (boardPushMode !== "off" && boardPushMode !== "push-ledger") {
+	throw new Error(`Unknown --board-push-mode "${boardPushMode}". Supported: off, push-ledger`);
+}
+const armLabel = values["arm-label"] ?? (boardPushMode === "push-ledger" ? "arm-b-push-ledger" : `base-${waveKey}`);
 
 const topology = values.topology ?? cfg.swarm?.topology ?? "recursive-planners";
 const nVal = String(values.n ?? cfg.swarm?.n ?? 64);
@@ -113,12 +126,12 @@ function loadJevAdoptionByRunId(dbPath) {
 
 function renderDigest(entries) {
 	const lines = [
-		`# Base-Run Swarm Telemetry Digest (${waveKey})`,
+		`# Base-Run Swarm Telemetry Digest (${waveKey}${boardPushMode !== "off" ? ` · ${boardPushMode}` : ""})`,
 		"",
-		`Config: \`${configPath}\` · Topology: \`${topology}\` · Target Scale: \`N=${nVal}\` · Budget: **Uncapped**`,
+		`Config: \`${configPath}\` · Topology: \`${topology}\` · Target Scale: \`N=${nVal}\` · Push Mode: \`${boardPushMode}\` · Budget: **Uncapped**`,
 		"",
-		"| Task | Run | DMs | Score | AULC | Total Tok | Fresh In | KV Hit | Cumul KV | Silent Comp | Post-Comp Miss | Board W/R Tok | Piggyback Tok | DMs | Empty Poll | Max Tunnel | Jev Adopt | Med Lat | Agents (Peak) | Conflicts | Coverage | Active (s) |",
-		"| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: | ---: |",
+		"| Task | Run | DMs | Push Mode | Ledger Pushes | Push Via | Score | AULC | Total Tok | Fresh In | KV Hit | Cumul KV | Silent Comp | Post-Comp Miss | Board W/R Tok | Piggyback Tok | DMs | Empty Poll | Max Tunnel | Max Uninformed | Jev Adopt | Med Lat | Agents (Peak) | Conflicts | Coverage | Active (s) |",
+		"| --- | ---: | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: | ---: |",
 	];
 	for (const e of entries) {
 		const c = e.scorecard;
@@ -136,8 +149,16 @@ function renderDigest(entries) {
 				: "n/a";
 		const cov = typeof c.customMetrics?.corpusCoverage === "number" ? `${(c.customMetrics.corpusCoverage * 100).toFixed(1)}%` : "n/a";
 		const activeSec = Math.round(((c.time?.activeMs ?? c.time?.wallClockMs ?? 0) / 1000));
+		const pushViaStr =
+			b.ledgerPushByVia && Object.keys(b.ledgerPushByVia).length > 0
+				? Object.entries(b.ledgerPushByVia)
+						.map(([k, v]) => `${k}:${v}`)
+						.join(",")
+				: "—";
+		const pushModeStr = b.boardPushMode ?? e.boardPushMode ?? "off";
+		const maxUninfStr = b.maxUninformedStreak ?? b.maxTunnelVisionStreak ?? 0;
 		lines.push(
-			`| ${c.taskId} | #${e.runIndex} (s${c.reproducibility.seed}) | ${e.dmsMode} | ${c.deliveredScore.toFixed(3)} | ${(c.anytime?.aulcTokens ?? 0).toFixed(3)} | ${c.tokens.total.toLocaleString()} | ${(c.tokens.freshInput ?? 0).toLocaleString()} | ${((c.tokens.cacheHitRate ?? 0) * 100).toFixed(1)}% | ${(c.tokens.cumulativeContextTokens ?? 0).toLocaleString()} | ${c.dynamics.inferredSilentCompactions ?? 0} | ${(c.tokens.postCompactionCacheMissTokens ?? 0).toLocaleString()} | ${b.boardWriteTokens ?? 0}/${b.boardReadTokens ?? 0} | ${b.notificationTokensInjected ?? 0} | ${b.dmCount ?? 0} | ${((b.emptyPollRate ?? 0) * 100).toFixed(1)}% | ${b.maxTunnelVisionStreak ?? 0} | ${jevAdoptStr} | ${jevLatStr} | ${f.totalAgentsSpawned ?? c.dynamics.agentCount} (${c.dynamics.peakParallelism}) | ${integ.conflictsDetected ?? 0} | ${cov} | ${activeSec}s |`,
+			`| ${c.taskId} | #${e.runIndex} (s${c.reproducibility.seed}) | ${e.dmsMode} | ${pushModeStr} | ${b.ledgerPushCount ?? 0} | ${pushViaStr} | ${c.deliveredScore.toFixed(3)} | ${(c.anytime?.aulcTokens ?? 0).toFixed(3)} | ${c.tokens.total.toLocaleString()} | ${(c.tokens.freshInput ?? 0).toLocaleString()} | ${((c.tokens.cacheHitRate ?? 0) * 100).toFixed(1)}% | ${(c.tokens.cumulativeContextTokens ?? 0).toLocaleString()} | ${c.dynamics.inferredSilentCompactions ?? 0} | ${(c.tokens.postCompactionCacheMissTokens ?? 0).toLocaleString()} | ${b.boardWriteTokens ?? 0}/${b.boardReadTokens ?? 0} | ${b.notificationTokensInjected ?? 0} | ${b.dmCount ?? 0} | ${((b.emptyPollRate ?? 0) * 100).toFixed(1)}% | ${b.maxTunnelVisionStreak ?? 0} | ${maxUninfStr} | ${jevAdoptStr} | ${jevLatStr} | ${f.totalAgentsSpawned ?? c.dynamics.agentCount} (${c.dynamics.peakParallelism}) | ${integ.conflictsDetected ?? 0} | ${cov} | ${activeSec}s |`,
 		);
 	}
 	return lines.join("\n") + "\n";
@@ -182,6 +203,12 @@ for (const taskId of tasks) {
 			"--out",
 			cellOut,
 		];
+		if (boardPushMode !== "off") cliArgs.push("--board-push-mode", boardPushMode);
+		if (values["board-push-interval-ms"]) cliArgs.push("--board-push-interval-ms", values["board-push-interval-ms"]);
+		if (values["board-push-tool-streak"]) cliArgs.push("--board-push-tool-streak", values["board-push-tool-streak"]);
+		if (values["board-push-min-gap-ms"]) cliArgs.push("--board-push-min-gap-ms", values["board-push-min-gap-ms"]);
+		if (values["board-push-max-bytes"]) cliArgs.push("--board-push-max-bytes", values["board-push-max-bytes"]);
+		if (values["no-board-push-checkpoint-resume"]) cliArgs.push("--no-board-push-checkpoint-resume");
 		if (values.effort) cliArgs.push("--effort", values.effort);
 		if (values["effort-by-role"]) cliArgs.push("--effort-by-role", values["effort-by-role"]);
 		for (const o of values.opt ?? []) cliArgs.push("--opt", o);
@@ -192,7 +219,7 @@ for (const taskId of tasks) {
 		} else {
 			runEvalCli(cliArgs, cellTag);
 		}
-		executedCells.push({ taskId, runIndex: idx + 1, seed, dmsMode, cellOut, cellTag });
+		executedCells.push({ taskId, runIndex: idx + 1, seed, dmsMode, boardPushMode, cellOut, cellTag });
 
 		if (!values["dry-run"]) {
 			runEvalCli(
@@ -203,7 +230,7 @@ for (const taskId of tasks) {
 					"--dir",
 					cellOut,
 					"--gen",
-					`base-${waveKey}`,
+					armLabel,
 					"--label",
 					cellTag,
 					"--ledger",

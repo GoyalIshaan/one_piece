@@ -86,6 +86,7 @@ export class TriggerEngine {
 		if (event.type === "task.status" && event.data.status === "done") {
 			this.checkUnblockedTasks();
 		} else if (event.type === "agent.turn" && event.nodeId) {
+			if (event.data.ledgerYield === true) return;
 			this.toolLoopTrackers.delete(event.nodeId);
 			this.checkStall(event.nodeId, event.data);
 		} else if (event.type === "driver.tool_call" && event.nodeId) {

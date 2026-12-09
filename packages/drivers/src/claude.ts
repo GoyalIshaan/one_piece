@@ -1,5 +1,7 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
 	clampReasoningEffort,
@@ -22,6 +24,27 @@ const CLEAN_CLAUDE_SETTINGS = JSON.stringify({
 	disableAllHooks: true,
 	enabledPlugins: {},
 });
+
+const CLAUDE_LEDGER_HOOK_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "claude-ledger-hook.mjs");
+
+function shellQuote(arg: string): string {
+	return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+function buildClaudeSettingsWithLedgerHook(cleanEnv = true): string {
+	const command = `[ -f "$ONE_PIECE_LEDGER_HOOK_FILE" ] || exit 0; exec ${shellQuote(process.execPath)} ${shellQuote(CLAUDE_LEDGER_HOOK_SCRIPT)}`;
+	return JSON.stringify({
+		...(cleanEnv ? { disableAllHooks: false, enabledPlugins: {} } : {}),
+		hooks: {
+			PostToolUse: [
+				{
+					matcher: "*",
+					hooks: [{ type: "command", command, timeout: 5 }],
+				},
+			],
+		},
+	});
+}
 
 const CLAUDE_SUPPORTED_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 
@@ -82,9 +105,14 @@ export class ClaudeCliDriver implements WorkerDriver {
 
 	async spawn(spec: WorkerSpawnSpec): Promise<WorkerSession> {
 		const binary = this.config.binary ?? "claude";
+		const extraEnv: Record<string, string> = { ONE_PIECE_RUN_ID: spec.runId };
+		if (spec.ledgerHookFile) extraEnv.ONE_PIECE_LEDGER_HOOK_FILE = spec.ledgerHookFile;
 		const env = this.config.subscriptionMode === false
-			? buildCliEnv([], { ONE_PIECE_RUN_ID: spec.runId })
-			: buildCliEnv(["ANTHROPIC_API_KEY"], { ONE_PIECE_RUN_ID: spec.runId });
+			? buildCliEnv([], extraEnv)
+			: buildCliEnv(["ANTHROPIC_API_KEY"], extraEnv);
+		const claudeSettingsJson = spec.ledgerHookFile
+			? buildClaudeSettingsWithLedgerHook(this.config.cleanWorkerEnv !== false)
+			: CLEAN_CLAUDE_SETTINGS;
 		let currentSessionId = spec.resumeSessionId;
 		type HeadlessState =
 			| { readonly kind: "idle" }
@@ -143,7 +171,11 @@ export class ClaudeCliDriver implements WorkerDriver {
 					"--verbose",
 					"--model", model,
 					...(effort ? ["--effort", effort] : []),
-					...(config.cleanWorkerEnv !== false ? ["--disable-slash-commands", "--settings", CLEAN_CLAUDE_SETTINGS] : []),
+					...(config.cleanWorkerEnv !== false
+						? ["--disable-slash-commands", "--settings", claudeSettingsJson]
+						: spec.ledgerHookFile
+							? ["--settings", claudeSettingsJson]
+							: []),
 					...(mcpConfigJson ? ["--strict-mcp-config", "--mcp-config", mcpConfigJson] : ["--strict-mcp-config"]),
 					...(spec.readOnly
 						? ["--permission-mode", "plan"]
@@ -174,6 +206,7 @@ export class ClaudeCliDriver implements WorkerDriver {
 					let stderr = "";
 					let rawNonJson = "";
 					let streamError = "";
+					let hitMaxTurns = false;
 					let rateLimitRejectedReason = "";
 					let resolvedModel: string | undefined = model;
 					let usage: WorkerTurnResult["usage"] = { durationMs: 0 };
@@ -335,11 +368,12 @@ export class ClaudeCliDriver implements WorkerDriver {
 									spec.onActivity?.({ type: "text", delta: block.text });
 								} else if (block.type === "tool_use") {
 									const name = String(block.name ?? "tool");
-									if (typeof block.id === "string" && block.id) toolNameById.set(block.id, name);
+									const callId = typeof block.id === "string" && block.id ? block.id : undefined;
+									if (callId) toolNameById.set(callId, name);
 									const argsPreview = block.input !== undefined
 										? (typeof block.input === "string" ? block.input : JSON.stringify(block.input)).slice(0, 1024)
 										: undefined;
-									spec.onActivity?.({ type: "tool_call", name, argsPreview, isMcp: isMcpToolName(name) });
+									spec.onActivity?.({ type: "tool_call", name, callId, argsPreview, isMcp: isMcpToolName(name) });
 								}
 							}
 							return;
@@ -348,8 +382,8 @@ export class ClaudeCliDriver implements WorkerDriver {
 							const blocks = Array.isArray(ev.message.content) ? ev.message.content : [];
 							for (const block of blocks) {
 								if (block?.type === "tool_result") {
-									const callId = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
-									const name = toolNameById.get(callId) ?? "tool";
+									const callId = typeof block.tool_use_id === "string" && block.tool_use_id ? block.tool_use_id : undefined;
+									const name = (callId ? toolNameById.get(callId) : undefined) ?? "tool";
 									if (callId) toolNameById.delete(callId);
 									const outRaw = block.content;
 									const outputPreview = outRaw !== undefined
@@ -358,6 +392,7 @@ export class ClaudeCliDriver implements WorkerDriver {
 									spec.onActivity?.({
 										type: "tool_result",
 										name,
+										callId,
 										isError: Boolean(block.is_error),
 										outputPreview,
 										isMcp: isMcpToolName(name),
@@ -369,7 +404,9 @@ export class ClaudeCliDriver implements WorkerDriver {
 						if (ev.type === "result") {
 							if (ev.structured_output !== undefined) structuredOutput = ev.structured_output;
 							if (typeof ev.result === "string" && ev.result.trim()) finalResultText = ev.result;
-							if (ev.is_error) {
+							if (spec.maxTurns && ev.subtype === "error_max_turns") {
+								hitMaxTurns = true;
+							} else if (ev.is_error) {
 								streamError = String(ev.result ?? ev.subtype ?? "claude turn failed");
 							}
 							const u = ev.usage ?? {};
@@ -459,6 +496,10 @@ export class ClaudeCliDriver implements WorkerDriver {
 							: (finalResultText ?? textChunks.join("")).trim();
 						if (wasCancelled) {
 							resolve({ status: "interrupted", finalText, sessionId: currentSessionId, model: resolvedModel, usage });
+							return;
+						}
+						if (hitMaxTurns) {
+							resolve({ status: "yielded", finalText, sessionId: currentSessionId, model: resolvedModel, usage });
 							return;
 						}
 						const combinedErr = [rateLimitRejectedReason, streamError, stderr.trim(), rawNonJson.trim()].filter(Boolean).join("\n");

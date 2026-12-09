@@ -384,6 +384,7 @@ export class GrokAcpDriver implements WorkerDriver {
 			| {
 				readonly kind: "running";
 				readonly chunks: string[];
+				yieldRequested?: boolean;
 				usage?: WorkerTurnResult["usage"];
 				streamedUsage?: {
 					inputTokens: number;
@@ -417,6 +418,10 @@ export class GrokAcpDriver implements WorkerDriver {
 			child.stdin.write(`${JSON.stringify(message)}\n`, (error) => {
 				if (error) failTransport(error);
 			});
+		};
+
+		const sendNotification = (method: string, params: Record<string, unknown>): void => {
+			writeMessage({ jsonrpc: "2.0", method, params });
 		};
 
 		const sendRpc = (method: string, params: Record<string, unknown>): Promise<any> =>
@@ -561,16 +566,20 @@ export class GrokAcpDriver implements WorkerDriver {
 				} else if (update?.sessionUpdate === "tool_call") {
 					const rawName = update.rawInput?.tool_name ?? update.title ?? update.toolCallId ?? "tool";
 					const toolName = String(rawName);
-					if (typeof update.toolCallId === "string" && update.toolCallId) {
-						toolNameByCallId.set(update.toolCallId, toolName);
+					const callId = typeof update.toolCallId === "string" && update.toolCallId ? update.toolCallId : undefined;
+					if (callId) {
+						toolNameByCallId.set(callId, toolName);
 					}
 					const rawArgs = update.rawInput?.tool_input ?? update.rawInput;
 					const argsPreview = rawArgs !== undefined
 						? (typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs)).slice(0, 1024)
 						: undefined;
-					spec.onActivity?.({ type: "tool_call", name: toolName, argsPreview, isMcp: isMcpToolName(toolName) });
-				} else if (update?.sessionUpdate === "tool_call_update" && (update.status === "completed" || update.status === "failed")) {
-					const callId = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
+					spec.onActivity?.({ type: "tool_call", name: toolName, callId, argsPreview, isMcp: isMcpToolName(toolName) });
+				} else if (
+					update?.sessionUpdate === "tool_call_update" &&
+					(update.status === "completed" || update.status === "failed" || update.status === "cancelled")
+				) {
+					const callId = typeof update.toolCallId === "string" && update.toolCallId ? update.toolCallId : undefined;
 					const mappedName = callId ? toolNameByCallId.get(callId) : undefined;
 					const toolName = String(update.rawOutput?.tool_name ?? mappedName ?? update.title ?? callId ?? "tool");
 					if (callId) toolNameByCallId.delete(callId);
@@ -581,7 +590,8 @@ export class GrokAcpDriver implements WorkerDriver {
 					spec.onActivity?.({
 						type: "tool_result",
 						name: toolName,
-						isError: update.status === "failed",
+						callId,
+						isError: update.status === "failed" || update.status === "cancelled",
 						outputPreview,
 						isMcp: update.rawOutput?.type === "MCP" || isMcpToolName(toolName),
 					});
@@ -673,7 +683,7 @@ export class GrokAcpDriver implements WorkerDriver {
 					timeoutMs: opts.timeoutMs,
 					graceMs: 3_000,
 					onCancel: () => {
-						if (acpSessionId) void sendRpc("session/cancel", { sessionId: acpSessionId }).catch(() => {});
+						if (acpSessionId) sendNotification("session/cancel", { sessionId: acpSessionId });
 					},
 				});
 				const formatStreamedUsage = (durationMs: number): WorkerTurnResult["usage"] | undefined => {
@@ -723,8 +733,10 @@ export class GrokAcpDriver implements WorkerDriver {
 								reasoningReported: meta?.reasoningTokens !== undefined,
 								durationMs,
 							};
+					const wasCancelled = Boolean(opts.signal?.aborted || cancel.wasCancelled());
+					const wasYielded = !wasCancelled && (res?.stopReason === "cancelled" || Boolean(turn.yieldRequested));
 					return {
-						status: opts.signal?.aborted || cancel.wasCancelled() ? "interrupted" : "completed",
+						status: wasCancelled ? "interrupted" : wasYielded ? "yielded" : "completed",
 						finalText: turn.chunks.join("").trim(),
 						sessionId: acpSessionId,
 						model: resolvedModel,
@@ -740,6 +752,9 @@ export class GrokAcpDriver implements WorkerDriver {
 					if (opts.signal?.aborted || cancel.wasCancelled()) {
 						return { status: "interrupted", finalText: turn.chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage };
 					}
+					if (turn.yieldRequested && !transportError && !child.killed && child.exitCode === null) {
+						return { status: "yielded", finalText: turn.chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage };
+					}
 					if (quota) {
 						return { status: "rate_limited", finalText: turn.chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage, quotaError: quota, error: raw };
 					}
@@ -751,7 +766,8 @@ export class GrokAcpDriver implements WorkerDriver {
 			},
 			async interrupt(): Promise<void> {
 				if (sessionState.kind === "running" && acpSessionId) {
-					await sendRpc("session/cancel", { sessionId: acpSessionId }).catch(() => {});
+					sessionState.yieldRequested = true;
+					sendNotification("session/cancel", { sessionId: acpSessionId });
 				}
 			},
 			async close(): Promise<void> {

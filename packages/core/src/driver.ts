@@ -126,6 +126,8 @@ export interface WorkerSpawnSpec {
 	networkOff?: boolean;
 	/** Resume an existing vendor CLI session id if supported. */
 	resumeSessionId?: string;
+	/** Optional per-agent JSON drop-file path for opt-in Claude PostToolUse Push-Ledger injection (inert when unset). */
+	ledgerHookFile?: string;
 	/** Optional event hook for streaming tool/text activity into TriggerEngine. */
 	onActivity?: (event: WorkerActivityEvent) => void;
 }
@@ -144,8 +146,8 @@ export type WorkerActivityEvent =
 		compacted?: boolean;
 	}
 	| { type: "text"; delta: string }
-	| { type: "tool_call"; name: string; argsPreview?: string; isMcp?: boolean }
-	| { type: "tool_result"; name: string; isError?: boolean; outputPreview?: string; durationMs?: number; isMcp?: boolean }
+	| { type: "tool_call"; name: string; callId?: string; argsPreview?: string; isMcp?: boolean }
+	| { type: "tool_result"; name: string; callId?: string; isError?: boolean; outputPreview?: string; durationMs?: number; isMcp?: boolean }
 	| { type: "error"; message: string };
 
 export interface WorkerWorkspaceSnapshot {

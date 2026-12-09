@@ -30,6 +30,10 @@ export interface ArmSpec {
 	autoNominate?: boolean;
 	/** Optional arm-level DM mode override ("none" vs "read-write"). */
 	dmsMode?: "none" | "read-write";
+	/** Optional arm-level Push-Ledger notification mode override ("off" vs "push-ledger"). */
+	boardPushMode?: "off" | "push-ledger";
+	/** Optional Push-Ledger cadence/budget overrides when `boardPushMode === "push-ledger"`. */
+	boardPushConfig?: HarnessRunSpec["boardPushConfig"];
 	/** Optional arm-level per-role reasoning effort overrides. */
 	effortPolicyByRole?: Record<string, string>;
 }
@@ -523,6 +527,8 @@ export async function runCampaign(options: CampaignOptions): Promise<CampaignRes
 				sandboxProfile: prepared.sandboxProfile,
 				taskOptions,
 				...(arm.dmsMode !== undefined ? { dmsMode: arm.dmsMode } : {}),
+				...(arm.boardPushMode !== undefined ? { boardPushMode: arm.boardPushMode } : {}),
+				...(arm.boardPushConfig ? { boardPushConfig: arm.boardPushConfig } : {}),
 				...(arm.effortPolicyByRole ? { effortPolicyByRole: arm.effortPolicyByRole } : {}),
 			};
 
