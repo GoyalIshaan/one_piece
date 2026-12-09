@@ -252,7 +252,9 @@ export interface DirectMessage {
 
 export type SteerType = "human" | "parent" | "director" | "insight_fanout";
 
-export type BoardPushMode = "off" | "push-ledger";
+export type BoardPushMode = "off" | "push-ledger" | "jev-feed";
+
+export type FeedInterruptDelivery = "hybrid" | "nudge_only" | "pop_push";
 
 export interface BoardPushPolicy {
 	readonly mode: BoardPushMode;
@@ -260,16 +262,40 @@ export interface BoardPushPolicy {
 	readonly intervalMs?: number;
 	/** Consecutive non-board local tool calls before triggering a ledger push if unread items exist (default 20). */
 	readonly localToolStreakThreshold?: number;
-	/** Minimum cooldown between two live pushes to the same agent (default 45_000 ms; HF Legion `wake.min_gap`). */
+	/** Minimum cooldown between two live pushes to the same agent (default 45_000 ms for push-ledger, 60_000 ms for jev-feed). */
 	readonly minGapMs?: number;
-	/** Hard cap on live pushes per outer handle.runTurn() call (default 12; HF Legion `wake.max`). */
+	/** Hard cap on live pushes per outer handle.runTurn() call (default 12 for push-ledger, 8 for jev-feed). */
 	readonly maxPushesPerTurn?: number;
-	/** Maximum unread posts included in a single ledger push (default 8). */
+	/** Maximum unread posts included in a single ledger push or feed pop (default 8). */
 	readonly maxItemsPerPush?: number;
-	/** Hard UTF-8 byte cap per pushed ledger block (default 2_400 bytes / ~600 tokens). */
+	/** Hard UTF-8 byte cap per pushed ledger/feed block (default 2_400 bytes / ~600 tokens). */
 	readonly maxBytesPerPush?: number;
 	/** Allow safe post-tool_result checkpoint-and-resume on resumable ACP drivers (default true). */
 	readonly allowCheckpointResume?: boolean;
+	/** Arm C (`jev-feed`) interrupt delivery strategy (default "hybrid": nudge on batch size, pop-push on urgent/@mention). */
+	readonly feedInterruptDelivery?: FeedInterruptDelivery;
+	/** Arm C (`jev-feed`) optional fixed batch size override (omit for adaptive volume-scaled threshold: 1 when quiet -> up to 8 when busy). */
+	readonly feedBatchSize?: number;
+	/** Arm C (`jev-feed`) minimum local tool calls since turn start / last board touch before sending a non-urgent batch nudge (default 5). */
+	readonly feedMinToolsBeforeNudge?: number;
+	/** Arm C (`jev-feed`) Jev expected rubric score [0..2] required to enqueue a post into an agent's feed (default 0.65). */
+	readonly feedQueueThreshold?: number;
+	/** Arm C (`jev-feed`) Jev expected rubric score [0..2] required to classify a post as urgent (default 1.55). */
+	readonly feedUrgentThreshold?: number;
+	/** Arm C (`jev-feed`) maximum buffered unread items per agent feed queue (default 32). */
+	readonly feedMaxQueuePerAgent?: number;
+	/** Arm C (`jev-feed`) seed a newly spawned agent's feed with 1 Jev pass over recent unseen global posts (default true). */
+	readonly feedSeedOnSpawn?: boolean;
+	/** Arm C (`jev-feed`) max candidate agents scored per single Jev decide() call (default 20). */
+	readonly feedJevChunkSize?: number;
+	/** Arm C (`jev-feed`) max concurrent in-flight Jev decide() calls across bursty posts (default 4). */
+	readonly feedMaxConcurrentJevCalls?: number;
+	/** Arm C (`jev-feed`) max candidate agents sent to Jev per post via heuristic pre-filter shortlist (default 20). */
+	readonly feedMaxJevCandidatesPerPost?: number;
+	/** Arm C (`jev-feed`) max queued Jev calls waiting for a semaphore slot before instant heuristic fallback (default 16). */
+	readonly feedMaxPendingJevCalls?: number;
+	/** Arm C (`jev-feed`) max ms a routing call may wait in the Jev semaphore queue before heuristic fallback (default 15_000). */
+	readonly feedMaxQueueWaitMs?: number;
 }
 
 export type IncomingAgentEnvelope = Exclusive<

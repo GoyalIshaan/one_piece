@@ -37,6 +37,15 @@ export {
 export { IntegrationPipeline } from "./integration.ts";
 export { SwarmOS, type SpawnedChildOutcome, type SwarmOsConfig } from "./os.ts";
 export {
+	extractPathsFromArgsPreview,
+	isSubstantiveTextChange,
+	PushFeedController,
+	type BoardPushController,
+	type FeedDeliveryKind,
+	type FeedNotifyTrigger,
+	type PushFeedControllerOptions,
+} from "./push-feed.ts";
+export {
 	isBoardToolName,
 	normalizeToolBaseName,
 	PushLedgerController,

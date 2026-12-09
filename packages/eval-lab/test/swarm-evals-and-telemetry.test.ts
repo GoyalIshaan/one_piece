@@ -363,4 +363,60 @@ describe("Arm B Push-Ledger telemetry, silent-compaction guard, and stratified J
 		expect(coveredPosts.has("pst_6")).toBe(true);
 		expect(coveredPosts.size).toBeGreaterThanOrEqual(4);
 	});
+
+	it("tracks Arm C jev-feed routing, exact Jev request count, separate piggyback hints, nudge/pop_push counts, feedReadTokens, and exposure windows", () => {
+		const posts = [
+			{ id: "pst_1", authorAgentId: "agt_a", visibility: "global" as const, title: "P1", body: "Relevant post 1", createdAt: 1000 },
+			{ id: "pst_2", authorAgentId: "agt_a", visibility: "global" as const, title: "P2", body: "Urgent blocker", createdAt: 2000 },
+		];
+		const events: CanonicalEvent[] = [
+			ev(1, 1000, "board.posted", { postId: "pst_1", authorAgentId: "agt_a" }, "agt_a"),
+			// Chunked post route -> 2 Jev requests!
+			ev(2, 1050, "board.feed_routed", { postId: "pst_1", scorer: "jev", jevRequests: 2, evaluatedAgents: 10, enqueuedCount: 2, urgentCount: 0, filteredCount: 8, latencyMs: 15, inputTokens: 600 }),
+			// Spawn seed -> tracked in feedSpawnSeedCount & feedJevRequests, NOT feedRoutedPosts or per-post feedFilteredRate!
+			ev(3, 1070, "board.feed_routed", { postId: "spawn_seed:agt_b", scorer: "jev", jevRequests: 1, isSpawnSeed: true, evaluatedAgents: 1, enqueuedCount: 1, urgentCount: 0, filteredCount: 0, latencyMs: 10, inputTokens: 200 }, "agt_b"),
+			ev(4, 1100, "driver.tool_call", { tool: "bash" }, "agt_b"),
+			ev(5, 1150, "driver.tool_call", { tool: "edit_file" }, "agt_b"),
+			// Free 1-line MCP piggyback hint -> MUST go to feedPiggybackHintCount, NOT ledgerPushCount!
+			ev(6, 1180, "board.feed_notified", { recipientAgentId: "agt_b", via: "mcp_piggyback", deliveryKind: "piggyback_hint", trigger: "mcp_piggyback", postIds: [], queueRemaining: 2, bytes: 64 }, "agt_b"),
+			ev(7, 1185, "mcp.tool_result", { tool: "swarm_users", bytes: 200, notificationBytes: 64 }, "agt_b"),
+			// Live batch nudge -> counts in ledgerPushCount & feedNudgeCount!
+			ev(8, 1200, "board.feed_notified", { recipientAgentId: "agt_b", via: "native_steer", deliveryKind: "nudge", trigger: "batch_size", postIds: [], queueRemaining: 3, bytes: 120 }, "agt_b"),
+			ev(9, 1300, "mcp.tool_call", { tool: "board_feed" }, "agt_b"),
+			ev(10, 1320, "board.feed_popped", { agentId: "agt_b", postIds: ["pst_1"], remainingCount: 0, via: "board_feed" }, "agt_b"),
+			ev(11, 1325, "mcp.tool_result", { tool: "board_feed", bytes: 480, notificationBytes: 0, returnedPostIds: ["pst_1"], emptyResult: false }, "agt_b"),
+			ev(12, 1400, "driver.tool_call", { tool: "edit_file" }, "agt_b"),
+			ev(13, 2000, "board.posted", { postId: "pst_2", authorAgentId: "agt_a" }, "agt_a"),
+			ev(14, 2050, "board.feed_routed", { postId: "pst_2", scorer: "jev", jevRequests: 1, evaluatedAgents: 10, enqueuedCount: 1, urgentCount: 1, filteredCount: 9, latencyMs: 14, inputTokens: 580 }),
+			ev(15, 2100, "board.feed_notified", { recipientAgentId: "agt_b", via: "native_steer", deliveryKind: "pop_push", trigger: "urgent_drop", postIds: ["pst_2"], queueRemaining: 0, bytes: 280 }, "agt_b"),
+			ev(16, 2105, "board.feed_popped", { agentId: "agt_b", postIds: ["pst_2"], remainingCount: 0, via: "pop_push" }, "agt_b"),
+			ev(17, 2200, "driver.tool_call", { tool: "bash" }, "agt_b"),
+		];
+		const m = computeBoardCommMetrics(events, posts.map((p) => ({ id: p.id, authorAgentId: p.authorAgentId })));
+		expect(m.feedRoutedPosts).toBe(2);
+		expect(m.feedSpawnSeedCount).toBe(1);
+		expect(m.feedJevRequests).toBe(4); // 2 + 1 (seed) + 1
+		expect(m.feedJevInputTokens).toBe(1380); // 600 + 200 + 580
+		expect(m.feedFilteredRate).toBeCloseTo(17 / 20, 4); // per-post pairs only, excludes spawn seed
+		expect(m.feedPiggybackHintCount).toBe(1);
+		expect(m.ledgerPushCount).toBe(2); // ONLY live nudge + pop_push (fair vs Arm B!)
+		expect(m.ledgerPushByVia).toEqual({ native_steer: 2 });
+		expect(m.feedNudgeCount).toBe(1);
+		expect(m.feedPopPushCount).toBe(1);
+		expect(m.feedPoppedItems).toBe(2);
+		expect(m.feedReadTokens).toBe(120); // 480 bytes / 4
+		expect(m.notificationTokensInjected).toBe(116); // (64 piggyback + 120 nudge + 280 pop_push) / 4
+		expect(m.uniquePostsExposed).toBe(2);
+
+		const windows = extractPostExposureWindows({
+			runId: "run_arm_c",
+			traceDbPath: "/tmp/trace.db",
+			agents: [],
+			findings: [],
+			posts,
+			events,
+		});
+		expect(windows).toHaveLength(2);
+		expect(windows.map((w) => w.exposureMeta?.viaTool)).toEqual(["board_feed", "feed:native_steer"]);
+	});
 });

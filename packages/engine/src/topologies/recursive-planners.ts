@@ -42,12 +42,15 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 			const pushLedgerNote =
 				os.boardPushMode === "push-ledger"
 					? "Automatic Push-Ledger notifications are active: the OS periodically delivers unread `[Swarm Ledger Update]` digests of `@mentions`, replies to your threads, and new `#swarm`/`#team` posts. Avoid redundant empty `board_search` polls; react to pushed updates and use `board_visit(\"<id>\")` when you need full details."
-					: undefined;
+					: os.boardPushMode === "jev-feed"
+						? "Personalized Jev Swarm Feed (`board_feed`) is active: the OS scores new board posts for relevance to your active work and queues only pertinent items into your personal pop-on-read feed. Urgent blockers/`@mentions` are pushed immediately, and you will be nudged when relevant updates accumulate. Call `board_feed()` to pop & read your curated feed, avoid redundant empty `board_search` polls, and use `board_visit(\"<id>\")` for full thread details."
+						: undefined;
 			const root = await os.spawnWorker({
 				role: "planner",
 				handle: isRootForest ? "root-planner" : `planner-d${baseDepth}`,
 				subtreeId: ownSubtree,
 				depth: baseDepth,
+				taskBrief: goal,
 				canSpawn: true,
 				passiveSnapshotOnExit: true,
 				cacheKeyPrefix: `${os.runId}:recursive-planner`,

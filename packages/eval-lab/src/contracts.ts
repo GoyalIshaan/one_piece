@@ -222,9 +222,9 @@ export interface HarnessRunSpec {
 	taskOptions?: Record<string, string>;
 	/** Optional run-level DM exposure policy ("none" disables private dm_send/dm_inbox across the run). */
 	dmsMode?: "none" | "read-write";
-	/** Optional run-level Push-Ledger notification mode ("off" default; "push-ledger" enables Arm B). */
-	boardPushMode?: "off" | "push-ledger";
-	/** Optional Push-Ledger cadence/budget overrides when `boardPushMode === "push-ledger"`. */
+	/** Optional run-level board notification mode ("off" default; "push-ledger" = Arm B; "jev-feed" = Arm C). */
+	boardPushMode?: "off" | "push-ledger" | "jev-feed";
+	/** Optional cadence/budget/relevance overrides when `boardPushMode !== "off"`. */
 	boardPushConfig?: {
 		intervalMs?: number;
 		localToolStreakThreshold?: number;
@@ -233,6 +233,14 @@ export interface HarnessRunSpec {
 		maxItemsPerPush?: number;
 		maxBytesPerPush?: number;
 		allowCheckpointResume?: boolean;
+		feedInterruptDelivery?: "hybrid" | "nudge_only" | "pop_push";
+		feedBatchSize?: number;
+		feedMinToolsBeforeNudge?: number;
+		feedQueueThreshold?: number;
+		feedUrgentThreshold?: number;
+		feedMaxQueuePerAgent?: number;
+		feedSeedOnSpawn?: boolean;
+		feedJevChunkSize?: number;
 	};
 	/** Optional per-role reasoning effort overrides (e.g. `{ planner: "medium", worker: "high" }`). */
 	effortPolicyByRole?: Record<string, string>;
@@ -446,14 +454,32 @@ export interface BoardMechanismTelemetry {
 	medianTunnelVisionStreak?: number;
 	/** Distinct non-author board posts surfaced to agents via `mcp.tool_result` (`returnedPostIds`) or `board.ledger_pushed`. */
 	uniquePostsExposed?: number;
-	/** Push-Ledger mode active during this run ("off" | "push-ledger"). */
-	boardPushMode?: "off" | "push-ledger";
-	/** Total Arm B Push-Ledger deliveries emitted during this run. */
+	/** Board notification mode active during this run ("off" | "push-ledger" | "jev-feed"). */
+	boardPushMode?: "off" | "push-ledger" | "jev-feed";
+	/** Total Arm B Push-Ledger deliveries (or Arm C feed notifications) emitted during this run. */
 	ledgerPushCount?: number;
-	/** Breakdown of Push-Ledger deliveries by delivery path (`mcp_piggyback`, `native_steer`, `claude_hook`, `checkpoint_resume`). */
+	/** Breakdown of Push-Ledger / Feed deliveries by delivery path (`mcp_piggyback`, `native_steer`, `claude_hook`, `checkpoint_resume`). */
 	ledgerPushByVia?: Record<string, number>;
-	/** Maximum consecutive non-board work calls without EITHER a board tool call OR a Push-Ledger delivery. */
+	/** Maximum consecutive non-board work calls without EITHER a board tool call OR a live push/feed notification. */
 	maxUninformedStreak?: number;
+	/** Arm C (`jev-feed`) posts routed through the personalized relevance router (excludes spawn seeds). */
+	feedRoutedPosts?: number;
+	/** Arm C (`jev-feed`) spawn-seeding passes run when new workers join mid-run. */
+	feedSpawnSeedCount?: number;
+	/** Arm C (`jev-feed`) exact Jev API decide() requests issued for feed routing & spawn seeding. */
+	feedJevRequests?: number;
+	/** Arm C (`jev-feed`) total Jev input tokens consumed for feed routing & spawn seeding. */
+	feedJevInputTokens?: number;
+	/** Arm C (`jev-feed`) fraction of evaluated per-post (post, agent) pairs filtered out below threshold (`0..1`). */
+	feedFilteredRate?: number;
+	/** Arm C (`jev-feed`) live 1-line nudge interrupts sent to agents. */
+	feedNudgeCount?: number;
+	/** Arm C (`jev-feed`) direct urgent pop-push deliveries sent to agents. */
+	feedPopPushCount?: number;
+	/** Arm C (`jev-feed`) free 1-line MCP piggyback hints (tracked separately from live interrupts in `ledgerPushCount`). */
+	feedPiggybackHintCount?: number;
+	/** Arm C (`jev-feed`) total posts popped by agents via `board_feed` or `pop_push`. */
+	feedPoppedItems?: number;
 }
 
 export interface ForestMechanismTelemetry {

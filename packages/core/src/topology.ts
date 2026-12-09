@@ -482,6 +482,10 @@ interface SpawnWorkerRequestBase {
 	/** Optional reasoning effort level for this worker (clamped to driver's supported levels). */
 	effort?: ReasoningEffort;
 	maxTurns?: number;
+	/** Optional explicit task brief passed to personalized feed/routing controllers (avoids scraping board-digest headers from prompts). */
+	taskBrief?: string;
+	/** Optional file/directory paths owned by this agent (used for relevance routing and conflict guards). */
+	ownedPaths?: readonly string[];
 	/** Explicit tool menu exposed to this worker via MCP / in-process bridge. */
 	tools?: ToolDefinition[];
 	/** Explicit curated skill names to pre-bind into this worker's static prompt. */

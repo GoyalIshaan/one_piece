@@ -44,6 +44,12 @@ const { values } = parseArgs({
 		"board-push-min-gap-ms": { type: "string" },
 		"board-push-max-bytes": { type: "string" },
 		"no-board-push-checkpoint-resume": { type: "boolean", default: false },
+		"feed-delivery": { type: "string" },
+		"feed-batch-size": { type: "string" },
+		"feed-min-tools": { type: "string" },
+		"feed-queue-threshold": { type: "string" },
+		"feed-urgent-threshold": { type: "string" },
+		"no-feed-seed-on-spawn": { type: "boolean", default: false },
 		"arm-label": { type: "string" },
 		topology: { type: "string" },
 		n: { type: "string" },
@@ -74,10 +80,16 @@ if (!dmsSchedule.length) {
 }
 
 const boardPushMode = values["board-push-mode"] ?? cfg.swarm?.board_push_mode ?? "off";
-if (boardPushMode !== "off" && boardPushMode !== "push-ledger") {
-	throw new Error(`Unknown --board-push-mode "${boardPushMode}". Supported: off, push-ledger`);
+if (boardPushMode !== "off" && boardPushMode !== "push-ledger" && boardPushMode !== "jev-feed") {
+	throw new Error(`Unknown --board-push-mode "${boardPushMode}". Supported: off, push-ledger, jev-feed`);
 }
-const armLabel = values["arm-label"] ?? (boardPushMode === "push-ledger" ? "arm-b-push-ledger" : `base-${waveKey}`);
+const armLabel =
+	values["arm-label"] ??
+	(boardPushMode === "jev-feed"
+		? "arm-c-jev-feed"
+		: boardPushMode === "push-ledger"
+			? "arm-b-push-ledger"
+			: `base-${waveKey}`);
 
 const topology = values.topology ?? cfg.swarm?.topology ?? "recursive-planners";
 const nVal = String(values.n ?? cfg.swarm?.n ?? 64);
@@ -130,8 +142,8 @@ function renderDigest(entries) {
 		"",
 		`Config: \`${configPath}\` · Topology: \`${topology}\` · Target Scale: \`N=${nVal}\` · Push Mode: \`${boardPushMode}\` · Budget: **Uncapped**`,
 		"",
-		"| Task | Run | DMs | Push Mode | Ledger Pushes | Push Via | Score | AULC | Total Tok | Fresh In | KV Hit | Cumul KV | Silent Comp | Post-Comp Miss | Board W/R Tok | Piggyback Tok | DMs | Empty Poll | Max Tunnel | Max Uninformed | Jev Adopt | Med Lat | Agents (Peak) | Conflicts | Coverage | Active (s) |",
-		"| --- | ---: | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: | ---: |",
+		"| Task | Run | DMs | Push Mode | Ledger Pushes | Push Via | Feed R Tok | Feed Filt / Nudge / Pop | Score | AULC | Total Tok | Fresh In | KV Hit | Cumul KV | Silent Comp | Post-Comp Miss | Board W/R Tok | Piggyback Tok | DMs | Empty Poll | Max Tunnel | Max Uninformed | Jev Adopt | Med Lat | Agents (Peak) | Conflicts | Coverage | Active (s) |",
+		"| --- | ---: | --- | --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: | ---: | ---: |",
 	];
 	for (const e of entries) {
 		const c = e.scorecard;
@@ -157,8 +169,12 @@ function renderDigest(entries) {
 				: "—";
 		const pushModeStr = b.boardPushMode ?? e.boardPushMode ?? "off";
 		const maxUninfStr = b.maxUninformedStreak ?? b.maxTunnelVisionStreak ?? 0;
+		const feedSummaryStr =
+			typeof b.feedRoutedPosts === "number" && b.feedRoutedPosts > 0
+				? `${((b.feedFilteredRate ?? 0) * 100).toFixed(0)}% / ${b.feedNudgeCount ?? 0} / ${b.feedPoppedItems ?? 0}`
+				: "—";
 		lines.push(
-			`| ${c.taskId} | #${e.runIndex} (s${c.reproducibility.seed}) | ${e.dmsMode} | ${pushModeStr} | ${b.ledgerPushCount ?? 0} | ${pushViaStr} | ${c.deliveredScore.toFixed(3)} | ${(c.anytime?.aulcTokens ?? 0).toFixed(3)} | ${c.tokens.total.toLocaleString()} | ${(c.tokens.freshInput ?? 0).toLocaleString()} | ${((c.tokens.cacheHitRate ?? 0) * 100).toFixed(1)}% | ${(c.tokens.cumulativeContextTokens ?? 0).toLocaleString()} | ${c.dynamics.inferredSilentCompactions ?? 0} | ${(c.tokens.postCompactionCacheMissTokens ?? 0).toLocaleString()} | ${b.boardWriteTokens ?? 0}/${b.boardReadTokens ?? 0} | ${b.notificationTokensInjected ?? 0} | ${b.dmCount ?? 0} | ${((b.emptyPollRate ?? 0) * 100).toFixed(1)}% | ${b.maxTunnelVisionStreak ?? 0} | ${maxUninfStr} | ${jevAdoptStr} | ${jevLatStr} | ${f.totalAgentsSpawned ?? c.dynamics.agentCount} (${c.dynamics.peakParallelism}) | ${integ.conflictsDetected ?? 0} | ${cov} | ${activeSec}s |`,
+			`| ${c.taskId} | #${e.runIndex} (s${c.reproducibility.seed}) | ${e.dmsMode} | ${pushModeStr} | ${b.ledgerPushCount ?? 0} | ${pushViaStr} | ${b.feedReadTokens ?? 0} | ${feedSummaryStr} | ${c.deliveredScore.toFixed(3)} | ${(c.anytime?.aulcTokens ?? 0).toFixed(3)} | ${c.tokens.total.toLocaleString()} | ${(c.tokens.freshInput ?? 0).toLocaleString()} | ${((c.tokens.cacheHitRate ?? 0) * 100).toFixed(1)}% | ${(c.tokens.cumulativeContextTokens ?? 0).toLocaleString()} | ${c.dynamics.inferredSilentCompactions ?? 0} | ${(c.tokens.postCompactionCacheMissTokens ?? 0).toLocaleString()} | ${b.boardWriteTokens ?? 0}/${b.boardReadTokens ?? 0} | ${b.notificationTokensInjected ?? 0} | ${b.dmCount ?? 0} | ${((b.emptyPollRate ?? 0) * 100).toFixed(1)}% | ${b.maxTunnelVisionStreak ?? 0} | ${maxUninfStr} | ${jevAdoptStr} | ${jevLatStr} | ${f.totalAgentsSpawned ?? c.dynamics.agentCount} (${c.dynamics.peakParallelism}) | ${integ.conflictsDetected ?? 0} | ${cov} | ${activeSec}s |`,
 		);
 	}
 	return lines.join("\n") + "\n";
@@ -209,6 +225,12 @@ for (const taskId of tasks) {
 		if (values["board-push-min-gap-ms"]) cliArgs.push("--board-push-min-gap-ms", values["board-push-min-gap-ms"]);
 		if (values["board-push-max-bytes"]) cliArgs.push("--board-push-max-bytes", values["board-push-max-bytes"]);
 		if (values["no-board-push-checkpoint-resume"]) cliArgs.push("--no-board-push-checkpoint-resume");
+		if (values["feed-delivery"]) cliArgs.push("--feed-delivery", values["feed-delivery"]);
+		if (values["feed-batch-size"]) cliArgs.push("--feed-batch-size", values["feed-batch-size"]);
+		if (values["feed-min-tools"]) cliArgs.push("--feed-min-tools", values["feed-min-tools"]);
+		if (values["feed-queue-threshold"]) cliArgs.push("--feed-queue-threshold", values["feed-queue-threshold"]);
+		if (values["feed-urgent-threshold"]) cliArgs.push("--feed-urgent-threshold", values["feed-urgent-threshold"]);
+		if (values["no-feed-seed-on-spawn"]) cliArgs.push("--no-feed-seed-on-spawn");
 		if (values.effort) cliArgs.push("--effort", values.effort);
 		if (values["effort-by-role"]) cliArgs.push("--effort-by-role", values["effort-by-role"]);
 		for (const o of values.opt ?? []) cliArgs.push("--opt", o);

@@ -89,7 +89,8 @@ async function main(): Promise<void> {
 				"  run --task <id> [--rungs solo,silent_bon,swarm] [--topology pull-refinery] [--topologies a,b] [--n 2] [--seeds 1..5]",
 				"      [--budget-tokens 120000] [--wall-ms 300000] [--active-ms 300000] [--worker-timeout-ms 180000] [--budget-mode tokens|active_runtime|wall_clock] [--opt key=val]",
 				"      [--no-field-guide] [--no-semantic-repair] [--no-dms | --dms-mode read-write|none] [--effort low|medium|high|xhigh|max]",
-				"      [--board-push-mode off|push-ledger] [--board-push-interval-ms <ms>] [--board-push-tool-streak <n>] [--board-push-min-gap-ms <ms>] [--board-push-max-bytes <n>] [--no-board-push-checkpoint-resume]",
+				"      [--board-push-mode off|push-ledger|jev-feed] [--board-push-interval-ms <ms>] [--board-push-tool-streak <n>] [--board-push-min-gap-ms <ms>] [--board-push-max-bytes <n>] [--no-board-push-checkpoint-resume]",
+				"      [--feed-delivery hybrid|nudge_only|pop_push] [--feed-batch-size <n>] [--feed-min-tools <n>] [--feed-queue-threshold <float>] [--feed-urgent-threshold <float>] [--no-feed-seed-on-spawn]",
 				"      [--effort-by-role planner=medium,worker=high] [--out <dir>] [--adapter mock:reference|mock:starter|v2]",
 				"      [--drivers codex,gemini,grok-acp[:model],grok-cli[:model]] [--deny-read <path> ...]",
 				"  correlate --dirs <dir1,dir2,...> [--out <report.md>]  Compute proxy-to-long-horizon rank correlations",
@@ -232,33 +233,71 @@ async function main(): Promise<void> {
 				? dmsModeFlag
 				: undefined;
 		const boardPushModeRaw = parseFlag(rest, "--board-push-mode");
-		if (boardPushModeRaw !== undefined && boardPushModeRaw !== "off" && boardPushModeRaw !== "push-ledger") {
-			throw new Error(`Unknown --board-push-mode "${boardPushModeRaw}". Supported: off, push-ledger`);
+		if (
+			boardPushModeRaw !== undefined &&
+			boardPushModeRaw !== "off" &&
+			boardPushModeRaw !== "push-ledger" &&
+			boardPushModeRaw !== "jev-feed"
+		) {
+			throw new Error(`Unknown --board-push-mode "${boardPushModeRaw}". Supported: off, push-ledger, jev-feed`);
 		}
-		const boardPushMode: "off" | "push-ledger" | undefined = boardPushModeRaw;
+		const boardPushMode: "off" | "push-ledger" | "jev-feed" | undefined = boardPushModeRaw;
 		const parseOptionalPositiveInt = (flag: string): number | undefined => {
 			const raw = parseFlag(rest, flag);
 			if (raw === undefined) return undefined;
 			const n = Number(raw);
 			return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
 		};
+		const parseOptionalNumber = (flag: string): number | undefined => {
+			const raw = parseFlag(rest, flag);
+			if (raw === undefined) return undefined;
+			const n = Number(raw);
+			return Number.isFinite(n) && n >= 0 ? n : undefined;
+		};
 		const boardPushIntervalMs = parseOptionalPositiveInt("--board-push-interval-ms");
 		const boardPushToolStreak = parseOptionalPositiveInt("--board-push-tool-streak");
 		const boardPushMinGapMs = parseOptionalPositiveInt("--board-push-min-gap-ms");
 		const boardPushMaxBytes = parseOptionalPositiveInt("--board-push-max-bytes");
 		const noCheckpointResume = rest.includes("--no-board-push-checkpoint-resume");
+		const feedDeliveryRaw = parseFlag(rest, "--feed-delivery");
+		if (
+			feedDeliveryRaw !== undefined &&
+			feedDeliveryRaw !== "hybrid" &&
+			feedDeliveryRaw !== "nudge_only" &&
+			feedDeliveryRaw !== "pop_push"
+		) {
+			throw new Error(`Unknown --feed-delivery "${feedDeliveryRaw}". Supported: hybrid, nudge_only, pop_push`);
+		}
+		const feedInterruptDelivery: "hybrid" | "nudge_only" | "pop_push" | undefined = feedDeliveryRaw;
+		const feedBatchSize = parseOptionalPositiveInt("--feed-batch-size");
+		const feedMinToolsBeforeNudge = parseOptionalPositiveInt("--feed-min-tools");
+		const feedQueueThreshold = parseOptionalNumber("--feed-queue-threshold");
+		const feedUrgentThreshold = parseOptionalNumber("--feed-urgent-threshold");
+		const noFeedSeedOnSpawn = rest.includes("--no-feed-seed-on-spawn");
 		const boardPushConfig =
 			boardPushIntervalMs !== undefined ||
 			boardPushToolStreak !== undefined ||
 			boardPushMinGapMs !== undefined ||
 			boardPushMaxBytes !== undefined ||
-			noCheckpointResume
+			noCheckpointResume ||
+			feedInterruptDelivery !== undefined ||
+			feedBatchSize !== undefined ||
+			feedMinToolsBeforeNudge !== undefined ||
+			feedQueueThreshold !== undefined ||
+			feedUrgentThreshold !== undefined ||
+			noFeedSeedOnSpawn
 				? {
 					...(boardPushIntervalMs !== undefined ? { intervalMs: boardPushIntervalMs } : {}),
 					...(boardPushToolStreak !== undefined ? { localToolStreakThreshold: boardPushToolStreak } : {}),
 					...(boardPushMinGapMs !== undefined ? { minGapMs: boardPushMinGapMs } : {}),
 					...(boardPushMaxBytes !== undefined ? { maxBytesPerPush: boardPushMaxBytes } : {}),
 					...(noCheckpointResume ? { allowCheckpointResume: false } : {}),
+					...(feedInterruptDelivery !== undefined ? { feedInterruptDelivery } : {}),
+					...(feedBatchSize !== undefined ? { feedBatchSize } : {}),
+					...(feedMinToolsBeforeNudge !== undefined ? { feedMinToolsBeforeNudge } : {}),
+					...(feedQueueThreshold !== undefined ? { feedQueueThreshold } : {}),
+					...(feedUrgentThreshold !== undefined ? { feedUrgentThreshold } : {}),
+					...(noFeedSeedOnSpawn ? { feedSeedOnSpawn: false } : {}),
 				}
 				: undefined;
 		const globalEffortRaw = parseFlag(rest, "--effort")?.trim().toLowerCase();
