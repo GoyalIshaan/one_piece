@@ -51,6 +51,15 @@ export {
 	SwarmDmService,
 } from "./dms.ts";
 export {
+	type AgentLedgerState,
+	BoardNotificationLedger,
+	type BoardNotificationLedgerOptions,
+	type CollectDeltaOptions,
+	type LedgerDelta,
+	type LedgerDeltaItem,
+	type LedgerEntryCategory,
+} from "./ledger.ts";
+export {
 	computeCitationCounts,
 	computePostSignals,
 	type PostSignalSummary,

@@ -8,6 +8,7 @@ import type {
 	ArtifactRecord,
 	BoardPost,
 	BoardPostKind,
+	BoardPushMode,
 	BoardReactionKind,
 	BoardVisibility,
 	BoundOverride,
@@ -687,6 +688,8 @@ export interface SwarmOsApi {
 	readonly reddit?: SwarmRedditService;
 	/** Optional run-level DM exposure policy ("none" disables private dm_send/dm_inbox tools across the run). */
 	readonly dmsMode?: "none" | "read-write";
+	/** Optional run-level Push-Ledger notification mode ("off" default; "push-ledger" enables Arm B). */
+	readonly boardPushMode?: BoardPushMode;
 	readonly scheduler: ResourceScheduler;
 	readonly secrets: SecretBroker;
 	readonly trust: TrustService;

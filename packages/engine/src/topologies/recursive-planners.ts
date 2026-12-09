@@ -39,6 +39,10 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 			});
 
 			const dmAllowed = os.dmsMode !== "none";
+			const pushLedgerNote =
+				os.boardPushMode === "push-ledger"
+					? "Automatic Push-Ledger notifications are active: the OS periodically delivers unread `[Swarm Ledger Update]` digests of `@mentions`, replies to your threads, and new `#swarm`/`#team` posts. Avoid redundant empty `board_search` polls; react to pushed updates and use `board_visit(\"<id>\")` when you need full details."
+					: undefined;
 			const root = await os.spawnWorker({
 				role: "planner",
 				handle: isRootForest ? "root-planner" : `planner-d${baseDepth}`,
@@ -73,6 +77,7 @@ export function recursivePlannersTopology(opts: RecursivePlannersOptions = {}): 
 						? "3. Share discoveries, blockers, and dead-ends via Swarm Reddit (`board_post` with flair `kind` on `#swarm` or `#team-<subtree>`, `board_react` to endorse helpful peer posts, `swarm_users` to inspect teammates, and `dm_send`/`dm_inbox` for private 1:1 questions); crosspost verified child findings from `#team-X` up to `#swarm` with `board_post(quote_post_id=..., channel='swarm')`, and mark stale claims `outdated: true` via `board_edit`."
 						: "3. Share discoveries, blockers, and dead-ends via Swarm Reddit (`board_post` with flair `kind` on `#swarm` or `#team-<subtree>`, `board_react` to endorse helpful peer posts, `board_search`/`board_visit`/`board_wait`, and `swarm_users` to inspect teammates); crosspost verified child findings from `#team-X` up to `#swarm` with `board_post(quote_post_id=..., channel='swarm')`, and mark stale claims `outdated: true` via `board_edit`.",
 					"4. Solve compact tasks directly in your own worktree when decomposition is unnecessary; for large multi-module or large-corpus tasks, recursively decompose into sub-planners and leaf workers so broad work executes in parallel.",
+					...(pushLedgerNote ? [pushLedgerNote] : []),
 					"All committed branches across your forest are automatically snapshotted, verified, and mechanically assembled onto trunk at closeout.",
 				].join("\n"),
 			});

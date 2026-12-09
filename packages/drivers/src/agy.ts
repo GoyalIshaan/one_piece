@@ -229,7 +229,7 @@ export class AgyAcpDriver implements WorkerDriver {
 		let resolvedModel: string | undefined = spec.model ?? this.config.model;
 		type AgySessionState =
 			| { readonly kind: "idle" }
-			| { readonly kind: "running"; readonly chunks: string[]; streamedTotalTokens: number }
+			| { readonly kind: "running"; readonly chunks: string[]; streamedTotalTokens: number; yieldRequested?: boolean }
 			| { readonly kind: "closed" };
 		let sessionState: AgySessionState = { kind: "idle" };
 		const resetToIdle = (): void => {
@@ -253,6 +253,10 @@ export class AgyAcpDriver implements WorkerDriver {
 			child.stdin.write(`${JSON.stringify(message)}\n`, (error) => {
 				if (error) failTransport(error);
 			});
+		};
+
+		const sendNotification = (method: string, params: Record<string, unknown>): void => {
+			writeMessage({ jsonrpc: "2.0", method, params });
 		};
 
 		const sendRpc = (method: string, params: Record<string, unknown>): Promise<any> =>
@@ -329,13 +333,18 @@ export class AgyAcpDriver implements WorkerDriver {
 					spec.onActivity?.({ type: "text", delta: update.content.text });
 				} else if (update?.sessionUpdate === "tool_call") {
 					const norm = normalizeTool(update);
+					const callId = typeof update.toolCallId === "string" && update.toolCallId ? update.toolCallId : undefined;
 					const argsRaw = update.rawInput ?? update.arguments ?? update.input;
 					const argsPreview = argsRaw !== undefined
 						? (typeof argsRaw === "string" ? argsRaw : JSON.stringify(argsRaw)).slice(0, 1024)
 						: norm.fallbackArgs;
-					spec.onActivity?.({ type: "tool_call", name: norm.name, argsPreview, isMcp: norm.isMcp });
-				} else if (update?.sessionUpdate === "tool_call_update" && (update.status === "completed" || update.status === "failed")) {
+					spec.onActivity?.({ type: "tool_call", name: norm.name, callId, argsPreview, isMcp: norm.isMcp });
+				} else if (
+					update?.sessionUpdate === "tool_call_update" &&
+					(update.status === "completed" || update.status === "failed" || update.status === "cancelled")
+				) {
 					const norm = normalizeTool(update);
+					const callId = typeof update.toolCallId === "string" && update.toolCallId ? update.toolCallId : undefined;
 					const outRaw = update.rawOutput ?? update.content;
 					const outputPreview = outRaw !== undefined
 						? (typeof outRaw === "string" ? outRaw : JSON.stringify(outRaw)).slice(0, 500)
@@ -343,7 +352,8 @@ export class AgyAcpDriver implements WorkerDriver {
 					spec.onActivity?.({
 						type: "tool_result",
 						name: norm.name,
-						isError: update.status === "failed",
+						callId,
+						isError: update.status === "failed" || update.status === "cancelled",
 						outputPreview,
 						isMcp: norm.isMcp,
 					});
@@ -436,7 +446,7 @@ export class AgyAcpDriver implements WorkerDriver {
 					timeoutMs: opts.timeoutMs,
 					graceMs: 3_000,
 					onCancel: () => {
-						if (acpSessionId) void sendRpc("session/cancel", { sessionId: acpSessionId }).catch(() => {});
+						if (acpSessionId) sendNotification("session/cancel", { sessionId: acpSessionId });
 					},
 				});
 				const fallbackUsage = (durationMs: number): WorkerTurnResult["usage"] =>
@@ -463,6 +473,16 @@ export class AgyAcpDriver implements WorkerDriver {
 						: fallbackUsage(durationMs);
 					const finalText = turn.chunks.join("").trim();
 					const wasCancelled = Boolean(opts.signal?.aborted || cancel.wasCancelled());
+					const wasYielded = !wasCancelled && (res?.stopReason === "cancelled" || Boolean(turn.yieldRequested));
+					if (wasYielded) {
+						return {
+							status: "yielded",
+							finalText,
+							sessionId: acpSessionId,
+							model: resolvedModel,
+							usage,
+						};
+					}
 					// Detect soft-text quota banners emitted by agy-acp as normal assistant replies with 0 tokens
 					// (e.g. "⚠ Third-party quota reached. Please switch to Gemini models... Resets in 3h24m9s.").
 					if (!wasCancelled && !usage?.totalTokens && finalText.length > 0 && finalText.length <= 500) {
@@ -493,6 +513,9 @@ export class AgyAcpDriver implements WorkerDriver {
 					if (opts.signal?.aborted || cancel.wasCancelled()) {
 						return { status: "interrupted", finalText: turn.chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage };
 					}
+					if (turn.yieldRequested && !transportError && !child.killed && child.exitCode === null) {
+						return { status: "yielded", finalText: turn.chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage };
+					}
 					if (quota) {
 						return { status: "rate_limited", finalText: turn.chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage, quotaError: quota, error: raw };
 					}
@@ -504,7 +527,8 @@ export class AgyAcpDriver implements WorkerDriver {
 			},
 			async interrupt(): Promise<void> {
 				if (sessionState.kind === "running" && acpSessionId) {
-					await sendRpc("session/cancel", { sessionId: acpSessionId }).catch(() => {});
+					sessionState.yieldRequested = true;
+					sendNotification("session/cancel", { sessionId: acpSessionId });
 				}
 			},
 			async close(): Promise<void> {
