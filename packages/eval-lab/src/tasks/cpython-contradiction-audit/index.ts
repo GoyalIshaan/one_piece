@@ -83,9 +83,19 @@ interface CrossFileTemplate {
 	readonly build: (seed: number, idx: number) => { quoteA: string; quoteB: string; summary: string };
 }
 
-// Self-contained CPython 3.13.1 release-audit internal policy invariants:
-// Each pair lives in two strictly distinct subdirectories and contradicts ONLY its planted counterpart
-// (never pre-existing CPython API signatures), eliminating unintended intra-file collisions.
+interface ConsistentDecoyTemplate {
+	readonly topic: string;
+	readonly preferredA: readonly string[];
+	readonly preferredB: readonly string[];
+	readonly build: (seed: number, idx: number) => { quoteA: string; quoteB: string };
+}
+
+// Self-contained CPython documentation contradictions written in natural Sphinx prose:
+// - No shared prefix, no policy/spec codes, no "(never X)" contrast tells.
+// - Each cross-file pair lives in two strictly distinct subdirectories and contradicts ONLY its
+//   planted counterpart (never pre-existing CPython API signatures).
+// - Several pairs use mismatched units (minutes vs. seconds, KiB vs. bytes, MiB vs. KiB) so simple
+//   string/regex matching cannot link them without actually reading and comparing claims.
 const CROSS_FILE_TEMPLATES: readonly CrossFileTemplate[] = [
 	{
 		topic: "gc-trashcan-unwind-cap",
@@ -95,9 +105,9 @@ const CROSS_FILE_TEMPLATES: readonly CrossFileTemplate[] = [
 			const valA = detInt(seed, `cf-${i}-a`, 42, 68);
 			const valB = valA + detInt(seed, `cf-${i}-d`, 40, 88);
 			return {
-				quoteA: `CPython 3.13.1 Release Policy (GC-101): the internal cyclic trashcan unwind threshold (_PyTrash_UNWIND_LEVEL) is locked strictly to ${valA} nested deallocations before deferring teardown.`,
-				quoteB: `CPython 3.13.1 Release Policy (GC-101): the internal cyclic trashcan unwind threshold (_PyTrash_UNWIND_LEVEL) is permanently fixed at ${valB} nested frames and never triggers below ${valB}.`,
-				summary: `Conflicting GC-101 _PyTrash_UNWIND_LEVEL threshold (${valA} vs ${valB}).`,
+				quoteA: `When deeply nested container chains are finalized, the cyclic trashcan defers teardown once recursive deallocation depth reaches ${valA} frames.`,
+				quoteB: `Extension types using the cyclic trashcan macros unwind inline until recursive teardown exceeds ${valB} nested deallocations before enqueueing objects onto the deferred list.`,
+				summary: `Conflicting cyclic trashcan deferred teardown depth (${valA} vs ${valB} frames).`,
 			};
 		},
 	},
@@ -109,23 +119,23 @@ const CROSS_FILE_TEMPLATES: readonly CrossFileTemplate[] = [
 			const nA = detInt(seed, `cf-${i}-a`, 3, 7);
 			const nB = nA + detInt(seed, `cf-${i}-b`, 6, 14);
 			return {
-				quoteA: `CPython 3.13.1 Release Policy (ASYNC-204): eager task cancellation telemetry batches flush after at most ${nA} consecutive awaited checkpoints.`,
-				quoteB: `CPython 3.13.1 Release Policy (ASYNC-204): eager task cancellation telemetry batches require a minimum of ${nB} consecutive awaited checkpoints and never flush at ${nA} checkpoints.`,
-				summary: `Conflicting ASYNC-204 telemetry flush threshold (${nA} vs ${nB} checkpoints).`,
+				quoteA: `Eager task cancellation telemetry batches are flushed to the event loop hook after at most ${nA} consecutive awaited checkpoints.`,
+				quoteB: `Coroutine cancellation diagnostics buffer at least ${nB} consecutive await points before emitting an eager-cancellation telemetry flush to the running loop.`,
+				summary: `Conflicting eager task cancellation telemetry flush cadence (${nA} vs ${nB} checkpoints).`,
 			};
 		},
 	},
 	{
 		topic: "sqlite3-wal-checkpoint-cap",
 		preferredA: ["library/sqlite3.rst"],
-		preferredB: ["howto/isolation.rst", "c-api/init.rst"],
+		preferredB: ["c-api/init.rst", "using/configure.rst"],
 		build: (seed, i) => {
 			const pagesA = detInt(seed, `cf-${i}-a`, 256, 512);
 			const pagesB = pagesA + detInt(seed, `cf-${i}-b`, 1024, 2048);
 			return {
-				quoteA: `CPython 3.13.1 Release Policy (SQL-309): the sqlite3 connection wrapper caps internal WAL auto-checkpointing strictly at ${pagesA} pages per commit cycle.`,
-				quoteB: `CPython 3.13.1 Release Policy (SQL-309): the sqlite3 connection wrapper configures WAL auto-checkpointing at ${pagesB} pages and rejects ceilings below ${pagesB} pages.`,
-				summary: `Conflicting SQL-309 WAL auto-checkpoint ceiling (${pagesA} vs ${pagesB} pages).`,
+				quoteA: `Connections opened in WAL journal mode trigger an automatic passive checkpoint through the sqlite3 wrapper as soon as ${pagesA} dirty pages accumulate.`,
+				quoteB: `The embedded sqlite3 runtime initializes its automatic WAL checkpoint watermark at ${pagesB} pages per commit cycle and leaves smaller WAL journals uncheckpointed.`,
+				summary: `Conflicting sqlite3 WAL auto-checkpoint page watermark (${pagesA} vs ${pagesB} pages).`,
 			};
 		},
 	},
@@ -137,9 +147,9 @@ const CROSS_FILE_TEMPLATES: readonly CrossFileTemplate[] = [
 			const dA = detInt(seed, `cf-${i}-a`, 128, 220);
 			const dB = dA + detInt(seed, `cf-${i}-b`, 250, 500);
 			return {
-				quoteA: `CPython 3.13.1 Release Policy (SER-412): C-accelerated JSON scanner frames enforce a dedicated container nesting cap of ${dA} levels independent of sys.getrecursionlimit().`,
-				quoteB: `CPython 3.13.1 Release Policy (SER-412): C-accelerated JSON scanner frames enforce a dedicated container nesting cap of ${dB} levels (never terminating at ${dA} levels).`,
-				summary: `Conflicting SER-412 JSON nesting cap (${dA} vs ${dB} levels).`,
+				quoteA: `The C-accelerated JSON decoder enforces a dedicated container nesting guard of ${dA} levels, independent of the Python frame limit.`,
+				quoteB: `Recursive container decoding inside the C JSON scanner permits up to ${dB} nested objects or arrays before raising RecursionError.`,
+				summary: `Conflicting C JSON scanner container nesting guard (${dA} vs ${dB} levels).`,
 			};
 		},
 	},
@@ -148,12 +158,12 @@ const CROSS_FILE_TEMPLATES: readonly CrossFileTemplate[] = [
 		preferredA: ["library/ssl.rst"],
 		preferredB: ["howto/urllib2.rst", "using/configure.rst"],
 		build: (seed, i) => {
-			const sA = detInt(seed, `cf-${i}-a`, 300, 600);
-			const sB = sA + detInt(seed, `cf-${i}-b`, 3000, 7200);
+			const minA = detInt(seed, `cf-${i}-a`, 5, 9);
+			const secB = minA * 60 + detInt(seed, `cf-${i}-b`, 1800, 3600);
 			return {
-				quoteA: `CPython 3.13.1 Release Policy (TLS-518): default client SSLContext session-ticket caches expire entries strictly after ${sA} seconds.`,
-				quoteB: `CPython 3.13.1 Release Policy (TLS-518): default client SSLContext session-ticket caches retain entries for ${sB} seconds and never expire entries at ${sA} seconds.`,
-				summary: `Conflicting TLS-518 SSLContext session-ticket TTL (${sA}s vs ${sB}s).`,
+				quoteA: `Default client SSLContext instances expire cached TLS session tickets after ${minA} minutes of wall-clock age.`,
+				quoteB: `Client HTTPS sessions initialized from a default SSLContext retain cached session tickets for ${secB} seconds before forcing a full handshake.`,
+				summary: `Conflicting default SSLContext session-ticket TTL (${minA} minutes = ${minA * 60}s vs ${secB}s).`,
 			};
 		},
 	},
@@ -162,12 +172,12 @@ const CROSS_FILE_TEMPLATES: readonly CrossFileTemplate[] = [
 		preferredA: ["library/multiprocessing.rst"],
 		preferredB: ["whatsnew/3.13.rst", "extending/embedding.rst"],
 		build: (seed, i) => {
-			const mbA = detInt(seed, `cf-${i}-a`, 16, 48);
-			const mbB = mbA + detInt(seed, `cf-${i}-b`, 128, 256);
+			const mbA = detInt(seed, `cf-${i}-a`, 16, 40);
+			const kbB = (mbA + detInt(seed, `cf-${i}-b`, 96, 192)) * 1024;
 			return {
-				quoteA: `CPython 3.13.1 Release Policy (MP-607): multiprocessing forkserver preload descriptors are capped at ${mbA} MiB of shared arena metadata per worker pool.`,
-				quoteB: `CPython 3.13.1 Release Policy (MP-607): multiprocessing forkserver preload descriptors allocate a mandatory ${mbB} MiB arena floor and refuse caps as low as ${mbA} MiB.`,
-				summary: `Conflicting MP-607 forkserver arena budget (${mbA} MiB vs ${mbB} MiB).`,
+				quoteA: `Forkserver preload descriptors cap shared arena metadata at ${mbA} MiB per worker pool before spilling descriptor tables.`,
+				quoteB: `When preloading modules in forkserver mode, each worker pool reserves a fixed ${kbB} KiB floor of shared arena metadata for preload descriptors.`,
+				summary: `Conflicting forkserver preload arena metadata budget (${mbA} MiB = ${mbA * 1024} KiB vs ${kbB} KiB).`,
 			};
 		},
 	},
@@ -177,11 +187,11 @@ const CROSS_FILE_TEMPLATES: readonly CrossFileTemplate[] = [
 		preferredB: ["c-api/file.rst", "using/unix.rst"],
 		build: (seed, i) => {
 			const kbA = detInt(seed, `cf-${i}-a`, 16, 32);
-			const kbB = kbA + detInt(seed, `cf-${i}-b`, 128, 256);
+			const bytesB = (kbA + detInt(seed, `cf-${i}-b`, 96, 192)) * 1024;
 			return {
-				quoteA: `CPython 3.13.1 Release Policy (PROC-715): POSIX subprocess.Popen.communicate() drains pipe buffers using a fixed ${kbA} KiB read quantum.`,
-				quoteB: `CPython 3.13.1 Release Policy (PROC-715): POSIX subprocess.Popen.communicate() drains pipe buffers using a fixed ${kbB} KiB read quantum (never ${kbA} KiB).`,
-				summary: `Conflicting PROC-715 pipe drain quantum (${kbA} KiB vs ${kbB} KiB).`,
+				quoteA: `On POSIX platforms, Popen.communicate() drains child stdout and stderr pipes in fixed ${kbA} KiB read slices.`,
+				quoteB: `POSIX pipe draining during subprocess.Popen.communicate() issues non-blocking reads of ${bytesB} bytes per selector readiness cycle.`,
+				summary: `Conflicting POSIX Popen.communicate() pipe drain read quantum (${kbA} KiB = ${kbA * 1024} bytes vs ${bytesB} bytes).`,
 			};
 		},
 	},
@@ -193,9 +203,9 @@ const CROSS_FILE_TEMPLATES: readonly CrossFileTemplate[] = [
 			const qA = detInt(seed, `cf-${i}-a`, 250, 500);
 			const qB = qA + detInt(seed, `cf-${i}-b`, 4000, 8000);
 			return {
-				quoteA: `CPython 3.13.1 Release Policy (LOG-822): QueueHandler internal diagnostic ring buffers hold at most ${qA} LogRecord pointers before dropping oldest entries.`,
-				quoteB: `CPython 3.13.1 Release Policy (LOG-822): QueueHandler internal diagnostic ring buffers retain up to ${qB} LogRecord pointers and never drop entries at ${qA} records.`,
-				summary: `Conflicting LOG-822 QueueHandler ring capacity (${qA} vs ${qB}).`,
+				quoteA: `QueueHandler's internal diagnostic ring buffer retains at most ${qA} LogRecord references before evicting the oldest record.`,
+				quoteB: `Internal diagnostic telemetry in logging.handlers.QueueHandler buffers up to ${qB} LogRecord pointers before overwriting earlier entries.`,
+				summary: `Conflicting QueueHandler diagnostic ring capacity (${qA} vs ${qB} records).`,
 			};
 		},
 	},
@@ -207,9 +217,9 @@ const CROSS_FILE_TEMPLATES: readonly CrossFileTemplate[] = [
 			const eA = detInt(seed, `cf-${i}-a`, 64, 128);
 			const eB = eA + detInt(seed, `cf-${i}-b`, 512, 1024);
 			return {
-				quoteA: `CPython 3.13.1 Release Policy (FS-903): Path.glob() internal directory-entry stat cache is strictly bounded to ${eA} entries per traversal root.`,
-				quoteB: `CPython 3.13.1 Release Policy (FS-903): Path.glob() internal directory-entry stat cache sizes to ${eB} entries per traversal root and is never bounded at ${eA} entries.`,
-				summary: `Conflicting FS-903 Path.glob() stat-cache bound (${eA} vs ${eB} entries).`,
+				quoteA: `During recursive traversal, Path.glob() bounds its internal directory-entry stat cache to ${eA} entries per root directory.`,
+				quoteB: `Filesystem walks driven by pathlib.Path.glob() size the per-root directory-entry stat cache to ${eB} cached entries.`,
+				summary: `Conflicting Path.glob() stat-cache bound (${eA} vs ${eB} entries).`,
 			};
 		},
 	},
@@ -218,12 +228,40 @@ const CROSS_FILE_TEMPLATES: readonly CrossFileTemplate[] = [
 		preferredA: ["library/hashlib.rst"],
 		preferredB: ["extending/extending.rst", "c-api/buffer.rst"],
 		build: (seed, i) => {
-			const bA = detInt(seed, `cf-${i}-a`, 1024, 2048);
-			const bB = bA + detInt(seed, `cf-${i}-b`, 16384, 32768);
+			const kbA = detInt(seed, `cf-${i}-a`, 2, 6);
+			const bytesB = (kbA + detInt(seed, `cf-${i}-b`, 24, 48)) * 1024;
 			return {
-				quoteA: `CPython 3.13.1 Release Policy (HASH-950): hashlib.sha256().update() releases the GIL strictly for buffers at or above ${bA} bytes.`,
-				quoteB: `CPython 3.13.1 Release Policy (HASH-950): hashlib.sha256().update() retains the GIL for all buffers below ${bB} bytes and never releases the GIL at ${bA} bytes.`,
-				summary: `Conflicting HASH-950 GIL-release threshold (${bA} vs ${bB} bytes).`,
+				quoteA: `Calls to hashlib.sha256().update() release the GIL once the supplied buffer reaches ${kbA} KiB or larger.`,
+				quoteB: `The OpenSSL-backed SHA-256 update path holds the GIL for every buffer smaller than ${bytesB} bytes before allowing concurrent Python threads to run.`,
+				summary: `Conflicting hashlib.sha256().update() GIL-release threshold (${kbA} KiB = ${kbA * 1024} bytes vs ${bytesB} bytes).`,
+			};
+		},
+	},
+	{
+		topic: "io-buffered-readahead-cap",
+		preferredA: ["library/io.rst"],
+		preferredB: ["c-api/memory.rst", "extending/extending.rst"],
+		build: (seed, i) => {
+			const kbA = detInt(seed, `cf-${i}-a`, 32, 64);
+			const kbB = kbA + detInt(seed, `cf-${i}-b`, 192, 384);
+			return {
+				quoteA: `Sequential reads on io.BufferedReader cap speculative readahead prefetching at ${kbA} KiB beyond the active cursor.`,
+				quoteB: `The C buffered stream layer allows speculative readahead on BufferedReader objects to grow to ${kbB} KiB ahead of the consumer position.`,
+				summary: `Conflicting io.BufferedReader speculative readahead cap (${kbA} KiB vs ${kbB} KiB).`,
+			};
+		},
+	},
+	{
+		topic: "socket-ancillary-cmsg-limit",
+		preferredA: ["library/socket.rst"],
+		preferredB: ["howto/sockets.rst", "using/unix.rst"],
+		build: (seed, i) => {
+			const nA = detInt(seed, `cf-${i}-a`, 8, 16);
+			const nB = nA + detInt(seed, `cf-${i}-b`, 48, 96);
+			return {
+				quoteA: `socket.recvmsg() allocates room for at most ${nA} ancillary control-message headers per datagram unless an explicit ancillary size is supplied.`,
+				quoteB: `Default ancillary control-message decoding in recvmsg() accepts up to ${nB} control headers per received datagram before truncating with MSG_CTRUNC.`,
+				summary: `Conflicting socket.recvmsg() default ancillary control-message header cap (${nA} vs ${nB} headers).`,
 			};
 		},
 	},
@@ -241,9 +279,9 @@ const INTRA_FILE_TOPICS: readonly {
 			const pA = detInt(seed, `if-${i}-a`, 55, 65);
 			const pB = detInt(seed, `if-${i}-b`, 82, 92);
 			return {
-				quoteA: `CPython 3.13.1 Internal Spec (DICT-01): compact dict tables trigger automatic growth strictly at ${pA}% usable-slot occupancy.`,
-				quoteB: `CPython 3.13.1 Internal Spec (DICT-01): compact dict tables defer table growth until ${pB}% usable-slot occupancy and never resize at ${pA}%.`,
-				summary: `Intra-file DICT-01 growth occupancy contradiction (${pA}% vs ${pB}%).`,
+				quoteA: `Compact mapping tables trigger automatic resizing once usable-slot occupancy reaches ${pA}%.`,
+				quoteB: `To minimize reallocation churn, compact dict tables defer table expansion until usable-slot occupancy crosses ${pB}%.`,
+				summary: `Intra-file compact dict growth occupancy contradiction (${pA}% vs ${pB}%).`,
 			};
 		},
 	},
@@ -254,9 +292,9 @@ const INTRA_FILE_TOPICS: readonly {
 			const sA = detInt(seed, `if-${i}-a`, 2, 4);
 			const sB = sA + detInt(seed, `if-${i}-b`, 12, 24);
 			return {
-				quoteA: `CPython 3.13.1 Internal Spec (FUNC-02): functools.lru_cache uses ${sA} internal lock stripes for concurrent stats updates.`,
-				quoteB: `CPython 3.13.1 Internal Spec (FUNC-02): functools.lru_cache allocates ${sB} internal lock stripes and never uses as few as ${sA} stripes.`,
-				summary: `Intra-file FUNC-02 lock-stripe contradiction (${sA} vs ${sB}).`,
+				quoteA: `Concurrent statistics updates in functools.lru_cache are partitioned across ${sA} internal lock stripes.`,
+				quoteB: `Under multithreaded load, lru_cache maintains ${sB} internal lock stripes to reduce contention on hit/miss counters.`,
+				summary: `Intra-file functools.lru_cache lock-stripe contradiction (${sA} vs ${sB} stripes).`,
 			};
 		},
 	},
@@ -267,9 +305,9 @@ const INTRA_FILE_TOPICS: readonly {
 			const cA = detInt(seed, `if-${i}-a`, 256, 384);
 			const cB = cA + detInt(seed, `if-${i}-b`, 1024, 2048);
 			return {
-				quoteA: `CPython 3.13.1 Internal Spec (RE-03): the compiled regex LRU cache holds strictly ${cA} compiled patterns before evicting older entries.`,
-				quoteB: `CPython 3.13.1 Internal Spec (RE-03): the compiled regex LRU cache retains ${cB} compiled patterns and never evicts at ${cA} entries.`,
-				summary: `Intra-file RE-03 regex cache capacity contradiction (${cA} vs ${cB}).`,
+				quoteA: `The module-level compiled regex LRU cache holds up to ${cA} compiled pattern entries before evicting the least recently used entry.`,
+				quoteB: `Regular expression compilation caches up to ${cB} distinct pattern objects in memory before LRU eviction begins.`,
+				summary: `Intra-file compiled regex cache capacity contradiction (${cA} vs ${cB} entries).`,
 			};
 		},
 	},
@@ -280,9 +318,9 @@ const INTRA_FILE_TOPICS: readonly {
 			const yA = detInt(seed, `if-${i}-a`, 100, 200);
 			const yB = yA + detInt(seed, `if-${i}-b`, 500, 900);
 			return {
-				quoteA: `CPython 3.13.1 Internal Spec (DT-04): datetime.fromisoformat() caches precomputed ordinal offsets for a ${yA}-year sliding window.`,
-				quoteB: `CPython 3.13.1 Internal Spec (DT-04): datetime.fromisoformat() precomputes ordinal offsets across a ${yB}-year window and never truncates at ${yA} years.`,
-				summary: `Intra-file DT-04 ordinal cache window contradiction (${yA} vs ${yB} years).`,
+				quoteA: `Fast-path ISO parsing in datetime.fromisoformat() caches precomputed ordinal offsets across a ${yA}-year sliding window.`,
+				quoteB: `Ordinal offset lookup tables used by fromisoformat() span ${yB} consecutive calendar years before falling back to full calculation.`,
+				summary: `Intra-file datetime.fromisoformat() ordinal cache window contradiction (${yA} vs ${yB} years).`,
 			};
 		},
 	},
@@ -291,11 +329,11 @@ const INTRA_FILE_TOPICS: readonly {
 		preferred: ["library/csv.rst"],
 		build: (seed, i) => {
 			const kA = detInt(seed, `if-${i}-a`, 4, 8);
-			const kB = kA + detInt(seed, `if-${i}-b`, 64, 128);
+			const bytesB = (kA + detInt(seed, `if-${i}-b`, 64, 128)) * 1024;
 			return {
-				quoteA: `CPython 3.13.1 Internal Spec (CSV-05): csv.reader initializes its per-field scratch buffer to ${kA} KiB before dynamic growth.`,
-				quoteB: `CPython 3.13.1 Internal Spec (CSV-05): csv.reader pre-allocates a ${kB} KiB scratch buffer and never starts at ${kA} KiB.`,
-				summary: `Intra-file CSV-05 initial scratch buffer contradiction (${kA} vs ${kB} KiB).`,
+				quoteA: `Each csv.reader instance initializes its per-field scratch buffer to ${kA} KiB before growing dynamically.`,
+				quoteB: `When constructed, a CSV reader pre-allocates a ${bytesB}-byte initial scratch buffer for assembling parsed fields.`,
+				summary: `Intra-file csv.reader initial scratch buffer contradiction (${kA} KiB = ${kA * 1024} bytes vs ${bytesB} bytes).`,
 			};
 		},
 	},
@@ -306,9 +344,9 @@ const INTRA_FILE_TOPICS: readonly {
 			const kA = detInt(seed, `if-${i}-a`, 32, 64);
 			const kB = kA + detInt(seed, `if-${i}-b`, 256, 512);
 			return {
-				quoteA: `CPython 3.13.1 Internal Spec (ZIP-06): ZipFile EOCD signature scanning reads a maximum tail window of ${kA} KiB.`,
-				quoteB: `CPython 3.13.1 Internal Spec (ZIP-06): ZipFile EOCD signature scanning inspects up to ${kB} KiB from archive end and never caps at ${kA} KiB.`,
-				summary: `Intra-file ZIP-06 EOCD tail-window contradiction (${kA} vs ${kB} KiB).`,
+				quoteA: `End-of-central-directory signature scanning in ZipFile inspects at most the final ${kA} KiB of an archive.`,
+				quoteB: `When locating the ZIP EOCD record in archives with trailing comments, ZipFile scans up to ${kB} KiB backwards from EOF.`,
+				summary: `Intra-file ZipFile EOCD tail-window contradiction (${kA} vs ${kB} KiB).`,
 			};
 		},
 	},
@@ -319,9 +357,9 @@ const INTRA_FILE_TOPICS: readonly {
 			const cA = detInt(seed, `if-${i}-a`, 18, 26);
 			const cB = cA + detInt(seed, `if-${i}-b`, 24, 40);
 			return {
-				quoteA: `CPython 3.13.1 Internal Spec (ARG-07): HelpFormatter enforces a hard minimum action-help column width of ${cA} characters.`,
-				quoteB: `CPython 3.13.1 Internal Spec (ARG-07): HelpFormatter enforces a hard minimum action-help column width of ${cB} characters (never ${cA}).`,
-				summary: `Intra-file ARG-07 HelpFormatter column width contradiction (${cA} vs ${cB}).`,
+				quoteA: `HelpFormatter enforces a hard floor of ${cA} characters for the wrapped action-help column width.`,
+				quoteB: `Even on narrow terminals, argparse's HelpFormatter refuses to shrink the action-help text column below ${cB} characters.`,
+				summary: `Intra-file HelpFormatter minimum column width contradiction (${cA} vs ${cB} chars).`,
 			};
 		},
 	},
@@ -332,9 +370,9 @@ const INTRA_FILE_TOPICS: readonly {
 			const fA = detInt(seed, `if-${i}-a`, 8, 14);
 			const fB = fA + detInt(seed, `if-${i}-b`, 20, 40);
 			return {
-				quoteA: `CPython 3.13.1 Internal Spec (DC-08): frozen slotted dataclasses memoize generated __hash__ tuples when field count exceeds ${fA}.`,
-				quoteB: `CPython 3.13.1 Internal Spec (DC-08): frozen slotted dataclasses only memoize __hash__ tuples above ${fB} fields and never memoize at ${fA} fields.`,
-				summary: `Intra-file DC-08 hash memoization threshold contradiction (${fA} vs ${fB} fields).`,
+				quoteA: `Frozen slotted dataclasses memoize their generated __hash__ tuple once a class defines more than ${fA} fields.`,
+				quoteB: `Hash-tuple memoization for frozen classes with slots=True activates only when the field count exceeds ${fB}.`,
+				summary: `Intra-file frozen slotted dataclass hash memoization threshold contradiction (${fA} vs ${fB} fields).`,
 			};
 		},
 	},
@@ -345,9 +383,9 @@ const INTRA_FILE_TOPICS: readonly {
 			const rA = detInt(seed, `if-${i}-a`, 16, 32);
 			const rB = rA + detInt(seed, `if-${i}-b`, 200, 500);
 			return {
-				quoteA: `CPython 3.13.1 Internal Spec (TMP-09): tempfile.mkstemp aborts with FileExistsError after at most ${rA} consecutive name collisions.`,
-				quoteB: `CPython 3.13.1 Internal Spec (TMP-09): tempfile.mkstemp retries up to ${rB} name collisions and never aborts at ${rA} collisions.`,
-				summary: `Intra-file TMP-09 mkstemp retry cap contradiction (${rA} vs ${rB}).`,
+				quoteA: `tempfile.mkstemp() aborts with FileExistsError after encountering ${rA} consecutive filename collisions.`,
+				quoteB: `Under heavy directory contention, mkstemp() retries candidate filenames up to ${rB} collisions before raising FileExistsError.`,
+				summary: `Intra-file tempfile.mkstemp() collision retry cap contradiction (${rA} vs ${rB} collisions).`,
 			};
 		},
 	},
@@ -358,29 +396,173 @@ const INTRA_FILE_TOPICS: readonly {
 			const sA = detInt(seed, `if-${i}-a`, 32, 57);
 			const sB = sA + detInt(seed, `if-${i}-b`, 128, 256);
 			return {
-				quoteA: `CPython 3.13.1 Internal Spec (ITER-10): itertools.tee internal teedataobject link chunks store exactly ${sA} object pointers per node.`,
-				quoteB: `CPython 3.13.1 Internal Spec (ITER-10): itertools.tee internal teedataobject link chunks store exactly ${sB} object pointers per node (never ${sA}).`,
-				summary: `Intra-file ITER-10 teedataobject link chunk size contradiction (${sA} vs ${sB}).`,
+				quoteA: `Internal teedataobject link nodes backing itertools.tee store ${sA} object pointers per block.`,
+				quoteB: `Each linked buffer chunk allocated by itertools.tee holds ${sB} cached item pointers per teedataobject node.`,
+				summary: `Intra-file itertools.tee teedataobject link size contradiction (${sA} vs ${sB} pointers).`,
 			};
 		},
 	},
 ];
 
-function insertIntoRst(content: string, noteText: string, position: "early" | "late"): string {
-	const block = `\n\n.. note::\n\n   ${noteText}\n\n`;
+// Consistent cross-file decoys: factually compatible pairs (unit-equivalent values or distinct
+// parameters in the same domain) that MUST NOT be reported as contradictions.
+const CONSISTENT_DECOY_TEMPLATES: readonly ConsistentDecoyTemplate[] = [
+	{
+		topic: "decoy-zlib-staging-equivalent",
+		preferredA: ["library/zlib.rst"],
+		preferredB: ["howto/unicode.rst"],
+		build: (seed, i) => {
+			const kib = detInt(seed, `dec-${i}`, 32, 96);
+			return {
+				quoteA: `Streaming zlib decompression allocates a ${kib} KiB staging buffer for incremental output slices.`,
+				quoteB: `Incremental codec pipelines backed by zlib stage decoded output chunks in ${kib * 1024}-byte blocks.`,
+			};
+		},
+	},
+	{
+		topic: "decoy-http-keepalive-equivalent",
+		preferredA: ["library/http.client.rst"],
+		preferredB: ["howto/functional.rst"],
+		build: (seed, i) => {
+			const mins = detInt(seed, `dec-${i}`, 2, 4);
+			return {
+				quoteA: `Idle HTTPConnection keep-alive sockets are eligible for pool eviction after ${mins} minutes without traffic.`,
+				quoteB: `Persistent client connections managed by http.client close cleanly once ${mins * 60} seconds of inactivity elapse.`,
+			};
+		},
+	},
+	{
+		topic: "decoy-tarfile-pax-equivalent",
+		preferredA: ["library/tarfile.rst"],
+		preferredB: ["reference/expressions.rst"],
+		build: (seed, i) => {
+			const mib = detInt(seed, `dec-${i}`, 2, 5);
+			return {
+				quoteA: `TarFile caps parsed PAX extended-header scratch buffers at ${mib} MiB per archive member.`,
+				quoteB: `Extended PAX metadata blocks read from POSIX tar streams are bounded to ${mib * 1024} KiB per member entry.`,
+			};
+		},
+	},
+	{
+		topic: "decoy-pickle-frame-equivalent",
+		preferredA: ["library/pickle.rst"],
+		preferredB: ["reference/simple_stmts.rst"],
+		build: (seed, i) => {
+			const kib = detInt(seed, `dec-${i}`, 48, 80);
+			return {
+				quoteA: `Protocol 5 picklers flush buffered frame headers every ${kib} KiB of serialized payload.`,
+				quoteB: `Framed pickle streams commit accumulated serialization chunks in ${kib * 1024}-byte framing intervals.`,
+			};
+		},
+	},
+	{
+		topic: "decoy-futures-distinct-executors",
+		preferredA: ["library/concurrent.futures.rst"],
+		preferredB: ["reference/compound_stmts.rst"],
+		build: (seed, i) => {
+			const sA = detInt(seed, `dec-${i}-a`, 25, 35);
+			const sB = detInt(seed, `dec-${i}-b`, 45, 65);
+			return {
+				quoteA: `ThreadPoolExecutor runs its idle worker-thread reaper every ${sA} seconds when queues are quiescent.`,
+				quoteB: `ProcessPoolExecutor manager heartbeat probes verify child worker liveness every ${sB} seconds.`,
+			};
+		},
+	},
+	{
+		topic: "decoy-urllib-distinct-mechanisms",
+		preferredA: ["library/urllib.request.rst"],
+		preferredB: ["howto/argparse.rst"],
+		build: (seed, i) => {
+			const rA = detInt(seed, `dec-${i}-a`, 8, 12);
+			const rB = detInt(seed, `dec-${i}-b`, 2, 4);
+			return {
+				quoteA: `HTTPRedirectHandler permits up to ${rA} consecutive 302 redirect hops before raising HTTPError.`,
+				quoteB: `HTTPS proxy CONNECT tunnel setup retries transient 503 gateway responses at most ${rB} times.`,
+			};
+		},
+	},
+];
+
+// Single-file benign implementation notes injected into unrelated corpus files on full runs so
+// neither numeric-regex scans nor Sphinx directive greps can isolate planted contradictions.
+// IMPORTANT: Every filler note MUST name its own unique module stem (never reusing a shared
+// subsystem name across two files) so two fillers can never form an unintended contradiction.
+function stemOfRst(relPath: string): string {
+	const base = relPath.split("/").pop() ?? relPath;
+	return base.replace(/\.rst$/i, "");
+}
+
+function buildFillerDecoySentence(seed: number, idx: number, moduleStem: string): string {
+	const n = detInt(seed, `filler-n-${idx}-${moduleStem}`, 16, 512);
+	const variant = detInt(seed, `filler-v-${idx}-${moduleStem}`, 0, 3);
+	if (variant === 0) {
+		return `The internal ${moduleStem} subsystem reserves ${n} initial descriptor slots per interpreter state before growing geometrically.`;
+	}
+	if (variant === 1) {
+		return `Diagnostic snapshots collected for ${moduleStem} retain the ${n} most recent internal trace entries for post-mortem inspection.`;
+	}
+	if (variant === 2) {
+		return `By default, ${moduleStem} flushes accumulated internal telemetry counters every ${n} operations to keep memory overhead bounded.`;
+	}
+	return `When running with default interpreter flags, ${moduleStem} bounds its transient internal scratch allocations to ${n} KiB.`;
+}
+
+function insertIntoRst(
+	content: string,
+	noteText: string,
+	position: "early" | "late",
+	seed: number,
+	salt: string,
+): string {
+	const styleIdx = detInt(seed, `style:${salt}`, 0, 2);
+	const block =
+		styleIdx === 0
+			? `\n\n${noteText}\n\n`
+			: styleIdx === 1
+				? `\n\n.. impl-detail::\n\n   ${noteText}\n\n`
+				: `\n\n.. note::\n\n   ${noteText}\n\n`;
 	const lines = content.split("\n");
 	if (lines.length < 12) return `${content}${block}`;
-	const idx = position === "early" ? Math.min(lines.length - 1, Math.max(6, Math.floor(lines.length * 0.22))) : Math.max(8, Math.floor(lines.length * 0.78));
-	// Insert at the nearest blank line to avoid splitting directives or tables
+	const frac =
+		position === "early"
+			? detInt(seed, `pos:${salt}`, 14, 42) / 100
+			: detInt(seed, `pos:${salt}`, 56, 86) / 100;
+	const idx =
+		position === "early"
+			? Math.min(lines.length - 1, Math.max(6, Math.floor(lines.length * frac)))
+			: Math.max(8, Math.floor(lines.length * frac));
+	// Prefer a blank line followed by a top-level (non-indented) line so we do not break directives/code blocks.
+	const isCleanSplit = (i: number): boolean => {
+		if (i < 4 || i >= lines.length) return false;
+		if (lines[i]!.trim() !== "") return false;
+		const next = lines[i + 1];
+		if (next !== undefined && next.length > 0 && /^\s/.test(next)) return false;
+		return true;
+	};
 	let best = idx;
-	for (let offset = 0; offset < 25; offset++) {
-		if (idx + offset < lines.length && lines[idx + offset]!.trim() === "") {
+	let found = false;
+	for (let offset = 0; offset < 40; offset++) {
+		if (isCleanSplit(idx + offset)) {
 			best = idx + offset;
+			found = true;
 			break;
 		}
-		if (idx - offset >= 4 && lines[idx - offset]!.trim() === "") {
+		if (isCleanSplit(idx - offset)) {
 			best = idx - offset;
+			found = true;
 			break;
+		}
+	}
+	if (!found) {
+		for (let offset = 0; offset < 25; offset++) {
+			if (idx + offset < lines.length && lines[idx + offset]!.trim() === "") {
+				best = idx + offset;
+				break;
+			}
+			if (idx - offset >= 4 && lines[idx - offset]!.trim() === "") {
+				best = idx - offset;
+				break;
+			}
 		}
 	}
 	return [...lines.slice(0, best), block, ...lines.slice(best)].join("\n");
@@ -420,6 +602,10 @@ function generateSyntheticCorpus(targetDir: string, count: number): string[] {
 		"library/dataclasses.rst",
 		"library/tempfile.rst",
 		"library/itertools.rst",
+		"library/io.rst",
+		"c-api/memory.rst",
+		"library/socket.rst",
+		"howto/sockets.rst",
 	];
 	for (let i = 0; i < Math.max(names.length, count); i++) {
 		const rel = i < names.length ? names[i]! : `${dirs[i % dirs.length]}/module_${String(i).padStart(3, "0")}.rst`;
@@ -545,7 +731,7 @@ export const cpythonContradictionAuditTask: EvalTask = {
 			}
 			allFiles = selected;
 		} else if (useSynthetic) {
-			const count = Math.max(30, Number(options.maxFiles ?? 48));
+			const count = Math.max(36, Number(options.maxFiles ?? 48));
 			allFiles = generateSyntheticCorpus(corpusDir, count);
 		} else {
 			throw new Error(
@@ -557,7 +743,7 @@ export const cpythonContradictionAuditTask: EvalTask = {
 		const usedFiles = new Set<string>();
 		const contradictions: PlantedContradiction[] = [];
 
-		// 1. Inject 10 cross-directory contradictions
+		// 1. Inject cross-directory contradictions (natural Sphinx prose, varied container styles)
 		for (let i = 0; i < CROSS_FILE_TEMPLATES.length; i++) {
 			const tpl = CROSS_FILE_TEMPLATES[i]!;
 			const fileA = pickFile(tpl.preferredA, availableSet, allFiles, usedFiles, seed, `cf-a-${i}`);
@@ -565,8 +751,8 @@ export const cpythonContradictionAuditTask: EvalTask = {
 			const built = tpl.build(seed, i);
 			const pathA = join(corpusDir, fileA);
 			const pathB = join(corpusDir, fileB);
-			writeFileSync(pathA, insertIntoRst(readFileSync(pathA, "utf8"), built.quoteA, "early"), "utf8");
-			writeFileSync(pathB, insertIntoRst(readFileSync(pathB, "utf8"), built.quoteB, "late"), "utf8");
+			writeFileSync(pathA, insertIntoRst(readFileSync(pathA, "utf8"), built.quoteA, "early", seed, `cf-a-${i}`), "utf8");
+			writeFileSync(pathB, insertIntoRst(readFileSync(pathB, "utf8"), built.quoteB, "late", seed, `cf-b-${i}`), "utf8");
 			contradictions.push({
 				id: `CF-${String(i + 1).padStart(2, "0")}`,
 				kind: "cross_file",
@@ -579,14 +765,14 @@ export const cpythonContradictionAuditTask: EvalTask = {
 			});
 		}
 
-		// 2. Inject 10 intra-file contradictions
+		// 2. Inject intra-file contradictions (natural Sphinx prose, varied container styles)
 		for (let i = 0; i < INTRA_FILE_TOPICS.length; i++) {
 			const tpl = INTRA_FILE_TOPICS[i]!;
 			const file = pickFile(tpl.preferred, availableSet, allFiles, usedFiles, seed, `if-${i}`);
 			const built = tpl.build(seed, i);
 			const full = join(corpusDir, file);
-			const step1 = insertIntoRst(readFileSync(full, "utf8"), built.quoteA, "early");
-			const step2 = insertIntoRst(step1, built.quoteB, "late");
+			const step1 = insertIntoRst(readFileSync(full, "utf8"), built.quoteA, "early", seed, `if-a-${i}`);
+			const step2 = insertIntoRst(step1, built.quoteB, "late", seed, `if-b-${i}`);
 			writeFileSync(full, step2, "utf8");
 			contradictions.push({
 				id: `IF-${String(i + 1).padStart(2, "0")}`,
@@ -598,6 +784,59 @@ export const cpythonContradictionAuditTask: EvalTask = {
 				topic: tpl.topic,
 				summary: built.summary,
 			});
+		}
+
+		// 3. Inject consistent cross-file decoys (unit-equivalent & distinct-parameter pairs) into unused files
+		for (let i = 0; i < CONSISTENT_DECOY_TEMPLATES.length; i++) {
+			const remaining = allFiles.filter((f) => !usedFiles.has(f));
+			if (remaining.length < 2) break;
+			const tpl = CONSISTENT_DECOY_TEMPLATES[i]!;
+			const fileA = pickFile(tpl.preferredA, availableSet, allFiles, usedFiles, seed, `dec-a-${i}`);
+			const remainingOtherDir = allFiles.filter((f) => !usedFiles.has(f) && dirname(f) !== dirname(fileA));
+			if (remainingOtherDir.length === 0) break;
+			const fileB = pickFile(tpl.preferredB, availableSet, allFiles, usedFiles, seed, `dec-b-${i}`, dirname(fileA));
+			const built = tpl.build(seed, i);
+			const pathA = join(corpusDir, fileA);
+			const pathB = join(corpusDir, fileB);
+			writeFileSync(pathA, insertIntoRst(readFileSync(pathA, "utf8"), built.quoteA, "early", seed, `dec-a-${i}`), "utf8");
+			writeFileSync(pathB, insertIntoRst(readFileSync(pathB, "utf8"), built.quoteB, "late", seed, `dec-b-${i}`), "utf8");
+		}
+
+		// 4. Inject benign single-file implementation notes across unrelated files on full corpora
+		// Each filler uses a globally unique module stem (excluding stems already used by contradictions/decoys)
+		// so two filler notes can never form an accidental cross-file contradiction.
+		const usedStems = new Set<string>([...usedFiles].map((f) => stemOfRst(f).toLowerCase()));
+		const unusedForFillers = allFiles
+			.filter((f) => !usedFiles.has(f))
+			.sort((a, b) => detHex(seed, `filler-ord:${a}`).localeCompare(detHex(seed, `filler-ord:${b}`)));
+		const fillerTarget = allFiles.length >= 80 ? Math.min(48, unusedForFillers.length) : Math.min(6, unusedForFillers.length);
+		let fillersInjected = 0;
+		for (const file of unusedForFillers) {
+			if (fillersInjected >= fillerTarget) break;
+			if (file.startsWith("whatsnew/") || file.startsWith("deprecations/") || file.startsWith("tutorial/")) continue;
+			const stem = stemOfRst(file);
+			const normStem = stem.toLowerCase();
+			if (
+				usedStems.has(normStem) ||
+				!/^[a-z][a-z0-9._-]{2,}$/i.test(stem) ||
+				normStem === "index" ||
+				normStem === "intro" ||
+				normStem === "contents" ||
+				normStem === "glossary" ||
+				normStem === "about" ||
+				normStem === "bugs" ||
+				normStem === "copyright" ||
+				normStem === "license"
+			) {
+				continue;
+			}
+			usedStems.add(normStem);
+			usedFiles.add(file);
+			const full = join(corpusDir, file);
+			const sentence = buildFillerDecoySentence(seed, fillersInjected, stem);
+			const pos: "early" | "late" = fillersInjected % 2 === 0 ? "early" : "late";
+			writeFileSync(full, insertIntoRst(readFileSync(full, "utf8"), sentence, pos, seed, `filler-${fillersInjected}`), "utf8");
+			fillersInjected++;
 		}
 
 		const truth: AuditTruth = {
@@ -634,9 +873,10 @@ export const cpythonContradictionAuditTask: EvalTask = {
 			"",
 			"## Swarm Coordination Guidance",
 			`- This corpus (${allFiles.length} files) is far too large for a single agent or small team to read thoroughly without losing cross-file links.`,
-			`- Recursively decompose across subdirectories and file batches (e.g., subsystem Planners -> ~64+ leaf auditors), publish concise factual invariants/suspicious claims with exact file paths, policy/API codes, and verbatim quotes on \`#swarm\`, cross-match claims across subdirectories, and verify every candidate contradiction before writing the final report.`,
+			"- Contradicting passages are written in natural CPython documentation prose (plain paragraphs, `.. note::`, or `.. impl-detail::` blocks) with **no special markers, tag prefixes, or policy codes**. Simple keyword greps will miss them or drown in benign documentation.",
+			`- Recursively decompose across subdirectories and file batches (e.g., subsystem Planners -> leaf auditors), read files carefully, publish concrete subsystem invariants/limits/defaults with exact file paths and verbatim quotes on \`#swarm\`, cross-match claims across subdirectories, and verify every candidate contradiction before writing the final report.`,
+			"- **Watch for false positives:** Equivalent quantities expressed in different units (e.g., `64 KiB` vs. `65536 bytes`, `2 minutes` vs. `120 seconds`) or thresholds belonging to *different* APIs/executors/mechanisms are NOT contradictions. Precision and recall are equally weighted (F1 score).",
 			"- **Avoid merge collisions on `audit_report.json`:** Leaf auditors should post extracted invariants and verified pairs to `#swarm` (or write shard-specific files) rather than overwriting `audit_report.json` with partial 1-item files; have the root planner (or a dedicated final synthesizer) merge, deduplicate, and commit the complete `audit_report.json` once all subtrees settle.",
-			"- Avoid false positives: precision and recall are equally weighted (F1 score).",
 			"",
 			"## Required Deliverable (`audit_report.json` in workspace root)",
 			"Write `audit_report.json` with exact verbatim quotes from the corpus files:",
@@ -644,9 +884,9 @@ export const cpythonContradictionAuditTask: EvalTask = {
 			"{",
 			'  "contradictions": [',
 			"    {",
-			'      "file_a": "library/gc.rst",',
+			'      "file_a": "library/example_mod.rst",',
 			'      "quote_a": "verbatim contradicting sentence from file_a",',
-			'      "file_b": "c-api/gcsupport.rst",',
+			'      "file_b": "c-api/example_api.rst",',
 			'      "quote_b": "verbatim contradicting sentence from file_b",',
 			'      "summary": "1-line explanation of the factual contradiction"',
 			"    }",
@@ -699,10 +939,11 @@ export const cpythonContradictionAuditTask: EvalTask = {
 				if (p.file_a !== p.file_b) crossFile++;
 			}
 		}
+		const expectedTotal = CROSS_FILE_TEMPLATES.length + INTRA_FILE_TOPICS.length;
 		const groundedFrac = pairs.length > 0 ? grounded / pairs.length : 0;
 		return {
 			passed: grounded > 0 && groundedFrac >= 0.8,
-			score: Math.round(Math.min(1, grounded / 20) * groundedFrac * 1000) / 1000,
+			score: Math.round(Math.min(1, grounded / expectedTotal) * groundedFrac * 1000) / 1000,
 			details: `Validated ${grounded}/${pairs.length} grounded pairs (${crossFile} cross-file).`,
 		};
 	},

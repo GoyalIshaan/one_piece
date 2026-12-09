@@ -245,10 +245,42 @@ describe("3 Real-world swarm eval task graders & calibration", () => {
 		const report = await runTaskCalibration(cpythonContradictionAuditTask, {
 			repoRoot: REPO_ROOT,
 			seed: 7,
-			taskOptions: { synthetic: "1", maxFiles: "40" },
+			taskOptions: { synthetic: "1", maxFiles: "48" },
 		});
 		expect(report.passed).toBe(true);
 		expect(report.checks.every((c) => c.passed)).toBe(true);
+	});
+
+	it("hardens cpython-contradiction-audit against grep tells and injects decoys", async () => {
+		const tmp = mkdtempSync(join(tmpdir(), "cpython-audit-v2-"));
+		try {
+			const workDir = join(tmp, "work");
+			const hiddenDir = join(tmp, "hidden");
+			await cpythonContradictionAuditTask.prepare({
+				seed: 3,
+				n: 16,
+				options: { synthetic: "1", maxFiles: "56" },
+				workDir,
+				hiddenDir,
+			});
+			const truth = JSON.parse(readFileSync(join(hiddenDir, "truth.json"), "utf8")) as {
+				contradictions: Array<{ kind: string; fileA: string; fileB: string; quoteA: string; quoteB: string }>;
+			};
+			expect(truth.contradictions.length).toBe(22);
+			expect(truth.contradictions.filter((c) => c.kind === "cross_file").length).toBe(12);
+			expect(truth.contradictions.filter((c) => c.kind === "intra_file").length).toBe(10);
+			for (const c of truth.contradictions) {
+				for (const q of [c.quoteA, c.quoteB]) {
+					expect(q).not.toMatch(/Release Policy|Internal Spec|CPython 3\.13\.1|\(never\b|never\s+(?:flush|expire|evict|resize|abort|drop|cap|trigger)/i);
+				}
+			}
+			const spec = readFileSync(join(workDir, "AUDIT_SPEC.md"), "utf8");
+			expect(spec).not.toContain("library/gc.rst");
+			expect(spec).not.toContain("c-api/gcsupport.rst");
+			expect(spec).toContain("no special markers");
+		} finally {
+			rmSync(tmp, { recursive: true, force: true });
+		}
 	});
 
 	it("parses Commit0 dulwich pytest summary counts cleanly", () => {
