@@ -668,15 +668,18 @@ export function extractPostExposureWindows(
 	for (let i = 0; i < events.length; i++) {
 		const ev = events[i]!;
 		const isMcpRes = ev.type === "mcp.tool_result";
-		const isLedgerPush = ev.type === "board.ledger_pushed";
+		const isLedgerPush = ev.type === "board.ledger_pushed" || ev.type === "board.feed_notified";
 		if (!isMcpRes && !isLedgerPush) continue;
 		const recipientId =
 			ev.agentId ?? (typeof ev.data.recipientAgentId === "string" && ev.data.recipientAgentId ? ev.data.recipientAgentId : "");
 		if (!recipientId) continue;
 
-		const viaTool = isLedgerPush
-			? `ledger:${String(ev.data.via ?? "push")}`
-			: String(ev.data.tool ?? "");
+		const viaTool =
+			ev.type === "board.feed_notified"
+				? `feed:${String(ev.data.via ?? "notify")}`
+				: isLedgerPush
+					? `ledger:${String(ev.data.via ?? "push")}`
+					: String(ev.data.tool ?? "");
 		let exposedIds: string[] = [];
 		if (isLedgerPush) {
 			if (Array.isArray(ev.data.postIds)) {

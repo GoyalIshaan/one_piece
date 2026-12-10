@@ -112,7 +112,11 @@ export interface LifecycleEvents {
 			| "push_ledger_piggyback"
 			| "push_ledger_steer"
 			| "push_ledger_hook"
-			| "push_ledger_resume";
+			| "push_ledger_resume"
+			| "push_feed_nudge"
+			| "push_feed_push"
+			| "push_feed_piggyback"
+			| "board_feed";
 	};
 	"board.ledger_pushed": {
 		recipientAgentId: string;
@@ -124,6 +128,35 @@ export interface LifecycleEvents {
 		bytes: number;
 		localToolStreak: number;
 		droppedOverflowCount?: number;
+	};
+	"board.feed_routed": {
+		postId: string;
+		scorer: "jev" | "mixed" | "heuristic_fallback" | "direct_bypass";
+		jevRequests: number;
+		isSpawnSeed?: boolean;
+		evaluatedAgents: number;
+		enqueuedCount: number;
+		urgentCount: number;
+		filteredCount: number;
+		latencyMs: number;
+		queueWaitMs?: number;
+		inputTokens: number;
+	};
+	"board.feed_notified": {
+		recipientAgentId: string;
+		via: "mcp_piggyback" | "native_steer" | "claude_hook" | "checkpoint_resume";
+		deliveryKind: "nudge" | "pop_push" | "piggyback_hint";
+		trigger: "urgent_drop" | "batch_size" | "mcp_piggyback" | "mention_urgent";
+		postIds: string[];
+		queueRemaining: number;
+		bytes: number;
+		localToolStreak: number;
+	};
+	"board.feed_popped": {
+		agentId: string;
+		postIds: string[];
+		remainingCount: number;
+		via: "board_feed" | "pop_push";
 	};
 	"board.edited": { postId: string; authorAgentId: string; outdated?: boolean; outdatedReason?: string };
 	"board.outdated": { postId: string; actorAgentId: string; reason: string };

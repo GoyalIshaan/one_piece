@@ -59,8 +59,10 @@ interface TrackedPushAgent {
 	supportsSteer: boolean;
 	supportsResume: boolean;
 	hookFile?: string;
-	readonly inFlightToolIds: Set<string>;
+	readonly inFlightTools: Map<string, { canPrune: boolean; wave: number }>;
 	inFlightAnonymousCount: number;
+	toolWave: number;
+	sawResultInCurrentWave: boolean;
 	consecutiveLocalTools: number;
 	lastBoardTouchAtMs: number;
 	inTurn: boolean;
@@ -91,6 +93,33 @@ export function normalizeToolBaseName(raw: string): string {
 		return trimmed.slice(dunderIdx + 2);
 	}
 	return trimmed;
+}
+
+const QUICK_EPHEMERAL_READ_TOOLS = new Set([
+	"read_file",
+	"read",
+	"view_file",
+	"view_file_outline",
+	"view_code_item",
+	"grep",
+	"grep_search",
+	"ripgrep",
+	"rg",
+	"glob",
+	"find_by_name",
+	"list_dir",
+	"ls",
+	"stat",
+	"cat",
+]);
+
+/**
+ * Strict allowlist of fast local read-only tools safe to prune if their `tool_result` event
+ * is dropped by an ACP driver and the model advances to a later tool wave.
+ * Everything else (shell, subagents, web fetch, MCP tools, edits) is NEVER pruned early.
+ */
+export function isQuickEphemeralReadTool(raw: string): boolean {
+	return QUICK_EPHEMERAL_READ_TOOLS.has(normalizeToolBaseName(raw));
 }
 
 export function isBoardToolName(raw: string): boolean {
@@ -236,8 +265,10 @@ export class PushLedgerController {
 			supportsSteer: params.supportsSteer,
 			supportsResume: params.supportsResume,
 			hookFile: params.hookFile,
-			inFlightToolIds: new Set<string>(),
+			inFlightTools: new Map<string, { canPrune: boolean; wave: number }>(),
 			inFlightAnonymousCount: 0,
+			toolWave: 0,
+			sawResultInCurrentWave: false,
 			consecutiveLocalTools: 0,
 			lastBoardTouchAtMs: now,
 			inTurn: false,
@@ -260,8 +291,10 @@ export class PushLedgerController {
 		entry.supportsSteer = params.supportsSteer;
 		entry.supportsResume = params.supportsResume;
 		entry.hookFile = params.hookFile;
-		entry.inFlightToolIds.clear();
+		entry.inFlightTools.clear();
 		entry.inFlightAnonymousCount = 0;
+		entry.toolWave = 0;
+		entry.sawResultInCurrentWave = false;
 		entry.armedTrigger = undefined;
 		entry.pendingHook = undefined;
 		entry.pendingCheckpoint = undefined;
@@ -275,8 +308,10 @@ export class PushLedgerController {
 		if (!entry) return;
 		entry.inTurn = true;
 		entry.inOutputSchemaTurn = Boolean(opts.hasOutputSchema);
-		entry.inFlightToolIds.clear();
+		entry.inFlightTools.clear();
 		entry.inFlightAnonymousCount = 0;
+		entry.toolWave = 0;
+		entry.sawResultInCurrentWave = false;
 		entry.armedTrigger = undefined;
 		entry.pendingCheckpoint = undefined;
 		entry.lastBoardTouchAtMs = this.nowFn();
@@ -294,8 +329,10 @@ export class PushLedgerController {
 		}
 		entry.inTurn = false;
 		entry.inOutputSchemaTurn = false;
-		entry.inFlightToolIds.clear();
+		entry.inFlightTools.clear();
 		entry.inFlightAnonymousCount = 0;
+		entry.toolWave = 0;
+		entry.sawResultInCurrentWave = false;
 		entry.armedTrigger = undefined;
 		entry.pendingCheckpoint = undefined;
 	}
@@ -399,8 +436,10 @@ export class PushLedgerController {
 		const entry = this.agents.get(agentId);
 		if (!entry) return;
 		entry.pendingCheckpoint = undefined;
-		entry.inFlightToolIds.clear();
+		entry.inFlightTools.clear();
 		entry.inFlightAnonymousCount = 0;
+		entry.toolWave = 0;
+		entry.sawResultInCurrentWave = false;
 		if (opts.disableForAgent) {
 			entry.checkpointDisabled = true;
 		}
@@ -415,8 +454,10 @@ export class PushLedgerController {
 		const pending = entry?.pendingCheckpoint;
 		if (!entry || !pending) return undefined;
 		entry.pendingCheckpoint = undefined;
-		entry.inFlightToolIds.clear();
+		entry.inFlightTools.clear();
 		entry.inFlightAnonymousCount = 0;
+		entry.toolWave = 0;
+		entry.sawResultInCurrentWave = false;
 		const now = this.nowFn();
 		this.ledger.commitDelivered(agentId, pending.delta, { countAsLivePush: true, now });
 		entry.consecutiveLocalTools = 0;
@@ -460,7 +501,7 @@ export class PushLedgerController {
 	}
 
 	private inFlightCount(entry: TrackedPushAgent): number {
-		return entry.inFlightToolIds.size + entry.inFlightAnonymousCount;
+		return entry.inFlightTools.size + entry.inFlightAnonymousCount;
 	}
 
 	private onDriverToolCall(agentId: string, data: Record<string, unknown>): void {
@@ -470,8 +511,21 @@ export class PushLedgerController {
 		const callId = typeof data.callId === "string" && data.callId ? data.callId : undefined;
 		const isMcp = data.isMcp === true;
 
+		// Strict allowlist cleanup: once the model receives a tool_result and enters a new wave,
+		// prune ONLY unmatched fast read-only local tools (read_file, grep, glob, ...) from earlier waves.
+		// Shell commands, subagents, web fetches, MCP tools, and edits are NEVER pruned early.
+		if (entry.sawResultInCurrentWave) {
+			entry.toolWave += 1;
+			entry.sawResultInCurrentWave = false;
+			for (const [oldId, meta] of [...entry.inFlightTools.entries()]) {
+				if (meta.canPrune && meta.wave < entry.toolWave) {
+					entry.inFlightTools.delete(oldId);
+				}
+			}
+		}
+
 		if (callId) {
-			entry.inFlightToolIds.add(callId);
+			entry.inFlightTools.set(callId, { canPrune: !isMcp && isQuickEphemeralReadTool(tool), wave: entry.toolWave });
 		} else {
 			entry.inFlightAnonymousCount += 1;
 		}
@@ -490,10 +544,11 @@ export class PushLedgerController {
 		if (!entry) return;
 		const callId = typeof data.callId === "string" && data.callId ? data.callId : undefined;
 		if (callId) {
-			entry.inFlightToolIds.delete(callId);
+			entry.inFlightTools.delete(callId);
 		} else if (entry.inFlightAnonymousCount > 0) {
 			entry.inFlightAnonymousCount -= 1;
 		}
+		entry.sawResultInCurrentWave = true;
 
 		// Confirm Claude PostToolUse hook consumption as soon as the tool result arrives.
 		this.reconcileClaudeHookAck(entry);

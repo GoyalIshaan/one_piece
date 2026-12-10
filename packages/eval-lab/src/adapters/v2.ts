@@ -33,9 +33,9 @@ export interface V2AdapterOptions {
 	decisionClient?: DecisionModelClient;
 	/** Optional default DM exposure policy for runs using this adapter (overridden by `spec.dmsMode`). */
 	dmsMode?: "none" | "read-write";
-	/** Optional default Push-Ledger mode for runs using this adapter (overridden by `spec.boardPushMode`). */
-	boardPushMode?: "off" | "push-ledger";
-	/** Optional default Push-Ledger cadence/budget overrides (merged with `spec.boardPushConfig`). */
+	/** Optional default board notification mode for runs using this adapter (overridden by `spec.boardPushMode`). */
+	boardPushMode?: "off" | "push-ledger" | "jev-feed";
+	/** Optional default Push-Ledger / Jev-Feed cadence/budget/relevance overrides (merged with `spec.boardPushConfig`). */
 	boardPushConfig?: HarnessRunSpec["boardPushConfig"];
 	/** Optional per-role reasoning effort defaults (merged with `spec.effortPolicyByRole`). */
 	effortPolicyByRole?: Partial<Record<string, ReasoningEffort>>;

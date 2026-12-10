@@ -71,6 +71,7 @@ import {
 	writeFieldGuideFile,
 } from "./field-guide.ts";
 import { IntegrationPipeline } from "./integration.ts";
+import { type BoardPushController, PushFeedController } from "./push-feed.ts";
 import { PushLedgerController } from "./push-ledger.ts";
 import { FileSkillRegistry, loadSkillTool } from "./skills.ts";
 import { createTopology, TOPOLOGY_NAMES, type TopologyName } from "./topologies/index.ts";
@@ -232,7 +233,8 @@ export class SwarmOS implements SwarmOsApi {
 	private readonly allowDockerSocket: boolean;
 	readonly dmsMode?: "none" | "read-write";
 	readonly boardPushMode: BoardPushMode;
-	private readonly pushLedger?: PushLedgerController;
+	private readonly pushLedger?: BoardPushController;
+	private readonly pushFeed?: PushFeedController;
 	private readonly effortPolicyByRole?: Partial<Record<Role, ReasoningEffort>>;
 	private readonly autoHandoffOnSecondCompaction: boolean;
 	private readonly fieldGuideMaxLines: number;
@@ -337,19 +339,30 @@ export class SwarmOS implements SwarmOsApi {
 			isLiveReachable: (agentId) => this.activeHandles.has(agentId),
 		});
 		this.board = this.reddit.board;
-		this.pushLedger =
-			this.boardPushMode === "push-ledger"
-				? new PushLedgerController({
-					runId: this.runId,
-					runDir: this.runDir,
-					bus: this.bus,
-					store: this.store,
-					policy: { mode: "push-ledger", ...(cfg.boardPushPolicy ?? {}) },
-					isAgentParked: (id) => Boolean(this.activeHandles.get(id)?.isParked),
-					resolveHandle: (id) => this.store.get("agents", id)?.handle,
-				})
-				: undefined;
 		this.decisionClient = cfg.decisionClient;
+		if (this.boardPushMode === "push-ledger") {
+			this.pushLedger = new PushLedgerController({
+				runId: this.runId,
+				runDir: this.runDir,
+				bus: this.bus,
+				store: this.store,
+				policy: { mode: "push-ledger", ...(cfg.boardPushPolicy ?? {}) },
+				isAgentParked: (id) => Boolean(this.activeHandles.get(id)?.isParked),
+				resolveHandle: (id) => this.store.get("agents", id)?.handle,
+			});
+		} else if (this.boardPushMode === "jev-feed") {
+			this.pushFeed = new PushFeedController({
+				runId: this.runId,
+				runDir: this.runDir,
+				bus: this.bus,
+				store: this.store,
+				policy: { mode: "jev-feed", ...(cfg.boardPushPolicy ?? {}) },
+				decisionClient: this.decisionClient,
+				isAgentParked: (id) => Boolean(this.activeHandles.get(id)?.isParked),
+				resolveHandle: (id) => this.store.get("agents", id)?.handle,
+			});
+			this.pushLedger = this.pushFeed;
+		}
 		this.controlMode = cfg.controlMode ?? "research";
 		this.control = new RunControlController({
 			runId: this.runId,
@@ -1316,6 +1329,7 @@ export class SwarmOS implements SwarmOsApi {
 				boardMode,
 				dmsMode,
 				includeUsers,
+				...(this.pushFeed ? { feedProvider: this.pushFeed } : {}),
 				resolveHandle: (id: string) => this.store.get("agents", id)?.handle,
 				resolveSubtree: (id: string) => opts.subtreeId ?? this.store.get("agents", id)?.subtreeId,
 				defaultChannel: opts.defaultChannel,
@@ -1631,6 +1645,8 @@ export class SwarmOS implements SwarmOsApi {
 									subtreeId: childSubtree,
 									depth: parentDepth + 1,
 									baseRef,
+									taskBrief: childPrompt,
+									...(ownedPaths.length ? { ownedPaths } : {}),
 									...(childEffort ? { effort: childEffort } : {}),
 									passiveSnapshotOnExit: true,
 									cacheKeyPrefix: `${this.runId}:recursive-${childRole}`,
@@ -1656,7 +1672,9 @@ export class SwarmOS implements SwarmOsApi {
 								const pushLedgerNote =
 									this.boardPushMode === "push-ledger"
 										? "Automatic Push-Ledger notifications are active: the OS periodically delivers unread `[Swarm Ledger Update]` digests of `@mentions`, replies to your threads, and new `#swarm`/`#team` posts. Avoid redundant empty `board_search` polls; react to pushed updates and use `board_visit(\"<id>\")` when you need full details."
-										: undefined;
+										: this.boardPushMode === "jev-feed"
+											? "Personalized Jev Swarm Feed (`board_feed`) is active: the OS scores new board posts for relevance to your active work and queues only pertinent items into your personal pop-on-read feed. Urgent blockers/`@mentions` are pushed immediately, and you will be nudged when relevant updates accumulate. Call `board_feed()` to pop & read your curated feed, avoid redundant empty `board_search` polls, and use `board_visit(\"<id>\")` for full thread details."
+											: undefined;
 								const child = childRole === "planner"
 									? await this.spawnWorker({
 										...sharedChildReq,
@@ -3268,7 +3286,7 @@ export class SwarmOS implements SwarmOsApi {
 				handleState = { kind: "running_turn", lastOutcome: prevOutcome };
 				let currentPrompt = prompt;
 				let rpmRetries = 0;
-				this.pushLedger?.onOuterTurnStart(agentId, { hasOutputSchema: Boolean(opts.outputSchema) });
+				this.pushLedger?.onOuterTurnStart(agentId, { hasOutputSchema: Boolean(opts.outputSchema), prompt });
 
 				try {
 					// Tier 2 Clean-Slate Handoff rollover before starting a new turn on a heavily compacted session.
@@ -3727,6 +3745,9 @@ export class SwarmOS implements SwarmOsApi {
 			supportsSteer: selection.driver.capabilities.supportsSteer,
 			supportsResume: selection.driver.capabilities.supportsResume,
 			hookFile: currentLedgerHookFile,
+			role: req.role,
+			...(req.taskBrief ? { taskBrief: req.taskBrief } : {}),
+			...(req.ownedPaths?.length ? { ownedPaths: req.ownedPaths } : {}),
 		});
 		return handle;
 	}

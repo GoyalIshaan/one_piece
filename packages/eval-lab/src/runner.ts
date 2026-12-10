@@ -30,9 +30,9 @@ export interface ArmSpec {
 	autoNominate?: boolean;
 	/** Optional arm-level DM mode override ("none" vs "read-write"). */
 	dmsMode?: "none" | "read-write";
-	/** Optional arm-level Push-Ledger notification mode override ("off" vs "push-ledger"). */
-	boardPushMode?: "off" | "push-ledger";
-	/** Optional Push-Ledger cadence/budget overrides when `boardPushMode === "push-ledger"`. */
+	/** Optional arm-level board notification mode override ("off" | "push-ledger" | "jev-feed"). */
+	boardPushMode?: "off" | "push-ledger" | "jev-feed";
+	/** Optional cadence/budget/relevance overrides when `boardPushMode !== "off"`. */
 	boardPushConfig?: HarnessRunSpec["boardPushConfig"];
 	/** Optional arm-level per-role reasoning effort overrides. */
 	effortPolicyByRole?: Record<string, string>;

@@ -327,6 +327,15 @@ export interface BoardCommMetrics {
 	ledgerPushCount: number;
 	ledgerPushByVia: Record<string, number>;
 	maxUninformedStreak: number;
+	feedRoutedPosts: number;
+	feedSpawnSeedCount: number;
+	feedJevRequests: number;
+	feedJevInputTokens: number;
+	feedFilteredRate: number;
+	feedNudgeCount: number;
+	feedPopPushCount: number;
+	feedPiggybackHintCount: number;
+	feedPoppedItems: number;
 }
 
 export function computeBoardCommMetrics(
@@ -359,8 +368,90 @@ export function computeBoardCommMetrics(
 	const totalToolCallsByAgent = new Map<string, number>();
 	let ledgerPushCount = 0;
 	const ledgerPushByVia: Record<string, number> = {};
+	let feedRoutedPosts = 0;
+	let feedSpawnSeedCount = 0;
+	let feedJevRequests = 0;
+	let feedJevInputTokens = 0;
+	let feedEvaluatedPairs = 0;
+	let feedFilteredPairs = 0;
+	let feedNudgeCount = 0;
+	let feedPopPushCount = 0;
+	let feedPiggybackHintCount = 0;
+	let feedPoppedItems = 0;
 
 	for (const e of events) {
+		if (e.type === "board.feed_routed") {
+			const isSeed = e.data.isSpawnSeed === true || String(e.data.postId ?? "").startsWith("spawn_seed:");
+			if (isSeed) {
+				feedSpawnSeedCount++;
+			} else {
+				feedRoutedPosts++;
+				const evalN =
+					typeof e.data.evaluatedAgents === "number" && Number.isFinite(e.data.evaluatedAgents)
+						? Math.max(0, e.data.evaluatedAgents)
+						: 0;
+				const filtN =
+					typeof e.data.filteredCount === "number" && Number.isFinite(e.data.filteredCount)
+						? Math.max(0, e.data.filteredCount)
+						: 0;
+				feedEvaluatedPairs += evalN;
+				feedFilteredPairs += filtN;
+			}
+			if (typeof e.data.jevRequests === "number" && Number.isFinite(e.data.jevRequests)) {
+				feedJevRequests += Math.max(0, e.data.jevRequests);
+			} else if (e.data.scorer === "jev") {
+				feedJevRequests += 1;
+			}
+			if (typeof e.data.inputTokens === "number" && Number.isFinite(e.data.inputTokens)) {
+				feedJevInputTokens += Math.max(0, e.data.inputTokens);
+			}
+			continue;
+		}
+		if (e.type === "board.feed_popped") {
+			if (Array.isArray(e.data.postIds)) {
+				feedPoppedItems += e.data.postIds.length;
+				for (const rawPid of e.data.postIds) {
+					if (typeof rawPid !== "string" || !rawPid) continue;
+					const author = authorByPostId.get(rawPid);
+					if (!author || author !== e.agentId) {
+						exposedPostIds.add(rawPid);
+					}
+				}
+			}
+			continue;
+		}
+		if (e.type === "board.feed_notified") {
+			const recipient =
+				e.agentId ?? (typeof e.data.recipientAgentId === "string" && e.data.recipientAgentId ? e.data.recipientAgentId : undefined);
+			const via = typeof e.data.via === "string" && e.data.via ? e.data.via : "unknown";
+			const deliveryKind = typeof e.data.deliveryKind === "string" ? e.data.deliveryKind : "";
+			if (deliveryKind === "piggyback_hint") {
+				// Track free 1-line MCP piggyback counters separately from live interrupts so `ledgerPushCount` stays fair vs. Arm B!
+				feedPiggybackHintCount++;
+			} else {
+				ledgerPushCount++;
+				ledgerPushByVia[via] = (ledgerPushByVia[via] ?? 0) + 1;
+				if (deliveryKind === "nudge") feedNudgeCount++;
+				else if (deliveryKind === "pop_push") feedPopPushCount++;
+			}
+			if (via !== "mcp_piggyback") {
+				const b = typeof e.data.bytes === "number" && Number.isFinite(e.data.bytes) ? Math.max(0, e.data.bytes) : 0;
+				notifBytes += b;
+			}
+			if (Array.isArray(e.data.postIds)) {
+				for (const rawPid of e.data.postIds) {
+					if (typeof rawPid !== "string" || !rawPid) continue;
+					const author = authorByPostId.get(rawPid);
+					if (!author || author !== recipient) {
+						exposedPostIds.add(rawPid);
+					}
+				}
+			}
+			if (recipient && deliveryKind !== "piggyback_hint") {
+				curUninformedByAgent.set(recipient, 0);
+			}
+			continue;
+		}
 		if (e.type === "board.ledger_pushed") {
 			const recipient =
 				e.agentId ?? (typeof e.data.recipientAgentId === "string" && e.data.recipientAgentId ? e.data.recipientAgentId : undefined);
@@ -479,6 +570,15 @@ export function computeBoardCommMetrics(
 		ledgerPushCount,
 		ledgerPushByVia,
 		maxUninformedStreak: allMaxUninformed.length ? Math.max(...allMaxUninformed) : 0,
+		feedRoutedPosts,
+		feedSpawnSeedCount,
+		feedJevRequests,
+		feedJevInputTokens,
+		feedFilteredRate: feedEvaluatedPairs > 0 ? round4(feedFilteredPairs / feedEvaluatedPairs) : 0,
+		feedNudgeCount,
+		feedPopPushCount,
+		feedPiggybackHintCount,
+		feedPoppedItems,
 	};
 }
 
@@ -909,12 +1009,35 @@ function extractMechanismTelemetry(params: {
 			maxTunnelVisionStreak: boardComm.maxTunnelVisionStreak,
 			medianTunnelVisionStreak: boardComm.medianTunnelVisionStreak,
 			uniquePostsExposed: boardComm.uniquePostsExposed,
-			...(spec.boardPushMode !== undefined || boardComm.ledgerPushCount > 0
+			...(spec.boardPushMode !== undefined || boardComm.ledgerPushCount > 0 || boardComm.feedRoutedPosts > 0 || boardComm.feedSpawnSeedCount > 0
 				? {
-					boardPushMode: spec.boardPushMode ?? (boardComm.ledgerPushCount > 0 ? "push-ledger" : "off"),
+					boardPushMode:
+						spec.boardPushMode ??
+						(boardComm.feedRoutedPosts > 0 || boardComm.feedSpawnSeedCount > 0
+							? "jev-feed"
+							: boardComm.ledgerPushCount > 0
+								? "push-ledger"
+								: "off"),
 					ledgerPushCount: boardComm.ledgerPushCount,
 					ledgerPushByVia: boardComm.ledgerPushByVia,
 					maxUninformedStreak: boardComm.maxUninformedStreak,
+					...(spec.boardPushMode === "jev-feed" ||
+					boardComm.feedRoutedPosts > 0 ||
+					boardComm.feedSpawnSeedCount > 0 ||
+					boardComm.feedPoppedItems > 0 ||
+					boardComm.feedPiggybackHintCount > 0
+						? {
+							feedRoutedPosts: boardComm.feedRoutedPosts,
+							feedSpawnSeedCount: boardComm.feedSpawnSeedCount,
+							feedJevRequests: boardComm.feedJevRequests,
+							feedJevInputTokens: boardComm.feedJevInputTokens,
+							feedFilteredRate: boardComm.feedFilteredRate,
+							feedNudgeCount: boardComm.feedNudgeCount,
+							feedPopPushCount: boardComm.feedPopPushCount,
+							feedPiggybackHintCount: boardComm.feedPiggybackHintCount,
+							feedPoppedItems: boardComm.feedPoppedItems,
+						}
+						: {}),
 				}
 				: {}),
 		},

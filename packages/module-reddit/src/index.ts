@@ -24,6 +24,22 @@ import {
 	SwarmDmService,
 } from "./dms.ts";
 import {
+	type AgentFeedState,
+	type AgentInterestProfile,
+	type FeedItemReason,
+	type FeedItemUrgency,
+	type FeedQueueEntry,
+	type FeedStatusSnapshot,
+	feedTool,
+	type FeedToolProvider,
+	PersonalizedFeedQueue,
+	type PersonalizedFeedQueueOptions,
+	type PopFeedOptions,
+	type PopFeedResult,
+	type PoppedFeedItem,
+	scorePostHeuristicFallback,
+} from "./feed.ts";
+import {
 	type FamilyMetaInfo,
 	SwarmUsersDirectory,
 	type SwarmUsersDirectoryOptions,
@@ -51,6 +67,22 @@ export {
 	SwarmDmService,
 } from "./dms.ts";
 export {
+	type AgentFeedState,
+	type AgentInterestProfile,
+	type FeedItemReason,
+	type FeedItemUrgency,
+	type FeedQueueEntry,
+	type FeedStatusSnapshot,
+	feedTool,
+	type FeedToolProvider,
+	PersonalizedFeedQueue,
+	type PersonalizedFeedQueueOptions,
+	type PopFeedOptions,
+	type PopFeedResult,
+	type PoppedFeedItem,
+	scorePostHeuristicFallback,
+} from "./feed.ts";
+export {
 	type AgentLedgerState,
 	BoardNotificationLedger,
 	type BoardNotificationLedgerOptions,
@@ -67,6 +99,7 @@ export {
 	rankedBoardPostsDetailed,
 	searchExcerpt,
 	searchExcerptDetailed,
+	tokenizeBoardText,
 } from "./search.ts";
 export {
 	type FamilyMetaInfo,
@@ -115,6 +148,8 @@ export interface SwarmRedditToolsOptions extends BoardToolsOptions, DmToolsOptio
 	dmsMode?: "none" | "read-write";
 	/** Users directory exposure (default true when boardMode !== "none"). */
 	includeUsers?: boolean;
+	/** Optional Arm C (`jev-feed`) provider; when supplied, exposes `board_feed` alongside board tools. */
+	feedProvider?: FeedToolProvider;
 }
 
 /**
@@ -135,12 +170,14 @@ export function swarmRedditTools(
 	const tools: ToolDefinition[] = [];
 	if (boardMode === "read-write") {
 		tools.push(...boardTools(reddit.board, opts));
+		if (opts.feedProvider) tools.push(feedTool(opts.feedProvider));
 	} else if (boardMode === "read") {
 		tools.push(
 			...boardTools(reddit.board, opts).filter(
 				(t) => t.name === "board_search" || t.name === "board_visit" || t.name === "board_wait",
 			),
 		);
+		if (opts.feedProvider) tools.push(feedTool(opts.feedProvider));
 	}
 
 	if (includeUsers) {
