@@ -39,6 +39,8 @@ export interface AgentFeedState {
 	readonly seenPostIds: Set<string>;
 	/** Timestamp (ms) when each post ID was marked seen by this agent (prevents edit races overwriting newer reads). */
 	readonly seenAtMs: Map<string, number>;
+	/** Monotonic logical sequence when each post ID was marked seen (immune to same-ms wall-clock ties). */
+	readonly seenSeq: Map<string, number>;
 	readonly participatedThreadIds: Set<string>;
 	lastNotifyAtMs: number;
 	lastUrgentNotifyAtMs: number;
@@ -265,6 +267,7 @@ export class PersonalizedFeedQueue implements FeedToolProvider {
 	readonly capacity: number;
 	private readonly resolveHandle?: (agentId: string) => string | undefined;
 	private readonly states = new Map<string, AgentFeedState>();
+	private eventClock = 0;
 
 	constructor(opts: PersonalizedFeedQueueOptions) {
 		this.runId = opts.runId;
@@ -280,6 +283,7 @@ export class PersonalizedFeedQueue implements FeedToolProvider {
 				queue: new Map<string, FeedQueueEntry>(),
 				seenPostIds: new Set<string>(),
 				seenAtMs: new Map<string, number>(),
+				seenSeq: new Map<string, number>(),
 				participatedThreadIds: new Set<string>(),
 				lastNotifyAtMs: 0,
 				lastUrgentNotifyAtMs: 0,
@@ -329,12 +333,18 @@ export class PersonalizedFeedQueue implements FeedToolProvider {
 		return this.ensureState(agentId).participatedThreadIds.has(threadId);
 	}
 
+	/** Allocate a monotonic logical sequence number for ordering edits/retractions vs reads. */
+	captureEventSeq(): number {
+		return ++this.eventClock;
+	}
+
 	/** Record a newly published post (marks author seen and tracks thread participation). */
 	recordPost(post: BoardPost, nowMs = Date.now()): void {
 		if (post.runId !== this.runId || isLegacyDmPost(post)) return;
 		const authorSt = this.ensureState(post.authorAgentId);
 		authorSt.seenPostIds.add(post.id);
 		authorSt.seenAtMs.set(post.id, nowMs);
+		authorSt.seenSeq.set(post.id, ++this.eventClock);
 		authorSt.queue.delete(post.id);
 		authorSt.participatedThreadIds.add(post.threadId ?? post.id);
 	}
@@ -357,6 +367,7 @@ export class PersonalizedFeedQueue implements FeedToolProvider {
 			if (!pid) continue;
 			st.seenPostIds.add(pid);
 			st.seenAtMs.set(pid, nowMs);
+			st.seenSeq.set(pid, ++this.eventClock);
 			st.queue.delete(pid);
 		}
 	}
@@ -367,29 +378,43 @@ export class PersonalizedFeedQueue implements FeedToolProvider {
 		const st = this.ensureState(agentId);
 		st.seenPostIds.delete(postId);
 		st.seenAtMs.delete(postId);
+		st.seenSeq.delete(postId);
 	}
 
 	/**
 	 * Atomically re-enqueue an edited or retracted post ONLY if the agent did not already read it
-	 * at/after `ifSeenBeforeMs`, and ONLY clearing `seenPostIds` if the entry actually survives enqueue + eviction.
+	 * after the edit/retraction occurred, and ONLY clearing `seenPostIds` if the entry actually survives enqueue + eviction.
 	 */
-	requeueUpdated(agentId: string, entry: FeedQueueEntry, opts: { ifSeenBeforeMs: number }): boolean {
+	requeueUpdated(
+		agentId: string,
+		entry: FeedQueueEntry,
+		opts: { ifSeenBeforeMs: number; ifSeenBeforeSeq?: number },
+	): boolean {
 		const st = this.ensureState(agentId);
 		const prevSeenAt = st.seenAtMs.get(entry.postId);
-		if (st.seenPostIds.has(entry.postId) && prevSeenAt !== undefined && prevSeenAt >= opts.ifSeenBeforeMs) {
-			// Agent already read this post AFTER the edit/retraction occurred (e.g. via board_visit while Jev scored).
-			return false;
+		const prevSeenSeq = st.seenSeq.get(entry.postId);
+		if (st.seenPostIds.has(entry.postId)) {
+			if (opts.ifSeenBeforeSeq !== undefined && prevSeenSeq !== undefined) {
+				if (prevSeenSeq > opts.ifSeenBeforeSeq) {
+					// Agent already read this post AFTER the edit/retraction occurred (e.g. via board_visit while Jev scored).
+					return false;
+				}
+			} else if (prevSeenAt !== undefined && prevSeenAt > opts.ifSeenBeforeMs) {
+				return false;
+			}
 		}
 		const wasSeen = st.seenPostIds.has(entry.postId);
 		if (wasSeen) {
 			st.seenPostIds.delete(entry.postId);
 			st.seenAtMs.delete(entry.postId);
+			st.seenSeq.delete(entry.postId);
 		}
 		const added = this.enqueue(agentId, entry);
 		if (!added && wasSeen) {
 			// Roll back seen state atomically so a rejected or immediately-evicted post is never silently lost.
 			st.seenPostIds.add(entry.postId);
 			if (prevSeenAt !== undefined) st.seenAtMs.set(entry.postId, prevSeenAt);
+			if (prevSeenSeq !== undefined) st.seenSeq.set(entry.postId, prevSeenSeq);
 		}
 		return added;
 	}
@@ -635,6 +660,7 @@ export class PersonalizedFeedQueue implements FeedToolProvider {
 				st.queue.delete(item.postId);
 				st.seenPostIds.add(item.postId);
 				st.seenAtMs.set(item.postId, seenNow);
+				st.seenSeq.set(item.postId, ++this.eventClock);
 			}
 			st.unreadArrivalsSinceLastNotify = 0;
 			// Only clear urgent arrival counter if no unread urgent posts remain.

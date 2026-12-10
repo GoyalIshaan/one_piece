@@ -22,7 +22,7 @@ import { McpBusServer } from "@one-piece/mcp-bus";
 import { KEYCHAIN_SERVICE } from "@one-piece/module-secrets";
 import { PROVIDER_FACTORIES, Router } from "@one-piece/router";
 import { SqliteStore } from "@one-piece/store";
-import { homeDir, loadConfig } from "./config.ts";
+import { DRIVER_PRESETS, homeDir, loadConfig } from "./config.ts";
 
 function parseArgs(argv: string[]) {
 	const flags: Record<string, string[]> = {};
@@ -163,6 +163,15 @@ async function cmdRun(projectDir: string, args: string[], flags: Record<string, 
 	if (flags["budget-tokens"]?.[0]) cfg.budget.tokens = Number(flags["budget-tokens"][0]);
 	if (flags["budget-usd"]?.[0]) cfg.budget.usd = Number(flags["budget-usd"][0]);
 	if (flags["wall-seconds"]?.[0]) cfg.budget.wallSeconds = Number(flags["wall-seconds"][0]);
+	if (flags["active-seconds"]?.[0]) cfg.budget.activeSeconds = Number(flags["active-seconds"][0]);
+	const rawBoardPushMode = flags["board-push-mode"]?.[0] ?? cfg.boardPushMode;
+	const boardPushMode: "off" | "push-ledger" | "jev-feed" | undefined =
+		rawBoardPushMode === "off" || rawBoardPushMode === "push-ledger" || rawBoardPushMode === "jev-feed"
+			? rawBoardPushMode
+			: undefined;
+	const rawDmsMode = flags["dms-mode"]?.[0] ?? cfg.dmsMode;
+	const dmsMode: "none" | "read-write" | undefined =
+		rawDmsMode === "none" || rawDmsMode === "read-write" ? rawDmsMode : undefined;
 
 	const controlMode: ExecutionControlMode = flags.mode?.[0] === "eval" ? "eval" : "research";
 	const rawPolicy = flags["checkpoint-policy"]?.[0];
@@ -216,6 +225,9 @@ async function cmdRun(projectDir: string, args: string[], flags: Record<string, 
 		},
 		reservePct: cfg.budget.reservePct,
 		wallSeconds: cfg.budget.wallSeconds,
+		activeSeconds: cfg.budget.activeSeconds,
+		...(boardPushMode ? { boardPushMode } : {}),
+		...(dmsMode ? { dmsMode } : {}),
 		pools: cfg.pools,
 		secrets: cfg.secrets,
 		verifier,
@@ -444,20 +456,20 @@ function printHelp(): void {
 		"one_piece v4 — Topology-Engineered Multi-CLI Swarm OS",
 		"",
 		"Commands:",
-		'  run "<goal>"        Run a swarm (--topology, --mode research|eval, --checkpoint-policy, --bound-analyst, --generations, --drivers, --dashboard)',
+		'  run "<goal>"        Run a swarm (--topology, --mode research|eval, --board-push-mode off|push-ledger|jev-feed, --dms-mode none|read-write, --drivers, --dashboard)',
 		"  status [runId]      Show run status, control state, best-so-far, Roofline bound, and latest Lab Brief",
 		"  pause [runId]       Pause a research run (freezes wall-clock countdown)",
 		"  resume [runId]      Resume a paused research run (--steer \"...\")",
 		'  steer [runId] "<m>" Inject steering guidance (--agent <id>, --live)',
 		"  bound [runId]       Override Roofline ceilings (--hard N, --paradigm N, --bottleneck \"...\", --break-assumption A1)",
 		"  coalesce [runId]    Gracefully stop work and ship best verified deliverable",
-		"  doctor              Check codex/grok/gemini/pi drivers, local MCP bus, and Seatbelt sandbox",
+		"  doctor              Check codex/claude/grok/gemini/pi drivers, local MCP bus, and Seatbelt sandbox",
 		"  runs                List runs recorded in this project",
 		"  dashboard           Launch the local telemetry & control dashboard (--port 4747, --db <trace.db>)",
 		"  secrets set <k> <v> Store a capability secret in macOS Keychain",
 		"",
 		`Topologies: ${TOPOLOGY_NAMES.join(", ")}`,
-		"Driver presets: codex, codex-exec, grok, grok-cli, agy, gemini, gemini-legacy, openrouter, openai, sim",
+		`Driver presets: ${Object.keys(DRIVER_PRESETS).join(", ")}`,
 	].join("\n"));
 }
 

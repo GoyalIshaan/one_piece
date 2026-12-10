@@ -2,10 +2,13 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { DriverConfig, VerificationModuleSpec } from "@one-piece/core";
+import { DRIVER_PRESETS, parseCliDriverSpec } from "@one-piece/drivers";
 import type { TopologyName } from "@one-piece/engine";
 import type { SecretSpec } from "@one-piece/module-secrets";
 import type { ProviderConfig } from "@one-piece/router";
 import type { PoolConfig } from "@one-piece/scheduler";
+
+export { DRIVER_PRESETS };
 
 export interface OnePieceV2Config {
 	topology: TopologyName;
@@ -13,12 +16,16 @@ export interface OnePieceV2Config {
 	roles: Record<string, string[]>;
 	/** Optional pi-ai API providers (used when a `pi-in-process` driver is configured). */
 	providers: ProviderConfig[];
-	budget: { tokens?: number; usd?: number; wallSeconds?: number; reservePct?: number; cpu_seconds?: number; gpu_minutes?: number };
+	budget: { tokens?: number; usd?: number; wallSeconds?: number; activeSeconds?: number; reservePct?: number; cpu_seconds?: number; gpu_minutes?: number };
 	pools: PoolConfig[];
 	secrets: SecretSpec[];
 	verification?: VerificationModuleSpec;
 	enableBlindReview?: boolean;
 	networkOffWorkers?: boolean;
+	/** Board push notification mode ("off" | "push-ledger" | "jev-feed"). */
+	boardPushMode?: "off" | "push-ledger" | "jev-feed";
+	/** Direct message exposure policy ("none" | "read-write"). */
+	dmsMode?: "none" | "read-write";
 	/** Isolate CLI workers from personal MCPs, plugins, hooks, and ambient skills (default true). */
 	cleanWorkerEnv?: boolean;
 	/** Optional extra directories containing curated SKILL.md folders. */
@@ -31,20 +38,6 @@ export interface OnePieceV2Config {
 	concurrencyMode?: "physics" | "fixed";
 	dataDir: string;
 }
-
-export const DRIVER_PRESETS: Record<string, DriverConfig> = {
-	codex: { id: "codex", kind: "codex-app-server", maxConcurrent: 2, subscriptionMode: true },
-	"codex-exec": { id: "codex-exec", kind: "codex-exec", maxConcurrent: 2, subscriptionMode: true },
-	grok: { id: "grok", kind: "grok-acp", maxConcurrent: 2, subscriptionMode: true },
-	"grok-cli": { id: "grok-cli", kind: "grok-cli", maxConcurrent: 2, subscriptionMode: true },
-	agy: { id: "agy", kind: "agy-acp", model: "gemini-4-neon-low", orchestratorModel: "gemini-4-neon-low", maxConcurrent: 2, subscriptionMode: true },
-	gemini: { id: "gemini", kind: "agy-acp", model: "gemini-4-neon-low", orchestratorModel: "gemini-4-neon-low", maxConcurrent: 2, subscriptionMode: true },
-	claude: { id: "claude", kind: "agy-acp", model: "claude-sonnet-5-5-medium", orchestratorModel: "claude-sonnet-5-5-low", maxConcurrent: 2, subscriptionMode: true },
-	"gemini-legacy": { id: "gemini-legacy", kind: "gemini-cli", orchestratorModel: "gemini-3.5-flash", maxConcurrent: 2, subscriptionMode: true },
-	sim: { id: "sim", kind: "pi-in-process", provider: "sim", maxConcurrent: 8, subscriptionMode: false },
-	openrouter: { id: "openrouter", kind: "pi-in-process", provider: "openrouter", maxConcurrent: 4, subscriptionMode: false },
-	openai: { id: "openai", kind: "pi-in-process", provider: "openai", maxConcurrent: 4, subscriptionMode: false },
-};
 
 export const PROVIDER_DEFAULTS: Record<string, ProviderConfig> = {
 	openai: { id: "openai", models: { default: "gpt-6.2-sol", leaf: "gpt-6-luna" }, maxConcurrent: 4, requestsPerMinute: 40 },
@@ -87,15 +80,7 @@ export function loadConfig(
 
 	const cleanWorkerEnv = file.cleanWorkerEnv ?? true;
 	const drivers: DriverConfig[] = requestedDrivers.map((entry) => {
-		const base = typeof entry === "string"
-			? (() => {
-				const preset = DRIVER_PRESETS[entry];
-				if (!preset) {
-					throw new Error(`Unknown driver "${entry}". Known presets: ${Object.keys(DRIVER_PRESETS).join(", ")}`);
-				}
-				return structuredClone(preset);
-			})()
-			: structuredClone(entry);
+		const base = typeof entry === "string" ? parseCliDriverSpec(entry) : structuredClone(entry);
 		if (base.kind !== "pi-in-process" && base.cleanWorkerEnv === undefined) {
 			base.cleanWorkerEnv = cleanWorkerEnv;
 		}
@@ -134,6 +119,8 @@ export function loadConfig(
 		verification: file.verification,
 		enableBlindReview: file.enableBlindReview ?? false,
 		networkOffWorkers: file.networkOffWorkers ?? false,
+		...(file.boardPushMode ? { boardPushMode: file.boardPushMode } : {}),
+		...(file.dmsMode ? { dmsMode: file.dmsMode } : {}),
 		cleanWorkerEnv,
 		skillsDirs: file.skillsDirs,
 		autoHandoffOnSecondCompaction: file.autoHandoffOnSecondCompaction ?? true,

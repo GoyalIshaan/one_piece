@@ -34,6 +34,7 @@ export {
 	type HostPhysicsSnapshot,
 	type PhysicsGovernorOptions,
 } from "./physics-governor.ts";
+export { createCliDriverRouter, DRIVER_PRESETS, parseCliDriverSpec } from "./presets.ts";
 export { DriverQuotaRouter, type QuotaRouterOptions } from "./quota-router.ts";
 export { normalizeStrictJsonSchema } from "./schema.ts";
 export { bindTurnCancellation, killProcessTree, killProcessTreeNow, type TurnCancellationBinding } from "./supervisor.ts";

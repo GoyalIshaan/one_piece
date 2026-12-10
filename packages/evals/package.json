@@ -6,10 +6,5 @@
 	"license": "MIT",
 	"exports": {
 		".": "./src/index.ts"
-	},
-	"dependencies": {
-		"@one-piece/core": "0.2.0",
-		"@one-piece/store": "0.2.0",
-		"@one-piece/engine": "0.2.0"
 	}
 }
