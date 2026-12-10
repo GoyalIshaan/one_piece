@@ -14,10 +14,10 @@ export function classifyQuotaError(rawText: string): QuotaErrorClass | undefined
 	const text = rawText.trim();
 	if (!text) return undefined;
 
-	// Class 3: Hard auth / forbidden / deprecated client / unsupported model / weekly cap (NEVER auto-retry!)
+	// Class 3: Hard auth / payment / forbidden / deprecated client / unsupported model / weekly or monthly cap (NEVER auto-retry!)
 	if (
-		/\b(401|403|426)\b/.test(text) ||
-		/unauthorized|forbidden|invalid[_ ]?api[_ ]?key|authentication failed|credential.*only authorized|account.*suspended|weekly.*(limit|cap|quota)|not logged in|please log in|re-?authenticate|client is no longer supported|upgrade required|model_not_found|model_not_in_accessible_catalog|not supported when using codex/i.test(text)
+		/\b(401|402|403|426)\b/.test(text) ||
+		/unauthorized|payment required|usage balance exhausted|balance exhausted|insufficient (balance|credits|funds)|monthly spend limit|forbidden|invalid[_ ]?api[_ ]?key|authentication failed|credential.*only authorized|account.*suspended|weekly.*(limit|cap|quota)|not logged in|please log in|re-?authenticate|client is no longer supported|upgrade required|model_not_found|model_not_in_accessible_catalog|not supported when using codex/i.test(text)
 	) {
 		return { kind: "hard_auth_or_cap", reason: text.slice(0, 240), raw: text };
 	}
