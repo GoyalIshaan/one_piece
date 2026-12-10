@@ -80,6 +80,7 @@ export interface OsToolContext {
 	readonly allowDockerSocket: boolean;
 	readonly runDeniedReadPaths: readonly string[];
 	readonly workAbort: AbortController;
+	readonly closeoutSignal: AbortSignal;
 	readonly spawnedChildren: Map<string, SpawnedChildEntry>;
 	readonly activeHandles: Map<string, ActiveHandleEntry>;
 	readonly recentToolsByAgent: Map<string, Array<{ ts: number; tool: string; isError?: boolean }>>;
@@ -273,7 +274,7 @@ export function buildDefaultToolsFor(os: OsToolContext, role: Role, opts: ToolSc
 							scope: typeof args.scope === "string" ? args.scope : undefined,
 							score: typeof args.score === "number" ? args.score : undefined,
 						},
-						ctx.signal,
+						os.closeoutSignal,
 					);
 					if (finding.status === "accepted" && typeof args.board_post_id === "string" && args.board_post_id.trim()) {
 						try {

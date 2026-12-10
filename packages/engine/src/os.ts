@@ -890,6 +890,7 @@ export class SwarmOS implements SwarmOsApi {
 				allowDockerSocket: this.allowDockerSocket,
 				runDeniedReadPaths: this.runDeniedReadPaths,
 				workAbort: this.workAbort,
+				closeoutSignal: this.closeoutAbort.signal,
 				spawnedChildren: this.spawnedChildren,
 				activeHandles: this.activeHandles,
 				recentToolsByAgent: this.recentToolsByAgent,
