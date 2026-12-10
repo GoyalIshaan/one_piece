@@ -148,8 +148,9 @@ describe("dashboard v2", () => {
 			expect(htmlText).toContain("one_piece v2");
 			expect(htmlText).toContain("Topology");
 			expect(htmlText).toContain("Swarm Reddit");
-			expect(htmlText).toContain("Swarm Users");
-			expect(htmlText).toContain("Live OS Steers");
+			const appJsText = await (await fetch(`${handle.url}/app.js`)).text();
+			expect(appJsText).toContain("Swarm Users");
+			expect(appJsText).toContain("Live OS Steers");
 
 			const runs = (await (await fetch(`${handle.url}/api/runs`)).json()) as any;
 			expect(runs.runs).toHaveLength(1);
@@ -366,14 +367,18 @@ describe("dashboard v2", () => {
 		const handle = await startDashboard(store, { port: 0 });
 		try {
 			const htmlText = await (await fetch(`${handle.url}/`)).text();
+			const cssRes = await fetch(`${handle.url}/styles.css`);
+			expect(cssRes.status).toBe(200);
+			const appJsText = await (await fetch(`${handle.url}/app.js`)).text();
 			expect(htmlText).toContain('data-tab="topology"');
 			expect(htmlText).toContain('data-tab="board"');
 			expect(htmlText).toContain('data-tab="spend"');
 			expect(htmlText).toContain('data-tab="telemetry"');
 			expect(htmlText).toContain('data-tab="evals"');
-			expect(htmlText).toContain("board-scope-select");
-			expect(htmlText).toContain("Jev Spend");
-			expect(htmlText).toContain("Extracurricular");
+			expect(htmlText).toContain('src="/app.js"');
+			expect(appJsText).toContain("board-scope-select");
+			expect(appJsText).toContain("Jev Spend");
+			expect(appJsText).toContain("Extracurricular");
 
 			const evalsRes = await fetch(`${handle.url}/evals`);
 			expect(evalsRes.status).toBe(200);
