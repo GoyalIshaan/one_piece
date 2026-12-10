@@ -14,6 +14,12 @@ import {
 	type WorkerSpawnSpec,
 	type WorkerTurnResult,
 } from "@one-piece/core";
+import {
+	buildAcpMcpServers,
+	createAcpJsonRpcTransport,
+	isSwarmMcpToolName,
+	normalizeAcpUsage,
+} from "./acp-transport.ts";
 import { buildCliEnv, classifyQuotaError, probeCliBinary } from "./classify.ts";
 import { prepareCleanGrokHome } from "./cli-home.ts";
 import { normalizeStrictJsonSchema } from "./schema.ts";
@@ -365,18 +371,6 @@ export class GrokAcpDriver implements WorkerDriver {
 			detached: true,
 		});
 
-		let nextId = 1;
-		const pending = new Map<number, { resolve: (val: any) => void; reject: (err: Error) => void }>();
-		let transportError: Error | undefined;
-		const failTransport = (error: Error): void => {
-			if (transportError) return;
-			transportError = error;
-			for (const waiter of pending.values()) waiter.reject(error);
-			pending.clear();
-		};
-		child.stdin?.on("error", failTransport);
-		child.once("error", failTransport);
-		let stderr = "";
 		let acpSessionId: string | undefined = spec.resumeSessionId;
 		let resolvedModel: string | undefined = model;
 		type GrokAcpSessionState =
@@ -403,34 +397,7 @@ export class GrokAcpDriver implements WorkerDriver {
 		const resetToIdle = (): void => {
 			if (sessionState.kind !== "closed") sessionState = { kind: "idle" };
 		};
-		const mcpPrefix = `${spec.mcp?.serverName ?? "swarm"}__`;
-		const isMcpToolName = (name: string) =>
-			Boolean(spec.mcp?.toolNames?.includes(name)) ||
-			name.startsWith(mcpPrefix) ||
-			(name.includes("__") && Boolean(spec.mcp?.toolNames?.includes(name.slice(name.indexOf("__") + 2))));
-
-		const writeMessage = (message: object): void => {
-			if (transportError) return;
-			if (!child.stdin?.writable || child.killed) {
-				failTransport(new Error("grok agent stdio stdin closed"));
-				return;
-			}
-			child.stdin.write(`${JSON.stringify(message)}\n`, (error) => {
-				if (error) failTransport(error);
-			});
-		};
-
-		const sendNotification = (method: string, params: Record<string, unknown>): void => {
-			writeMessage({ jsonrpc: "2.0", method, params });
-		};
-
-		const sendRpc = (method: string, params: Record<string, unknown>): Promise<any> =>
-			new Promise((resolve, reject) => {
-				if (transportError) return reject(transportError);
-				const id = nextId++;
-				pending.set(id, { resolve, reject });
-				writeMessage({ jsonrpc: "2.0", id, method, params });
-			});
+		const isMcpToolName = (name: string) => isSwarmMcpToolName(name, spec.mcp);
 
 		const toolNameByCallId = new Map<string, string>();
 		let mcpInitStarted = false;
@@ -445,26 +412,7 @@ export class GrokAcpDriver implements WorkerDriver {
 		// Prevent unhandled rejection if MCP fails before spawn awaits it or after spawn completes.
 		mcpReadyPromise.catch(() => {});
 
-		const rl = createInterface({ input: child.stdout!, crlfDelay: Infinity });
-		rl.on("line", (line) => {
-			const trimmed = line.trim();
-			if (!trimmed) return;
-			let msg: any;
-			try {
-				msg = JSON.parse(trimmed);
-			} catch {
-				stderr += `${trimmed}\n`;
-				return;
-			}
-			if (msg.id !== undefined && msg.method === undefined) {
-				const waiter = pending.get(Number(msg.id));
-				if (waiter) {
-					pending.delete(Number(msg.id));
-					if (msg.error) waiter.reject(new Error(msg.error.message ?? JSON.stringify(msg.error)));
-					else waiter.resolve(msg.result);
-				}
-				return;
-			}
+		const transport = createAcpJsonRpcTransport(child, "grok agent stdio", (msg, { writeMessage }) => {
 			if (msg.method === "_x.ai/mcp/init_progress" && spec.mcp) {
 				mcpInitStarted = true;
 				return;
@@ -540,18 +488,7 @@ export class GrokAcpDriver implements WorkerDriver {
 					if (sessionState.kind === "running") {
 						const inTok = Number(raw.inputTokens ?? raw.input_tokens ?? 0) || undefined;
 						const outTok = Number(raw.outputTokens ?? raw.output_tokens ?? 0) || undefined;
-						sessionState.usage = {
-							inputTokens: inTok,
-							cachedTokens: Number(raw.cachedReadTokens ?? raw.cache_read_input_tokens ?? 0) || undefined,
-							cacheWriteTokens: Number(raw.cacheCreationTokens ?? raw.cache_creation_input_tokens ?? 0) || undefined,
-							outputTokens: outTok,
-							reasoningTokens: Number(raw.reasoningTokens ?? raw.reasoning_tokens ?? 0) || undefined,
-							totalTokens: Number(raw.totalTokens ?? raw.total_tokens ?? 0) || ((inTok ?? 0) + (outTok ?? 0) || undefined),
-							cacheReadReported: raw.cachedReadTokens !== undefined || raw.cache_read_input_tokens !== undefined,
-							cacheWriteReported: raw.cacheCreationTokens !== undefined || raw.cache_creation_input_tokens !== undefined,
-							reasoningReported: raw.reasoningTokens !== undefined || raw.reasoning_tokens !== undefined,
-							durationMs: 0,
-						};
+						sessionState.usage = normalizeAcpUsage(raw, 0, (inTok ?? 0) + (outTok ?? 0));
 					}
 				}
 				return;
@@ -598,20 +535,11 @@ export class GrokAcpDriver implements WorkerDriver {
 				}
 			}
 		});
-
-		child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
-			stderr += chunk;
-		});
-
-		child.on("close", (code) => {
-			failTransport(new Error(stderr.trim() || `grok agent stdio exited ${code ?? "null"}`));
-		});
+		const { sendRpc, sendNotification } = transport;
 
 		try {
 			await sendRpc("initialize", { protocolVersion: 1, clientCapabilities: {} });
-			const mcpServers = spec.mcp
-				? [{ name: spec.mcp.serverName, type: "http", url: spec.mcp.url, headers: [{ name: "Authorization", value: `Bearer ${spec.mcp.token}` }] }]
-				: [];
+			const mcpServers = buildAcpMcpServers(spec.mcp);
 
 			let created: any;
 			if (spec.resumeSessionId) {
@@ -649,8 +577,7 @@ export class GrokAcpDriver implements WorkerDriver {
 				}
 			}
 		} catch (error) {
-			rl.close();
-			killProcessTreeNow(child);
+			transport.close("grok agent stdio init failed");
 			cleanupTempGrokHome();
 			throw error;
 		}
@@ -711,28 +638,8 @@ export class GrokAcpDriver implements WorkerDriver {
 					const usage: WorkerTurnResult["usage"] = turn.usage
 						? { ...turn.usage, durationMs }
 						: metaTurnUsage
-							? {
-								inputTokens: Number(metaTurnUsage.inputTokens ?? metaTurnUsage.input_tokens ?? 0) || undefined,
-								cachedTokens: Number(metaTurnUsage.cachedReadTokens ?? metaTurnUsage.cache_read_input_tokens ?? 0) || undefined,
-								cacheWriteTokens: Number(metaTurnUsage.cacheCreationTokens ?? metaTurnUsage.cache_creation_input_tokens ?? 0) || undefined,
-								outputTokens: Number(metaTurnUsage.outputTokens ?? metaTurnUsage.output_tokens ?? 0) || undefined,
-								reasoningTokens: Number(metaTurnUsage.reasoningTokens ?? metaTurnUsage.reasoning_tokens ?? 0) || undefined,
-								totalTokens: Number(metaTurnUsage.totalTokens ?? metaTurnUsage.total_tokens ?? 0) || undefined,
-								cacheReadReported: metaTurnUsage.cachedReadTokens !== undefined || metaTurnUsage.cache_read_input_tokens !== undefined,
-								cacheWriteReported: metaTurnUsage.cacheCreationTokens !== undefined || metaTurnUsage.cache_creation_input_tokens !== undefined,
-								reasoningReported: metaTurnUsage.reasoningTokens !== undefined || metaTurnUsage.reasoning_tokens !== undefined,
-								durationMs,
-							}
-							: formatStreamedUsage(durationMs) ?? {
-								inputTokens: Number(meta?.inputTokens ?? 0) || undefined,
-								cachedTokens: Number(meta?.cachedReadTokens ?? 0) || undefined,
-								outputTokens: Number(meta?.outputTokens ?? 0) || undefined,
-								reasoningTokens: Number(meta?.reasoningTokens ?? 0) || undefined,
-								totalTokens: Number(meta?.totalTokens ?? 0) || undefined,
-								cacheReadReported: meta?.cachedReadTokens !== undefined,
-								reasoningReported: meta?.reasoningTokens !== undefined,
-								durationMs,
-							};
+							? normalizeAcpUsage(metaTurnUsage, durationMs)
+							: formatStreamedUsage(durationMs) ?? normalizeAcpUsage(meta ?? {}, durationMs);
 					const wasCancelled = Boolean(opts.signal?.aborted || cancel.wasCancelled());
 					const wasYielded = !wasCancelled && (res?.stopReason === "cancelled" || Boolean(turn.yieldRequested));
 					return {
@@ -743,7 +650,7 @@ export class GrokAcpDriver implements WorkerDriver {
 						usage,
 					};
 				} catch (error) {
-					const raw = `${error instanceof Error ? error.message : String(error)}\n${stderr}`.trim();
+					const raw = `${error instanceof Error ? error.message : String(error)}\n${transport.getStderr()}`.trim();
 					const quota = classifyQuotaError(raw);
 					const durationMs = Date.now() - startedAt;
 					const usage = turn.usage
@@ -752,7 +659,7 @@ export class GrokAcpDriver implements WorkerDriver {
 					if (opts.signal?.aborted || cancel.wasCancelled()) {
 						return { status: "interrupted", finalText: turn.chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage };
 					}
-					if (turn.yieldRequested && !transportError && !child.killed && child.exitCode === null) {
+					if (turn.yieldRequested && !transport.hasTransportError() && !child.killed && child.exitCode === null) {
 						return { status: "yielded", finalText: turn.chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage };
 					}
 					if (quota) {
@@ -772,9 +679,7 @@ export class GrokAcpDriver implements WorkerDriver {
 			},
 			async close(): Promise<void> {
 				sessionState = { kind: "closed" };
-				failTransport(new Error("grok agent stdio session closed"));
-				rl.close();
-				killProcessTreeNow(child);
+				transport.close("grok agent stdio session closed");
 				cleanupTempGrokHome();
 			},
 		};

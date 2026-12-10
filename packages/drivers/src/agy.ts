@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import {
 	clampReasoningEffort,
 	type DriverCapabilities,
@@ -14,8 +13,14 @@ import {
 	type WorkerSpawnSpec,
 	type WorkerTurnResult,
 } from "@one-piece/core";
+import {
+	buildAcpMcpServers,
+	createAcpJsonRpcTransport,
+	isSwarmMcpToolName,
+	normalizeAcpUsage,
+} from "./acp-transport.ts";
 import { buildCliEnv, classifyQuotaError, probeCliBinary } from "./classify.ts";
-import { bindTurnCancellation, killProcessTreeNow } from "./supervisor.ts";
+import { bindTurnCancellation } from "./supervisor.ts";
 
 const NETWORK_OFF_PERM_RE =
 	/\b(web_?search|search_?web|web_?fetch|curl|wget|gh\s|git\s+(?:fetch|pull|clone|ls-remote)|urllib|http\.client|requests\.(?:get|post|request)|httpx|aiohttp)\b|https?:\/\//i;
@@ -213,18 +218,6 @@ export class AgyAcpDriver implements WorkerDriver {
 			detached: true,
 		});
 
-		let nextId = 1;
-		const pending = new Map<number, { resolve: (val: any) => void; reject: (err: Error) => void }>();
-		let transportError: Error | undefined;
-		const failTransport = (error: Error): void => {
-			if (transportError) return;
-			transportError = error;
-			for (const waiter of pending.values()) waiter.reject(error);
-			pending.clear();
-		};
-		child.stdin?.on("error", failTransport);
-		child.once("error", failTransport);
-		let stderr = "";
 		let acpSessionId: string | undefined = spec.resumeSessionId;
 		let resolvedModel: string | undefined = spec.model ?? this.config.model;
 		type AgySessionState =
@@ -235,41 +228,10 @@ export class AgyAcpDriver implements WorkerDriver {
 		const resetToIdle = (): void => {
 			if (sessionState.kind !== "closed") sessionState = { kind: "idle" };
 		};
-		const mcpServer = (spec.mcp?.serverName ?? "swarm").toLowerCase();
-		const mcpPrefix = `${mcpServer}__`;
-		const isMcpToolName = (name: string) => {
-			const lower = name.toLowerCase();
-			if (lower.includes(`mcp_${mcpServer}_`) || lower.includes(mcpPrefix)) return true;
-			if (spec.mcp?.toolNames?.some((t) => name === t || name.endsWith(`_${t}`) || name.endsWith(`__${t}`))) return true;
-			return false;
-		};
-
-		const writeMessage = (message: object): void => {
-			if (transportError) return;
-			if (!child.stdin?.writable || child.killed) {
-				failTransport(new Error("agy acp stdin closed"));
-				return;
-			}
-			child.stdin.write(`${JSON.stringify(message)}\n`, (error) => {
-				if (error) failTransport(error);
-			});
-		};
-
-		const sendNotification = (method: string, params: Record<string, unknown>): void => {
-			writeMessage({ jsonrpc: "2.0", method, params });
-		};
-
-		const sendRpc = (method: string, params: Record<string, unknown>): Promise<any> =>
-			new Promise((resolve, reject) => {
-				if (transportError) return reject(transportError);
-				const id = nextId++;
-				pending.set(id, { resolve, reject });
-				writeMessage({ jsonrpc: "2.0", id, method, params });
-			});
 
 		const normalizeTool = (update: any): { name: string; isMcp: boolean; fallbackArgs?: string } => {
 			const rawTitle = String(update?.title ?? update?.toolCallId ?? "tool").trim();
-			const isMcp = isMcpToolName(rawTitle);
+			const isMcp = isSwarmMcpToolName(rawTitle, spec.mcp);
 			if (isMcp) return { name: rawTitle, isMcp: true };
 			const kind = String(update?.kind ?? "").toLowerCase();
 			if (
@@ -287,26 +249,7 @@ export class AgyAcpDriver implements WorkerDriver {
 			return { name: rawTitle.slice(0, 64), isMcp: false };
 		};
 
-		const rl = createInterface({ input: child.stdout!, crlfDelay: Infinity });
-		rl.on("line", (line) => {
-			const trimmed = line.trim();
-			if (!trimmed) return;
-			let msg: any;
-			try {
-				msg = JSON.parse(trimmed);
-			} catch {
-				stderr += `${trimmed}\n`;
-				return;
-			}
-			if (msg.id !== undefined && msg.method === undefined) {
-				const waiter = pending.get(Number(msg.id));
-				if (waiter) {
-					pending.delete(Number(msg.id));
-					if (msg.error) waiter.reject(new Error(msg.error.message ?? JSON.stringify(msg.error)));
-					else waiter.resolve(msg.result);
-				}
-				return;
-			}
+		const transport = createAcpJsonRpcTransport(child, "agy acp", (msg, { writeMessage }) => {
 			if (msg.id !== undefined && msg.method === "session/request_permission") {
 				const allowOpt = (msg.params?.options ?? []).find((o: any) => o.kind === "allow_once" || o.kind === "allow_always");
 				const rejectOpt = (msg.params?.options ?? []).find((o: any) => o.kind === "reject_once" || o.kind === "reject_always");
@@ -360,21 +303,12 @@ export class AgyAcpDriver implements WorkerDriver {
 				}
 			}
 		});
-
-		child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
-			stderr += chunk;
-		});
-
-		child.on("close", (code) => {
-			failTransport(new Error(stderr.trim() || `agy acp exited ${code ?? "null"}`));
-		});
+		const { sendRpc, sendNotification } = transport;
 
 		try {
 			await sendRpc("initialize", { protocolVersion: 1, clientCapabilities: {} });
 
-			const mcpServers = spec.mcp
-				? [{ name: spec.mcp.serverName, type: "http", url: spec.mcp.url, headers: [{ name: "Authorization", value: `Bearer ${spec.mcp.token}` }] }]
-				: [];
+			const mcpServers = buildAcpMcpServers(spec.mcp);
 			const sessionMeta = spec.systemPrompt ? { _meta: { antigravity: { systemPrompt: { append: spec.systemPrompt } } } } : {};
 			let created: any;
 			if (spec.resumeSessionId) {
@@ -413,8 +347,7 @@ export class AgyAcpDriver implements WorkerDriver {
 			}
 			if (acpSessionId) spec.onActivity?.({ type: "session", sessionId: acpSessionId, model: resolvedModel });
 		} catch (error) {
-			rl.close();
-			killProcessTreeNow(child);
+			transport.close("agy acp init failed");
 			throw error;
 		}
 
@@ -458,18 +391,7 @@ export class AgyAcpDriver implements WorkerDriver {
 					const rawUsage = res?.usage;
 					const durationMs = Date.now() - startedAt;
 					const usage: WorkerTurnResult["usage"] = rawUsage
-						? {
-							inputTokens: Number(rawUsage.inputTokens ?? rawUsage.input_tokens ?? 0) || undefined,
-							cachedTokens: Number(rawUsage.cachedReadTokens ?? rawUsage.cache_read_input_tokens ?? 0) || undefined,
-							cacheWriteTokens: Number(rawUsage.cachedWriteTokens ?? rawUsage.cache_creation_input_tokens ?? 0) || undefined,
-							outputTokens: Number(rawUsage.outputTokens ?? rawUsage.output_tokens ?? 0) || undefined,
-							reasoningTokens: Number(rawUsage.thoughtTokens ?? rawUsage.reasoningTokens ?? 0) || undefined,
-							totalTokens: Number(rawUsage.totalTokens ?? rawUsage.total_tokens ?? 0) || (turn.streamedTotalTokens || undefined),
-							cacheReadReported: rawUsage.cachedReadTokens !== undefined || rawUsage.cache_read_input_tokens !== undefined,
-							cacheWriteReported: rawUsage.cachedWriteTokens !== undefined || rawUsage.cache_creation_input_tokens !== undefined,
-							reasoningReported: rawUsage.thoughtTokens !== undefined || rawUsage.reasoningTokens !== undefined,
-							durationMs,
-						}
+						? normalizeAcpUsage(rawUsage, durationMs, turn.streamedTotalTokens)
 						: fallbackUsage(durationMs);
 					const finalText = turn.chunks.join("").trim();
 					const wasCancelled = Boolean(opts.signal?.aborted || cancel.wasCancelled());
@@ -507,13 +429,13 @@ export class AgyAcpDriver implements WorkerDriver {
 						usage,
 					};
 				} catch (error) {
-					const raw = `${error instanceof Error ? error.message : String(error)}\n${stderr}`.trim();
+					const raw = `${error instanceof Error ? error.message : String(error)}\n${transport.getStderr()}`.trim();
 					const quota = classifyQuotaError(raw);
 					const usage = fallbackUsage(Date.now() - startedAt);
 					if (opts.signal?.aborted || cancel.wasCancelled()) {
 						return { status: "interrupted", finalText: turn.chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage };
 					}
-					if (turn.yieldRequested && !transportError && !child.killed && child.exitCode === null) {
+					if (turn.yieldRequested && !transport.hasTransportError() && !child.killed && child.exitCode === null) {
 						return { status: "yielded", finalText: turn.chunks.join("").trim(), sessionId: acpSessionId, model: resolvedModel, usage };
 					}
 					if (quota) {
@@ -533,9 +455,7 @@ export class AgyAcpDriver implements WorkerDriver {
 			},
 			async close(): Promise<void> {
 				sessionState = { kind: "closed" };
-				failTransport(new Error("agy acp session closed"));
-				rl.close();
-				killProcessTreeNow(child);
+				transport.close("agy acp session closed");
 			},
 		};
 	}
