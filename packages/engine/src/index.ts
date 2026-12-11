@@ -69,4 +69,4 @@ export {
 } from "./trace-nav-tools.ts";
 export { TriggerEngine, type TriggerOptions } from "./triggers.ts";
 export { TrustLayer, type TrustLayerOptions } from "./trust.ts";
-export { captureFrozenSnapshot, runExecutableCheck } from "./verification.ts";
+export { captureFrozenSnapshot, captureFrozenSnapshotAsync, runExecutableCheck } from "./verification.ts";

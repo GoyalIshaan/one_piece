@@ -21,6 +21,8 @@ export { buildRunTelemetry, loadRunTelemetryFromStore } from "./telemetry.ts";
 export type * from "./telemetry.ts";
 
 const HTML_PATH = fileURLToPath(new URL("../web/index.html", import.meta.url));
+const CSS_PATH = fileURLToPath(new URL("../web/styles.css", import.meta.url));
+const APP_JS_PATH = fileURLToPath(new URL("../web/app.js", import.meta.url));
 const REPO_OBS_DIR = fileURLToPath(new URL("../../../.one_piece/eval-lab/observatory", import.meta.url));
 
 function resolveObservatoryDir(explicitDir?: string): string {
@@ -131,6 +133,18 @@ export async function startDashboard(
 			const html = readFileSync(HTML_PATH, "utf8");
 			res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
 			res.end(html);
+			return;
+		}
+
+		if (url.pathname === "/styles.css") {
+			res.writeHead(200, { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "no-store" });
+			res.end(readFileSync(CSS_PATH, "utf8"));
+			return;
+		}
+
+		if (url.pathname === "/app.js") {
+			res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "no-store" });
+			res.end(readFileSync(APP_JS_PATH, "utf8"));
 			return;
 		}
 

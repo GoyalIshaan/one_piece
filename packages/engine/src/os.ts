@@ -50,17 +50,15 @@ import {
 	type WorkerTurnResult,
 } from "@one-piece/core";
 import { synthesizeHandoffFile } from "@one-piece/drivers";
-import { createFrozenDispatcherTool, materializeToolSchemas, McpBusServer } from "@one-piece/mcp-bus";
+import { materializeToolSchemas, McpBusServer } from "@one-piece/mcp-bus";
 import {
 	type FamilyMetaInfo,
 	SwarmRedditService,
-	swarmRedditTools,
 } from "@one-piece/module-reddit";
 import { LocalSecretBroker, type SecretSpec } from "@one-piece/module-secrets";
-import { spillLargeOutput, workspaceTools } from "@one-piece/module-workspace";
-import { type PoolConfig, Scheduler, schedulerTools } from "@one-piece/scheduler";
+import { type PoolConfig, Scheduler } from "@one-piece/scheduler";
+import { BudgetClockController } from "./budget-clock.ts";
 import { CloseoutController } from "./closeout.ts";
-import { createCodeModeTool } from "./codemode.ts";
 import { RunControlController } from "./control-plane.ts";
 import {
 	buildDeterministicFieldGuide,
@@ -70,10 +68,12 @@ import {
 	probeWorkspaceEnvironment,
 	writeFieldGuideFile,
 } from "./field-guide.ts";
+import { AgentInboxRouter } from "./inbox-router.ts";
 import { IntegrationPipeline } from "./integration.ts";
+import { type ActiveHandleEntry, buildDefaultToolsFor, type SpawnedChildEntry } from "./os-tools.ts";
 import { type BoardPushController, PushFeedController } from "./push-feed.ts";
 import { PushLedgerController } from "./push-ledger.ts";
-import { FileSkillRegistry, loadSkillTool } from "./skills.ts";
+import { FileSkillRegistry } from "./skills.ts";
 import { createTopology, TOPOLOGY_NAMES, type TopologyName } from "./topologies/index.ts";
 import { TriggerEngine } from "./triggers.ts";
 import { TrustLayer } from "./trust.ts";
@@ -161,23 +161,6 @@ export type SpawnedChildOutcome = {
  * resource scheduler, trust/verification, local MCP bus, and multi-CLI quota failover.
  * Topology plugins sit cleanly on top and never touch Pi or CLI-specific internals.
  */
-type BudgetClockState =
-	| { readonly phase: "unbounded" }
-	| {
-		readonly phase: "active";
-		readonly reserveTimer: ReturnType<typeof setTimeout>;
-		readonly hardTimer: ReturnType<typeof setTimeout>;
-		readonly reserveDeadlineMs: number;
-		readonly hardDeadlineMs: number;
-	}
-	| {
-		readonly phase: "paused";
-		readonly remainingReserveMs: number;
-		readonly remainingHardMs: number;
-	}
-	| { readonly phase: "expired" }
-	| { readonly phase: "disposed" };
-
 export class SwarmOS implements SwarmOsApi {
 	readonly runId: string;
 	readonly runDir: string;
@@ -202,6 +185,8 @@ export class SwarmOS implements SwarmOsApi {
 
 	private currentRun: Run;
 	private readonly control: RunControlController;
+	private readonly budgetClock: BudgetClockController;
+	private readonly inbox: AgentInboxRouter;
 	private readonly unsubBestPointer: () => void;
 	private readonly unsubBoardInbox: () => void;
 	private readonly reservePct: number;
@@ -210,25 +195,11 @@ export class SwarmOS implements SwarmOsApi {
 	private readonly closeoutGraceMs: number;
 	private readonly runDeniedReadPaths: readonly string[];
 	private readonly startedAt: number;
-	private activeTurnCount = 0;
-	private parkedTurnCount = 0;
-	private waitingForProviderCount = 0;
-	private humanPaused = false;
-	private waitPausedSinceMs?: number;
-	private totalWaitPausedMs = 0;
-	private totalProviderWaitedMs = 0;
-	private totalParkedWaitMs = 0;
-	private totalWorkerActiveMs = 0;
-	private readonly unreadInbox = new Map<string, IncomingAgentEnvelope[]>();
-	private readonly deliveredEnvelopeIdsByAgent = new Map<string, Set<string>>();
-	private readonly incomingWaiters = new Map<string, Set<() => void>>();
 	private readonly familyResolvers = new Set<{
 		resolveFamilyMeta?: (subtreeId: string) => FamilyMetaInfo | undefined;
 		resolveSubtreeByChannel?: (channel: string) => string | undefined;
 	}>();
 	private readonly recentToolsByAgent = new Map<string, Array<{ ts: number; tool: string; isError?: boolean }>>();
-	private closeoutArmed = false;
-	private closeoutGraceTimer?: ReturnType<typeof setTimeout>;
 	private readonly networkOffWorkers: boolean;
 	private readonly allowDockerSocket: boolean;
 	readonly dmsMode?: "none" | "read-write";
@@ -243,40 +214,10 @@ export class SwarmOS implements SwarmOsApi {
 		| { readonly status: "enabled"; readonly baseEnvProbe: string; readonly wave: number; readonly snapshot: string };
 	private readonly triggers: TriggerEngine;
 	private readonly closeout: CloseoutController;
-	private readonly spawnedChildren = new Map<
-		string,
-		{
-			agentId: string;
-			parentAgentId: string;
-			role: Role;
-			handle: string;
-			subtreeId: string;
-			kind: "agent" | "topology";
-			rootSubAgentId?: string;
-			promise: Promise<SpawnedChildOutcome>;
-			cancel: () => void;
-			steer: (msg: string) => Promise<void>;
-		}
-	>();
-	private readonly activeHandles = new Map<
-		string,
-		{
-			handle: WorkerHandle;
-			abort: AbortController;
-			lifecycleSignal: AbortSignal;
-			workspace: string;
-			deniedReadPaths: readonly string[];
-			armEscalation: (reason: string) => boolean;
-			isParked: boolean;
-			parkedSinceMs?: number;
-			activeTurnStartedAt?: number;
-			currentTurnParkedWaitMs: number;
-		}
-	>();
+	private readonly spawnedChildren = new Map<string, SpawnedChildEntry>();
+	private readonly activeHandles = new Map<string, ActiveHandleEntry>();
 	private readonly workAbort = new AbortController();
 	private readonly closeoutAbort = new AbortController();
-	private wallBudgetState: BudgetClockState = { phase: "unbounded" };
-	private activeBudgetState: BudgetClockState = { phase: "unbounded" };
 	private lifecycle:
 		| { readonly kind: "ready" }
 		| { readonly kind: "executing"; readonly topology: string }
@@ -363,6 +304,16 @@ export class SwarmOS implements SwarmOsApi {
 			});
 			this.pushLedger = this.pushFeed;
 		}
+		this.inbox = new AgentInboxRouter({
+			runId: this.runId,
+			bus: this.bus,
+			store: this.store,
+			getActiveTarget: (id) => {
+				const a = this.activeHandles.get(id);
+				return a ? { handle: a.handle, isParked: a.isParked } : undefined;
+			},
+			getPushController: () => this.pushLedger,
+		});
 		this.controlMode = cfg.controlMode ?? "research";
 		this.control = new RunControlController({
 			runId: this.runId,
@@ -371,14 +322,10 @@ export class SwarmOS implements SwarmOsApi {
 			store: this.store,
 			bus: this.bus,
 			onPause: () => {
-				this.humanPaused = true;
-				this.pauseWallBudgetTimers();
-				this.syncActiveClockPauseState();
+				this.budgetClock.setHumanPaused(true);
 			},
 			onResume: () => {
-				this.humanPaused = false;
-				this.resumeWallBudgetTimers();
-				this.syncActiveClockPauseState();
+				this.budgetClock.setHumanPaused(false);
 			},
 			onLiveSteer: (message, targetAgentId) => {
 				for (const [id] of this.activeHandles.entries()) {
@@ -430,13 +377,12 @@ export class SwarmOS implements SwarmOsApi {
 					if (this.pushLedger) {
 						// Under Push-Ledger, only wake actively parked awaiters via unreadInbox;
 						// active workers receive `@mentions` exclusively through PushLedgerController (no double-steer).
-						const waiters = this.incomingWaiters.get(recipientId);
-						if (waiters && waiters.size > 0) {
-							this.enqueueDelivery(recipientId, { kind: "mention", post });
+						if (this.inbox.hasWaiters(recipientId)) {
+							this.inbox.enqueueDelivery(recipientId, { kind: "mention", post });
 							this.pushLedger.markSeen(recipientId, [post.id]);
 						}
 					} else {
-						this.enqueueDelivery(recipientId, { kind: "mention", post });
+						this.inbox.enqueueDelivery(recipientId, { kind: "mention", post });
 					}
 				}
 				return;
@@ -449,7 +395,7 @@ export class SwarmOS implements SwarmOsApi {
 				const recipients = new Set<string>(dm.toAgentIds);
 				recipients.delete(dm.fromAgentId);
 				for (const recipientId of recipients) {
-					this.enqueueDelivery(recipientId, { kind: "dm", dm });
+					this.inbox.enqueueDelivery(recipientId, { kind: "dm", dm });
 				}
 			}
 		});
@@ -531,34 +477,23 @@ export class SwarmOS implements SwarmOsApi {
 			},
 		});
 		this.triggers.start();
-		if (this.wallSeconds && this.wallSeconds > 0) {
-			const reserveMs = Math.max(1_000, Math.floor(this.wallSeconds * (1 - this.reservePct) * 1000));
-			const hardMs = Math.max(reserveMs + 1_000, Math.ceil(this.wallSeconds * 1000));
-			this.armWallBudgetTimers(reserveMs, hardMs);
-		}
-		if (this.activeSeconds && this.activeSeconds > 0) {
-			const reserveMs = Math.max(1_000, Math.floor(this.activeSeconds * (1 - this.reservePct) * 1000));
-			const hardMs = Math.max(reserveMs + 1_000, Math.ceil(this.activeSeconds * 1000));
-			this.armActiveBudgetTimers(reserveMs, hardMs);
-		}
+		this.budgetClock = new BudgetClockController({
+			startedAt: this.startedAt,
+			reservePct: this.reservePct,
+			wallSeconds: this.wallSeconds,
+			activeSeconds: this.activeSeconds,
+			closeoutGraceMs: this.closeoutGraceMs,
+			onClosingReserve: (reason, pct) => this.enterClosingReserve(reason, pct),
+			onHardLimit: (reason) => this.enterCloseoutPhase(reason),
+			onCloseoutGraceExpired: (reason) => {
+				if (!this.closeoutAbort.signal.aborted) {
+					this.closeoutAbort.abort(new Error(reason));
+				}
+			},
+		});
 	}
 
 	private enterCloseoutPhase(reason: string): void {
-		if (this.wallBudgetState.phase === "active") {
-			clearTimeout(this.wallBudgetState.reserveTimer);
-			clearTimeout(this.wallBudgetState.hardTimer);
-			this.wallBudgetState = { phase: "expired" };
-		} else if (this.wallBudgetState.phase === "paused") {
-			this.wallBudgetState = { phase: "expired" };
-		}
-		if (this.activeBudgetState.phase === "active") {
-			clearTimeout(this.activeBudgetState.reserveTimer);
-			clearTimeout(this.activeBudgetState.hardTimer);
-			this.activeBudgetState = { phase: "expired" };
-		} else if (this.activeBudgetState.phase === "paused") {
-			this.activeBudgetState = { phase: "expired" };
-		}
-
 		const { next, changed } = transitionRun(this.currentRun, {
 			type: "enter_closing",
 			reason,
@@ -572,15 +507,7 @@ export class SwarmOS implements SwarmOsApi {
 		if (!this.workAbort.signal.aborted) {
 			this.workAbort.abort(new Error(reason));
 		}
-		if (!this.closeoutArmed && !this.closeoutAbort.signal.aborted) {
-			this.closeoutArmed = true;
-			this.closeoutGraceTimer = setTimeout(() => {
-				if (!this.closeoutAbort.signal.aborted) {
-					this.closeoutAbort.abort(new Error(`Closeout grace (${this.closeoutGraceMs}ms) exceeded`));
-				}
-			}, Math.max(1_000, this.closeoutGraceMs));
-			this.closeoutGraceTimer.unref?.();
-		}
+		this.budgetClock.expireAndArmCloseoutGrace(this.closeoutAbort.signal.aborted);
 	}
 
 	private enterClosingReserve(reason: string, reservePct?: number): void {
@@ -597,121 +524,18 @@ export class SwarmOS implements SwarmOsApi {
 		}
 	}
 
-	private armBudgetClock(
-		clock: "wall" | "active",
-		reserveMs: number,
-		hardMs: number,
-	): void {
-		const now = Date.now();
-		const safeReserve = Math.max(50, reserveMs);
-		const safeHard = Math.max(safeReserve + 50, hardMs);
-		const getState = () => (clock === "wall" ? this.wallBudgetState : this.activeBudgetState);
-		const reserveReason = clock === "wall" ? "Wall-clock reserve reached" : "Active runtime reserve reached";
-		const hardReason = clock === "wall"
-			? `Wall-clock limit (${this.wallSeconds}s) exceeded`
-			: `Active runtime limit (${this.activeSeconds}s) exceeded`;
-
-		const reserveTimer = setTimeout(() => {
-			if (getState().phase !== "active") return;
-			this.enterClosingReserve(reserveReason, this.reservePct);
-		}, safeReserve);
-		reserveTimer.unref?.();
-
-		const hardTimer = setTimeout(() => {
-			if (getState().phase !== "active") return;
-			this.enterCloseoutPhase(hardReason);
-		}, safeHard);
-		hardTimer.unref?.();
-
-		const nextState: BudgetClockState = {
-			phase: "active",
-			reserveTimer,
-			hardTimer,
-			reserveDeadlineMs: now + safeReserve,
-			hardDeadlineMs: now + safeHard,
-		};
-		if (clock === "wall") this.wallBudgetState = nextState;
-		else this.activeBudgetState = nextState;
-	}
-
-	private pauseBudgetClock(clock: "wall" | "active"): void {
-		const state = clock === "wall" ? this.wallBudgetState : this.activeBudgetState;
-		if (state.phase !== "active") return;
-		const now = Date.now();
-		clearTimeout(state.reserveTimer);
-		clearTimeout(state.hardTimer);
-		const remainingReserveMs = Math.max(50, state.reserveDeadlineMs - now);
-		const remainingHardMs = Math.max(remainingReserveMs + 50, state.hardDeadlineMs - now);
-		const paused: BudgetClockState = { phase: "paused", remainingReserveMs, remainingHardMs };
-		if (clock === "wall") this.wallBudgetState = paused;
-		else this.activeBudgetState = paused;
-	}
-
-	private resumeBudgetClock(clock: "wall" | "active"): void {
-		const state = clock === "wall" ? this.wallBudgetState : this.activeBudgetState;
-		if (state.phase !== "paused") return;
-		this.armBudgetClock(clock, state.remainingReserveMs, state.remainingHardMs);
-	}
-
-	private armWallBudgetTimers(reserveMs: number, hardMs: number): void {
-		this.armBudgetClock("wall", reserveMs, hardMs);
-	}
-
-	private armActiveBudgetTimers(reserveMs: number, hardMs: number): void {
-		this.armBudgetClock("active", reserveMs, hardMs);
-	}
-
-	private pauseWallBudgetTimers(): void {
-		this.pauseBudgetClock("wall");
-	}
-
-	private resumeWallBudgetTimers(): void {
-		this.resumeBudgetClock("wall");
-	}
-
-	private pauseActiveBudgetTimers(): void {
-		this.pauseBudgetClock("active");
-	}
-
-	private resumeActiveBudgetTimers(): void {
-		this.resumeBudgetClock("active");
-	}
-
-	private syncActiveClockPauseState(): void {
-		const effectiveActiveTurns = Math.max(0, this.activeTurnCount - this.parkedTurnCount);
-		const shouldPauseActive = this.humanPaused || (effectiveActiveTurns === 0 && this.waitingForProviderCount > 0);
-		if (shouldPauseActive && this.waitPausedSinceMs === undefined) {
-			this.waitPausedSinceMs = Date.now();
-			this.pauseActiveBudgetTimers();
-		} else if (!shouldPauseActive && this.waitPausedSinceMs !== undefined) {
-			this.totalWaitPausedMs += Math.max(0, Date.now() - this.waitPausedSinceMs);
-			this.waitPausedSinceMs = undefined;
-			this.resumeActiveBudgetTimers();
-		}
-	}
-
-	private async trackProviderWait<T>(fn: () => Promise<T>): Promise<T> {
-		const t0 = Date.now();
-		this.waitingForProviderCount += 1;
-		this.syncActiveClockPauseState();
-		try {
-			return await fn();
-		} finally {
-			this.totalProviderWaitedMs += Math.max(0, Date.now() - t0);
-			this.waitingForProviderCount = Math.max(0, this.waitingForProviderCount - 1);
-			this.syncActiveClockPauseState();
-		}
+	private trackProviderWait<T>(fn: () => Promise<T>): Promise<T> {
+		return this.budgetClock.trackProviderWait(fn);
 	}
 
 	private beginActiveTurn(agentId: string): () => { grossMs: number; execMs: number; parkedMs: number } {
 		const t0 = Date.now();
-		this.activeTurnCount += 1;
 		const active = this.activeHandles.get(agentId);
 		if (active) {
 			active.activeTurnStartedAt = t0;
 			active.currentTurnParkedWaitMs = 0;
 		}
-		this.syncActiveClockPauseState();
+		this.budgetClock.onTurnStarted();
 		let ended = false;
 		return () => {
 			if (ended) return { grossMs: 0, execMs: 0, parkedMs: 0 };
@@ -724,9 +548,7 @@ export class SwarmOS implements SwarmOsApi {
 				entry.currentTurnParkedWaitMs = 0;
 			}
 			const execMs = Math.max(0, grossMs - parkedMs);
-			this.totalWorkerActiveMs += execMs;
-			this.activeTurnCount = Math.max(0, this.activeTurnCount - 1);
-			this.syncActiveClockPauseState();
+			this.budgetClock.onTurnEnded(execMs);
 			return { grossMs, execMs, parkedMs };
 		};
 	}
@@ -738,9 +560,8 @@ export class SwarmOS implements SwarmOsApi {
 		if (active && !alreadyParked) {
 			active.isParked = true;
 			active.parkedSinceMs = t0;
-			this.parkedTurnCount += 1;
 			active.handle.selection.park?.();
-			this.syncActiveClockPauseState();
+			this.budgetClock.onTurnParked();
 		}
 		try {
 			return await fn();
@@ -750,10 +571,8 @@ export class SwarmOS implements SwarmOsApi {
 				active.isParked = false;
 				active.parkedSinceMs = undefined;
 				active.currentTurnParkedWaitMs += delta;
-				this.totalParkedWaitMs += delta;
-				this.parkedTurnCount = Math.max(0, this.parkedTurnCount - 1);
 				active.handle.selection.unpark?.();
-				this.syncActiveClockPauseState();
+				this.budgetClock.onTurnUnparked(delta);
 			}
 		}
 	}
@@ -775,298 +594,31 @@ export class SwarmOS implements SwarmOsApi {
 		};
 	}
 
-	private envelopeKey(env: IncomingAgentEnvelope): string {
-		switch (env.kind) {
-			case "dm":
-				return `dm:${env.dm.id}`;
-			case "mention":
-				return `mention:${env.post.id}`;
-			case "steer":
-				return `steer:${env.steerId}`;
-			default:
-				return assertNever(env, "Unhandled IncomingAgentEnvelope");
-		}
-	}
-
-	private formatNativeSteerLine(env: IncomingAgentEnvelope): string {
-		switch (env.kind) {
-			case "dm": {
-				const from = env.dm.fromHandle ?? env.dm.fromAgentId;
-				return `[Private DM from @${from} (${env.dm.id}) — reply via dm_send(reply_to="${env.dm.id}", text="...")]: ${env.dm.body.slice(0, 600)}`;
-			}
-			case "mention": {
-				const from = env.post.authorHandle ?? env.post.authorAgentId;
-				const chan = env.post.channel ?? "swarm";
-				return `[@mention in #${chan} from @${from} (${env.post.id}) — reply via board_post(reply_to="${env.post.id}", text="...")]: ${env.post.body.slice(0, 600)}`;
-			}
-			case "steer": {
-				const from = env.fromHandle ?? env.fromAgentId;
-				const ref = env.sourcePostId ? ` ref=${env.sourcePostId}` : "";
-				return `[Steer (${env.steerType}) from @${from}${ref}]: ${env.body.slice(0, 600)}`;
-			}
-			default:
-				return assertNever(env, "Unhandled IncomingAgentEnvelope");
-		}
-	}
-
-	private enqueueDelivery(
-		recipientId: string,
-		env: IncomingAgentEnvelope,
-	): "await_wakeup" | "native_steer" | "mcp_piggyback" | "skipped" {
-		const key = this.envelopeKey(env);
-		let deliveredSet = this.deliveredEnvelopeIdsByAgent.get(recipientId);
-		if (!deliveredSet) {
-			deliveredSet = new Set<string>();
-			this.deliveredEnvelopeIdsByAgent.set(recipientId, deliveredSet);
-		}
-		if (deliveredSet.has(key)) return "skipped";
-
-		// 1. If recipient is currently parked in evo_await / await_agents, enqueue and wake immediately!
-		const waiters = this.incomingWaiters.get(recipientId);
-		if (waiters && waiters.size > 0) {
-			const q = this.unreadInbox.get(recipientId) ?? [];
-			if (!q.some((item) => this.envelopeKey(item) === key)) q.push(env);
-			this.unreadInbox.set(recipientId, q);
-			for (const wake of [...waiters]) wake();
-			return "await_wakeup";
-		}
-
-		// 2. If recipient runs on a native-steer driver (e.g. Codex / Pi) and is actively executing, push native steer directly.
-		const active = this.activeHandles.get(recipientId);
-		if (active && !active.isParked && active.handle.selection.driver.capabilities.supportsSteer && active.handle.steer) {
-			deliveredSet.add(key);
-			if (env.kind === "mention") {
-				this.bus.emit(
-					this.runId,
-					"board.delivered",
-					{ postId: env.post.id, recipientAgentId: recipientId, via: "native_steer" },
-					recipientId,
-				);
-			} else if (env.kind === "dm") {
-				this.bus.emit(
-					this.runId,
-					"dm.delivered",
-					{ dmId: env.dm.id, recipientAgentId: recipientId, via: "native_steer" },
-					recipientId,
-				);
-			}
-			void active.handle.steer(this.formatNativeSteerLine(env)).catch(() => {});
-			return "native_steer";
-		}
-
-		// 3. Otherwise queue for zero-KV-invalidation piggyback onto recipient's next tool response!
-		const q = this.unreadInbox.get(recipientId) ?? [];
-		if (!q.some((item) => this.envelopeKey(item) === key)) q.push(env);
-		this.unreadInbox.set(recipientId, q);
-		return "mcp_piggyback";
-	}
-
-	/**
-	 * Deliver an operational live steer to an agent via the OS delivery plane.
-	 * Persists ONLY an append-only `agent.steered` event — never writes a BoardPost or DM row.
-	 */
 	deliverSteer(
 		fromAgentId: string,
 		targetAgentId: string,
 		opts: { steerType: SteerType; body: string; sourcePostId?: string },
 	): string {
-		const steerId = newId("str");
-		const body = opts.body.trim();
-		const fromHandle =
-			fromAgentId === "human-researcher"
-				? "human-researcher"
-				: (this.store.get("agents", fromAgentId)?.handle ?? fromAgentId);
-		const targetHandle = this.store.get("agents", targetAgentId)?.handle;
-		const env: IncomingAgentEnvelope = {
-			kind: "steer",
-			steerId,
-			fromAgentId,
-			fromHandle,
-			steerType: opts.steerType,
-			...(opts.sourcePostId ? { sourcePostId: opts.sourcePostId } : {}),
-			body,
-			createdAt: Date.now(),
-		};
-		const route = this.enqueueDelivery(targetAgentId, env);
-		const via: "native_steer" | "mcp_piggyback" | "await_wakeup" = route === "skipped" ? "mcp_piggyback" : route;
-		this.bus.emit(
-			this.runId,
-			"agent.steered",
-			{
-				steerId,
-				fromAgentId,
-				fromHandle,
-				targetAgentId,
-				targetHandle,
-				steerType: opts.steerType,
-				...(opts.sourcePostId ? { sourcePostId: opts.sourcePostId } : {}),
-				body,
-				via,
-			},
-			targetAgentId,
-		);
-		if (opts.sourcePostId) {
-			this.bus.emit(
-				this.runId,
-				"board.delivered",
-				{ postId: opts.sourcePostId, recipientAgentId: targetAgentId, via },
-				targetAgentId,
-			);
-		}
-		return steerId;
+		return this.inbox.deliverSteer(fromAgentId, targetAgentId, opts);
 	}
 
 	drainIncomingMessages(
 		agentId: string,
 		via: "mcp_piggyback" | "await_wakeup" | "native_steer" = "mcp_piggyback",
 	): IncomingAgentEnvelope[] {
-		const queued = this.unreadInbox.get(agentId);
-		if (!queued?.length) return [];
-		this.unreadInbox.delete(agentId);
-		let deliveredSet = this.deliveredEnvelopeIdsByAgent.get(agentId);
-		if (!deliveredSet) {
-			deliveredSet = new Set<string>();
-			this.deliveredEnvelopeIdsByAgent.set(agentId, deliveredSet);
-		}
-		const fresh: IncomingAgentEnvelope[] = [];
-		const readDmIds: string[] = [];
-		for (const env of queued) {
-			const key = this.envelopeKey(env);
-			if (deliveredSet.has(key)) continue;
-			deliveredSet.add(key);
-			fresh.push(env);
-			if (env.kind === "mention") {
-				this.bus.emit(
-					this.runId,
-					"board.delivered",
-					{ postId: env.post.id, recipientAgentId: agentId, via },
-					agentId,
-				);
-			} else if (env.kind === "dm") {
-				this.bus.emit(
-					this.runId,
-					"dm.delivered",
-					{ dmId: env.dm.id, recipientAgentId: agentId, via },
-					agentId,
-				);
-				if (via === "await_wakeup") readDmIds.push(env.dm.id);
-			}
-		}
-		if (readDmIds.length) {
-			this.store.markDirectMessagesRead?.(readDmIds, agentId);
-			this.bus.emit(this.runId, "dm.read", { dmIds: readDmIds, readerAgentId: agentId }, agentId);
-		}
-		return fresh;
+		return this.inbox.drainIncomingMessages(agentId, via);
 	}
 
 	waitForIncomingMessage(agentId: string, signal?: AbortSignal): Promise<IncomingAgentEnvelope[]> {
-		const existing = this.unreadInbox.get(agentId);
-		if (existing && existing.length > 0) {
-			return Promise.resolve(this.drainIncomingMessages(agentId, "await_wakeup"));
-		}
-		if (signal?.aborted) {
-			return Promise.resolve([]);
-		}
-		return new Promise<IncomingAgentEnvelope[]>((resolve) => {
-			let settled = false;
-			let waiters = this.incomingWaiters.get(agentId);
-			if (!waiters) {
-				waiters = new Set<() => void>();
-				this.incomingWaiters.set(agentId, waiters);
-			}
-			const finish = (drain: boolean) => {
-				if (settled) return;
-				settled = true;
-				waiters!.delete(onWake);
-				if (waiters!.size === 0) this.incomingWaiters.delete(agentId);
-				signal?.removeEventListener("abort", onAbort);
-				resolve(drain ? this.drainIncomingMessages(agentId, "await_wakeup") : []);
-			};
-			const onWake = () => finish(true);
-			const onAbort = () => finish(false);
-			waiters.add(onWake);
-			signal?.addEventListener("abort", onAbort, { once: true });
-		});
-	}
-
-	private formatIncomingMessagesFooter(envelopes: readonly IncomingAgentEnvelope[]): string {
-		if (!envelopes.length) return "";
-		const hasDm = envelopes.some((e) => e.kind === "dm");
-		const hasMention = envelopes.some((e) => e.kind === "mention");
-		const lines = envelopes.map((env) => {
-			switch (env.kind) {
-				case "dm": {
-					const who = env.dm.fromHandle ?? env.dm.fromAgentId;
-					return `- [${env.dm.id}] Private DM from @${who}: ${env.dm.body.slice(0, 600)}`;
-				}
-				case "mention": {
-					const who = env.post.authorHandle ?? env.post.authorAgentId;
-					const chan = env.post.channel ?? "swarm";
-					return `- [${env.post.id}] @mention in #${chan} from @${who} (topic=${env.post.topic}): ${env.post.body.slice(0, 600)}`;
-				}
-				case "steer": {
-					const who = env.fromHandle ?? env.fromAgentId;
-					const ref = env.sourcePostId ? ` (ref ${env.sourcePostId})` : "";
-					return `- [${env.steerId}] Steer (${env.steerType}) from @${who}${ref}: ${env.body.slice(0, 600)}`;
-				}
-				default:
-					return assertNever(env, "Unhandled IncomingAgentEnvelope");
-			}
-		});
-		const hints: string[] = [];
-		if (hasDm) hints.push('reply privately via dm_send(reply_to="<dmId>", text="...")');
-		if (hasMention) hints.push('reply on board via board_post(reply_to="<postId>", text="...")');
-		const hintStr = hints.length ? ` — ${hints.join(" | ")}` : "";
-		return `\n\n---\n[Incoming Updates (${envelopes.length})${hintStr}]\n${lines.join("\n")}`;
+		return this.inbox.waitForIncomingMessage(agentId, signal);
 	}
 
 	private wrapToolsWithInboxPiggyback(agentId: string, tools: ToolDefinition[]): ToolDefinition[] {
-		return tools.map((tool) => ({
-			...tool,
-			execute: async (args, ctx) => {
-				const out = await tool.execute(args, ctx);
-				// `evo_await` and `await_agents` drain and format wakeup messages directly when waking early;
-				// any remaining unread messages still piggyback cleanly onto the response.
-				let result = out;
-				const unread = this.drainIncomingMessages(agentId, "mcp_piggyback");
-				if (unread.length) {
-					const footer = this.formatIncomingMessagesFooter(unread);
-					const notificationBytes = Buffer.byteLength(footer);
-					const piggybackPostIds = unread
-						.filter((env): env is Extract<IncomingAgentEnvelope, { kind: "mention" }> => env.kind === "mention")
-						.map((env) => env.post.id);
-					if (this.pushLedger && piggybackPostIds.length) {
-						this.pushLedger.markSeen(agentId, piggybackPostIds);
-					}
-					const prevData = result.data && typeof result.data === "object" ? (result.data as Record<string, unknown>) : {};
-					const prevReturned = Array.isArray(prevData.returnedPostIds)
-						? (prevData.returnedPostIds as unknown[]).filter((x): x is string => typeof x === "string")
-						: undefined;
-					const mergedReturned =
-						piggybackPostIds.length > 0
-							? [...new Set([...(prevReturned ?? []), ...piggybackPostIds])]
-							: prevReturned;
-					result = {
-						...result,
-						text: `${result.text}${footer}`,
-						data: {
-							...prevData,
-							notificationBytes,
-							...(mergedReturned !== undefined ? { returnedPostIds: mergedReturned } : {}),
-						},
-					};
-				}
-				if (this.pushLedger) {
-					result = this.pushLedger.appendMcpPiggyback(agentId, tool.name, result);
-				}
-				return result;
-			},
-		}));
+		return this.inbox.wrapToolsWithInboxPiggyback(agentId, tools);
 	}
 
 	private activeElapsedMs(): number {
-		const liveWaitPause = this.waitPausedSinceMs !== undefined ? Math.max(0, Date.now() - this.waitPausedSinceMs) : 0;
-		return Math.max(0, Date.now() - this.startedAt - this.totalWaitPausedMs - liveWaitPause);
+		return this.budgetClock.activeElapsedMs();
 	}
 
 	pollControl(): { readonly state: RunControlStatus; readonly newSteeringNotes: readonly string[]; readonly boundOverride?: BoundOverride } {
@@ -1125,18 +677,15 @@ export class SwarmOS implements SwarmOsApi {
 	}
 
 	remainingWallMs(): number | undefined {
-		if (!this.wallSeconds || this.wallSeconds <= 0) return undefined;
-		const wallElapsedMs = Math.max(0, Date.now() - this.startedAt - this.control.totalPausedMs);
-		return Math.max(0, Math.floor(this.wallSeconds * 1000 - wallElapsedMs));
+		return this.budgetClock.remainingWallMs(this.control.totalPausedMs);
 	}
 
 	remainingActiveMs(): number | undefined {
-		if (!this.activeSeconds || this.activeSeconds <= 0) return undefined;
-		return Math.max(0, Math.floor(this.activeSeconds * 1000 - this.activeElapsedMs()));
+		return this.budgetClock.remainingActiveMs();
 	}
 
 	totalWaitedMs(): number {
-		return this.totalProviderWaitedMs;
+		return this.budgetClock.totalProviderWaitedMs;
 	}
 
 	createTask(input: {
@@ -1320,1160 +869,48 @@ export class SwarmOS implements SwarmOsApi {
 	}
 
 	defaultToolsFor(role: Role, opts: ToolScope = {}): ToolDefinition[] {
-		const tools: ToolDefinition[] = [];
-		const boardMode = opts.board ?? "read-write";
-		const dmsMode = this.dmsMode ?? opts.dms ?? (boardMode === "read-write" && !opts.readOnly ? "read-write" : "none");
-		const includeUsers = opts.users ?? boardMode !== "none";
-		tools.push(
-			...swarmRedditTools(this.reddit, {
-				boardMode,
-				dmsMode,
-				includeUsers,
-				...(this.pushFeed ? { feedProvider: this.pushFeed } : {}),
-				resolveHandle: (id: string) => this.store.get("agents", id)?.handle,
-				resolveSubtree: (id: string) => opts.subtreeId ?? this.store.get("agents", id)?.subtreeId,
-				defaultChannel: opts.defaultChannel,
-				defaultVisibility: opts.defaultPostVisibility ?? (role === "worker" ? ("subtree" as const) : ("global" as const)),
-				wrapWait: <T>(agentId: string, fn: () => Promise<T>) => this.withParkedWait(agentId, fn),
-			}),
+		return buildDefaultToolsFor(
+			{
+				runId: this.runId,
+				runDir: this.runDir,
+				bus: this.bus,
+				store: this.store,
+				worktrees: this.worktrees,
+				artifacts: this.artifacts,
+				reddit: this.reddit,
+				board: this.board,
+				scheduler: this.scheduler,
+				secrets: this.secrets,
+				trust: this.trust,
+				skills: this.skills,
+				dmsMode: this.dmsMode,
+				boardPushMode: this.boardPushMode,
+				pushFeed: this.pushFeed,
+				networkOffWorkers: this.networkOffWorkers,
+				allowDockerSocket: this.allowDockerSocket,
+				runDeniedReadPaths: this.runDeniedReadPaths,
+				workAbort: this.workAbort,
+				closeoutSignal: this.closeoutAbort.signal,
+				spawnedChildren: this.spawnedChildren,
+				activeHandles: this.activeHandles,
+				recentToolsByAgent: this.recentToolsByAgent,
+				hasNonDefaultComputePools: () => this.hasNonDefaultComputePools(),
+				isInCloseoutReserve: () => this.isInCloseoutReserve(),
+				readyTasks: () => this.readyTasks(),
+				createTask: (input) => this.createTask(input),
+				nominate: (findingId, revision, auto) => this.nominate(findingId, revision, auto),
+				spawnWorker: (req) => this.spawnWorker(req),
+				deliverSteer: (fromId, targetId, o) => this.deliverSteer(fromId, targetId, o),
+				waitForIncomingMessage: (agentId, signal) => this.waitForIncomingMessage(agentId, signal),
+				withParkedWait: (agentId, fn) => this.withParkedWait(agentId, fn),
+				pollControl: () => this.pollControl(),
+				waitIfPaused: (signal) => this.waitIfPaused(signal),
+				resolveAllowedSpawnTopologies: (explicit) => this.resolveAllowedSpawnTopologies(explicit),
+				runSubTopology: (req) => this.runSubTopology(req),
+			},
+			role,
+			opts,
 		);
-
-		if (opts.artifacts !== false) {
-			tools.push({
-				name: "read_artifact",
-				description: "Read a byte range from a stored artifact by ID or SHA-256.",
-				inputSchema: {
-					type: "object",
-					properties: {
-						artifact_id: { type: "string" },
-						offset: { type: "number" },
-						limit: { type: "number" },
-					},
-					required: ["artifact_id"],
-				},
-				execute: (args) => {
-					const page = this.artifacts.read(
-						String(args.artifact_id ?? ""),
-						typeof args.offset === "number" ? args.offset : 0,
-						typeof args.limit === "number" ? args.limit : 4096,
-					);
-					return {
-						text: `[${page.artifactId} bytes ${page.offset}-${page.nextOffset}/${page.totalBytes}${page.eof ? " EOF" : ""}]\n${page.content}`,
-					};
-				},
-			});
-		}
-
-		const schedulerMode = opts.scheduler ?? "auto";
-		if (schedulerMode === "always" || (schedulerMode === "auto" && this.hasNonDefaultComputePools())) {
-			tools.push(...schedulerTools(this.scheduler, { artifacts: this.artifacts }));
-		}
-
-		if (!opts.readOnly) {
-			if (opts.tasks !== false) {
-				tools.push(
-					{
-						name: "claim_task",
-						description: "Atomically lease the next ready task from the shared task queue.",
-						inputSchema: {
-							type: "object",
-							properties: { task_id: { type: "string", description: "Optional specific task ID" } },
-						},
-						execute: (args, ctx) => {
-							const ready = this.readyTasks();
-							const target = typeof args.task_id === "string"
-								? ready.find((t) => t.id === args.task_id)
-								: ready[0];
-							if (!target) return { text: "(no ready tasks available)" };
-							const claim = this.store.claimTaskLease(this.runId, target.id, ctx.agentId, DEFAULT_LEASE_MS);
-							if (!claim.claimed) return { text: claim.reason, isError: true };
-							this.bus.emit(
-								this.runId,
-								"task.claimed",
-								{ taskId: claim.task.id, agentId: ctx.agentId, fencingToken: claim.task.fencingToken, leaseExpiresAt: claim.task.leaseExpiresAt },
-								ctx.agentId,
-							);
-							return {
-								text: `Claimed ${claim.task.id} (token=${claim.task.fencingToken}): ${claim.task.title}\n${claim.task.description}`,
-								data: { taskId: claim.task.id, fencingToken: claim.task.fencingToken },
-							};
-						},
-					},
-					{
-						name: "complete_task",
-						description: "Release a leased task as done or blocked with a concise summary.",
-						inputSchema: {
-							type: "object",
-							properties: {
-								task_id: { type: "string" },
-								fencing_token: { type: "number" },
-								status: { type: "string", enum: ["done", "blocked"] },
-								result: { type: "string" },
-								finding_id: { type: "string" },
-							},
-							required: ["task_id", "fencing_token", "status", "result"],
-						},
-						execute: (args, ctx) => {
-							const taskId = String(args.task_id ?? "");
-							const token = Number(args.fencing_token);
-							const status = args.status === "blocked" ? "blocked" : "done";
-							const result = String(args.result ?? "");
-							const ok = this.store.releaseTaskLease(taskId, ctx.agentId, token, status, {
-								result,
-								findingId: typeof args.finding_id === "string" ? args.finding_id : undefined,
-							});
-							if (!ok) return { text: `Stale or invalid lease for task ${taskId} (token=${token})`, isError: true };
-							this.bus.emit(this.runId, "task.status", { taskId, status, result }, ctx.agentId);
-							return { text: `Marked ${taskId} ${status}.` };
-						},
-					},
-				);
-			}
-
-			if (opts.findings !== false) {
-				tools.push({
-					name: "report_finding",
-					description: "Freeze a SHA-256 snapshot of your workspace and submit a verified finding.",
-					inputSchema: {
-						type: "object",
-						properties: {
-							finding_id: { type: "string", description: "Existing finding ID to revise" },
-							claim: { type: "string" },
-							summary: { type: "string" },
-							evidence: { type: "array", items: { type: "string" } },
-							level: { type: "string", enum: ["formal_proof", "exact_check", "empirical", "conditional", "hypothesis", "external_acceptance"] },
-							scope: { type: "string" },
-							score: { type: "number" },
-							board_post_id: { type: "string", description: "Optional board post ID to stamp with OS verification badge when accepted" },
-							credited_post_ids: {
-								type: "array",
-								items: { type: "string" },
-								description: "Optional peer board post IDs that helped produce this finding (auto-confirmed when accepted)",
-							},
-						},
-						required: ["claim", "summary"],
-					},
-					execute: async (args, ctx) => {
-						if (!ctx.workspace) return { text: "No workspace to snapshot", isError: true };
-						const agent = this.store.get("agents", ctx.agentId);
-						const finding = await this.trust.submitFinding(
-							{
-								agentId: ctx.agentId,
-								driverId: agent?.driverId,
-								taskId: agent?.taskId,
-								workspace: ctx.workspace,
-								findingId: typeof args.finding_id === "string" ? args.finding_id : undefined,
-								claim: String(args.claim ?? ""),
-								summary: String(args.summary ?? ""),
-								evidence: Array.isArray(args.evidence) ? args.evidence.filter((e): e is string => typeof e === "string") : [],
-								level: (typeof args.level === "string" ? args.level : "empirical") as any,
-								scope: typeof args.scope === "string" ? args.scope : undefined,
-								score: typeof args.score === "number" ? args.score : undefined,
-							},
-							ctx.signal,
-						);
-						if (finding.status === "accepted" && typeof args.board_post_id === "string" && args.board_post_id.trim()) {
-							try {
-								this.board.label(args.board_post_id.trim(), {
-									set: {
-										"os:verified": "true",
-										"os:finding": finding.id,
-										...(finding.score !== undefined ? { "os:score": String(finding.score) } : {}),
-									},
-									actorId: "trust-layer",
-									isOsActor: true,
-								});
-							} catch {
-								// Non-fatal: finding verification succeeded even if optional post ID was invalid.
-							}
-						}
-						if (finding.status === "accepted" && Array.isArray(args.credited_post_ids)) {
-							for (const rawPid of args.credited_post_ids) {
-								if (typeof rawPid !== "string" || !rawPid.trim()) continue;
-								try {
-									this.reddit.board.react(rawPid.trim(), {
-										actorAgentId: ctx.agentId,
-										reaction: "confirm",
-									});
-								} catch {
-									// Non-fatal: ignore invalid or self-authored post IDs.
-								}
-							}
-						}
-						const lastRound = finding.rounds.at(-1);
-						const sub = finding.submissions.at(-1);
-						return {
-							text: `Finding ${finding.id} rev ${sub?.revision ?? 1}: status=${finding.status} (sha=${sub?.artifactSha256?.slice(0, 12) ?? "none"})\n${lastRound?.message ?? ""}`,
-							isError: finding.status === "rejected" || finding.status === "needs_work",
-							data: { findingId: finding.id, status: finding.status, revision: sub?.revision },
-						};
-					},
-				});
-			}
-
-			if (opts.nominate !== false) {
-				tools.push({
-					name: "nominate",
-					description: "Nominate an accepted finding ID as the final run deliverable.",
-					inputSchema: {
-						type: "object",
-						properties: {
-							finding_id: { type: "string" },
-							revision: { type: "number" },
-						},
-						required: ["finding_id"],
-					},
-					execute: (args) => {
-						this.nominate(String(args.finding_id ?? ""), typeof args.revision === "number" ? args.revision : undefined, false);
-						return { text: `Nominated ${String(args.finding_id)} as final deliverable.` };
-					},
-				});
-			}
-		}
-
-		// Strict 2-role binary spawning/recursion invariant:
-		// - `role === "worker"`: spawning is strictly OFF.
-		// - non-worker roles: EITHER spawning is off entirely, OR topology recursion (`spawn_topology`) is allowed!
-		if (role !== "worker" && Boolean(opts.canSpawn || opts.spawnAgents) && opts.spawnTopology === false) {
-			throw new Error(
-				`Non-recursive spawning is not allowed for role "${role}": either disable spawning completely or allow topology recursion (spawnTopology: true).`,
-			);
-		}
-		const allowRecursiveSpawn = role !== "worker" && Boolean(opts.spawnAgents);
-		const allowSpawnTopology = role !== "worker" && Boolean(opts.canSpawn || opts.spawnAgents || opts.spawnTopology);
-		if (opts.canSpawn && role !== "worker") {
-			tools.push({
-				name: "spawn_task",
-				description: "Queue an asynchronous sub-task for a leaf worker (returns task ID immediately).",
-				inputSchema: {
-					type: "object",
-					properties: {
-						title: { type: "string" },
-						description: { type: "string" },
-						depends_on: { type: "array", items: { type: "string" } },
-					},
-					required: ["title", "description"],
-				},
-				execute: (args, ctx) => {
-					const task = this.createTask({
-						title: String(args.title ?? "subtask"),
-						description: String(args.description ?? ""),
-						dependsOn: Array.isArray(args.depends_on) ? args.depends_on.filter((d): d is string => typeof d === "string") : [],
-						createdBy: ctx.agentId,
-					});
-					return { text: `Queued task ${task.id}: ${task.title}`, data: { taskId: task.id } };
-				},
-			});
-		}
-
-		if (allowRecursiveSpawn) {
-			tools.push(
-				{
-					name: "spawn_agents",
-					description:
-						"Spawn one or more child Planners (recursive search-tree managers with Board write + spawn access) and/or leaf Workers (non-spawning executors in isolated git worktrees) in parallel. Returns agent IDs immediately so you can launch waves concurrently or back-to-back.",
-					inputSchema: {
-						type: "object",
-						properties: {
-							agents: {
-								type: "array",
-								items: {
-									type: "object",
-									properties: {
-										role: { type: "string", enum: ["planner", "worker"] },
-										handle: { type: "string", description: "Optional readable handle (e.g. 'planner-perf', 'worker-wal')" },
-										prompt: { type: "string", description: "Concrete assignment or search-space subtree prompt" },
-										base_ref: { type: "string", description: "Optional git branch/SHA to branch this child's worktree from" },
-										owned_paths: { type: "array", items: { type: "string" }, description: "Optional owned path hints" },
-										effort: {
-											type: "string",
-											enum: ["low", "medium", "high", "xhigh", "max"],
-											description: "Optional reasoning effort level for this child (e.g. 'low'/'medium' for fast scouting/reading, 'high'/'xhigh' for hard debugging/synthesis; auto-clamped to the picked model's supported range).",
-										},
-									},
-									required: ["role", "prompt"],
-								},
-							},
-						},
-						required: ["agents"],
-					},
-					execute: async (args, ctx) => {
-						if (this.workAbort.signal.aborted || this.isInCloseoutReserve()) {
-							return { text: "Cannot spawn new agents during closeout reserve or after abort.", isError: true };
-						}
-						const rawSpecs = Array.isArray(args.agents) ? args.agents : [];
-						if (!rawSpecs.length) {
-							return { text: "agents array must contain at least one agent spec.", isError: true };
-						}
-						const parentRecord = this.store.get("agents", ctx.agentId);
-						const parentDepth = parentRecord?.depth ?? 0;
-						const parentSubtree = parentRecord?.subtreeId ?? parentRecord?.id ?? ctx.agentId;
-						const spawnedMeta: Array<{ agentId: string; role: string; handle: string; subtreeId: string }> = [];
-
-						for (let i = 0; i < rawSpecs.length; i++) {
-							const item = rawSpecs[i] as Record<string, unknown>;
-							const childRole: Role = item.role === "planner" ? "planner" : "worker";
-							const childPrompt = String(item.prompt ?? "").trim();
-							if (!childPrompt) continue;
-							const childHandle = typeof item.handle === "string" && item.handle.trim()
-								? item.handle.trim()
-								: `${childRole}-d${parentDepth + 1}-${i + 1}`;
-							const baseRef = typeof item.base_ref === "string" && item.base_ref.trim() ? item.base_ref.trim() : undefined;
-							const rawEffort = typeof item.effort === "string" ? item.effort.trim().toLowerCase() : undefined;
-							const childEffort: ReasoningEffort | undefined =
-								rawEffort === "low" || rawEffort === "medium" || rawEffort === "high" || rawEffort === "xhigh" || rawEffort === "max"
-									? rawEffort
-									: undefined;
-							const ownedPaths = Array.isArray(item.owned_paths)
-								? item.owned_paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
-								: [];
-							const childSubtree = childRole === "planner" ? `${parentSubtree}/${childHandle}` : parentSubtree;
-
-							const childAbort = new AbortController();
-							type SpawnedChildPhase =
-								| { readonly status: "spawning"; readonly cancelRequested: boolean; readonly pendingSteers: string[] }
-								| { readonly status: "running"; readonly handle: WorkerHandle }
-								| { readonly status: "settled" };
-							let childPhase: SpawnedChildPhase = { status: "spawning", cancelRequested: false, pendingSteers: [] };
-							const childIdPlaceholder = newId("agt");
-							let resolvedAgentId = childIdPlaceholder;
-
-							const childPromise = (async (): Promise<SpawnedChildOutcome> => {
-								const sharedChildReq = {
-									handle: childHandle,
-									parentAgentId: ctx.agentId,
-									subtreeId: childSubtree,
-									depth: parentDepth + 1,
-									baseRef,
-									taskBrief: childPrompt,
-									...(ownedPaths.length ? { ownedPaths } : {}),
-									...(childEffort ? { effort: childEffort } : {}),
-									passiveSnapshotOnExit: true,
-									cacheKeyPrefix: `${this.runId}:recursive-${childRole}`,
-								};
-								const sharedChildScope = {
-									board: "read-write" as const,
-									artifacts: true,
-									findings: true,
-									tasks: false,
-									nominate: false,
-									scheduler: "auto" as const,
-									passiveSnapshotOnExit: true,
-									subtreeId: childSubtree,
-								};
-								const allowedChildTopos = this.resolveAllowedSpawnTopologies(opts.allowedSpawnTopologies);
-								const childSubTopoHint =
-									allowedChildTopos.length === 1 && allowedChildTopos[0] === "adaptive"
-										? "or launch a recursive `adaptive` sub-topology via `spawn_topology(topology='adaptive', goal=...)` (which automatically chooses the best delegate topology for the sub-goal)."
-										: allowedChildTopos.length === 1
-											? `or launch a recursive \`${allowedChildTopos[0]}\` sub-topology via \`spawn_topology(topology='${allowedChildTopos[0]}', goal=...)\`.`
-											: "or compose a nested sub-topology via `spawn_topology`.";
-								const dmAllowed = this.dmsMode !== "none";
-								const pushLedgerNote =
-									this.boardPushMode === "push-ledger"
-										? "Automatic Push-Ledger notifications are active: the OS periodically delivers unread `[Swarm Ledger Update]` digests of `@mentions`, replies to your threads, and new `#swarm`/`#team` posts. Avoid redundant empty `board_search` polls; react to pushed updates and use `board_visit(\"<id>\")` when you need full details."
-										: this.boardPushMode === "jev-feed"
-											? "Personalized Jev Swarm Feed (`board_feed`) is active: the OS scores new board posts for relevance to your active work and queues only pertinent items into your personal pop-on-read feed. Urgent blockers/`@mentions` are pushed immediately, and you will be nudged when relevant updates accumulate. Call `board_feed()` to pop & read your curated feed, avoid redundant empty `board_search` polls, and use `board_visit(\"<id>\")` for full thread details."
-											: undefined;
-								const child = childRole === "planner"
-									? await this.spawnWorker({
-										...sharedChildReq,
-										role: "planner",
-										canSpawn: true,
-										toolScope: {
-											...sharedChildScope,
-											canSpawn: true,
-											spawnAgents: true,
-											spawnTopology: true,
-											allowedSpawnTopologies: allowedChildTopos,
-											defaultChannel: "swarm",
-											defaultPostVisibility: "global",
-										},
-										systemPrompt: [
-											"You are a recursive Planner managing a search subtree in an isolated git worktree.",
-											`You may solve directly, spawn parallel or sequential child Planners/Workers via \`spawn_agents\` (optionally setting per-child \`effort\`: low/medium/high/xhigh) + \`await_agents\`, ${childSubTopoHint}`,
-											dmAllowed
-												? "Use Swarm Reddit (`board_post` with flair `kind`, `board_react`, `board_edit`, `board_search`, `board_visit`, `board_wait`, `swarm_users`, and private `dm_send`/`dm_inbox`): crosspost verified child discoveries from `#team-<subtree>` up to `#swarm` via `board_post(quote_post_id=..., channel='swarm')`, and mark debunked claims `outdated: true` via `board_edit`."
-												: "Use Swarm Reddit (`board_post` with flair `kind`, `board_react`, `board_edit`, `board_search`, `board_visit`, `board_wait`, `swarm_users`): crosspost verified child discoveries from `#team-<subtree>` up to `#swarm` via `board_post(quote_post_id=..., channel='swarm')`, and mark debunked claims `outdated: true` via `board_edit`.",
-											...(pushLedgerNote ? [pushLedgerNote] : []),
-										].join("\n"),
-									})
-									: await this.spawnWorker({
-										...sharedChildReq,
-										role: "worker",
-										canSpawn: false,
-										toolScope: {
-											...sharedChildScope,
-											canSpawn: false,
-											spawnAgents: false,
-											spawnTopology: false,
-											defaultChannel: `team-${childSubtree}`,
-											defaultPostVisibility: "subtree",
-										},
-										systemPrompt: [
-											"You are a focused leaf Worker in an isolated git worktree (cannot spawn sub-agents).",
-											dmAllowed
-												? "Implement and verify your assigned task cleanly. Share insights/blockers/dead-ends on your team channel via `board_post` (with flair `kind`), use `board_react` to endorse helpful peer posts, `swarm_users` to inspect teammates, and `dm_send`/`dm_inbox` for private 1:1 questions away from the board."
-												: "Implement and verify your assigned task cleanly. Share insights/blockers/dead-ends on your team channel or `#swarm` via `board_post` (with flair `kind`), use `board_react` to endorse helpful peer posts, and `board_search`/`board_visit` to stay aligned with teammates.",
-											...(pushLedgerNote ? [pushLedgerNote] : []),
-										].join("\n"),
-									});
-								resolvedAgentId = child.agent.id;
-								const entry = this.spawnedChildren.get(childIdPlaceholder);
-								if (entry && resolvedAgentId !== childIdPlaceholder) {
-									entry.agentId = resolvedAgentId;
-									this.spawnedChildren.set(resolvedAgentId, entry);
-									this.spawnedChildren.delete(childIdPlaceholder);
-								}
-								try {
-									if ((childPhase.status === "spawning" && childPhase.cancelRequested) || childAbort.signal.aborted) {
-										return {
-											agentId: child.agent.id,
-											handle: child.agent.handle,
-											role: childRole,
-											status: "interrupted",
-											branch: child.branch,
-											summary: `Child ${child.agent.handle} cancelled before first turn.`,
-										};
-									}
-									const queuedSteers = childPhase.status === "spawning" ? childPhase.pendingSteers : [];
-									childPhase = { status: "running", handle: child };
-									const pulse = this.board.digest(this.runId, { subtreeId: childSubtree });
-									const pathHint = ownedPaths.length ? `\nOwned paths: ${ownedPaths.join(", ")}` : "";
-									const steerHint = queuedSteers.length
-										? `\n\nParent steering updates received before start:\n${queuedSteers.map((s) => `- ${s}`).join("\n")}`
-										: "";
-									const fullPrompt = `${pulse}\n\n${childPrompt}${pathHint}${steerHint}`;
-									const combined = AbortSignal.any([this.workAbort.signal, childAbort.signal]);
-									const turnRes = await child.runTurn(fullPrompt, { signal: combined });
-									const wipSha = turnRes.workspaceSnapshot?.wipSha ?? this.worktrees.commitWip(child.workspace, `${child.agent.handle}: child work`);
-									const headSha = turnRes.workspaceSnapshot?.headSha ?? this.worktrees.headSha(child.workspace);
-									const bestChildFinding = this.store
-										.list("findings", { runId: this.runId })
-										.filter((f) => f.authorAgentId === child.agent.id)
-										.sort((a, b) => (b.score ?? -Infinity) - (a.score ?? -Infinity))[0];
-									const summary = turnRes.finalText.slice(0, 800) || `Child ${child.agent.handle} finished (${turnRes.status}).`;
-									if (turnRes.status === "failed" || turnRes.status === "rate_limited") {
-										return {
-											agentId: child.agent.id,
-											handle: child.agent.handle,
-											role: childRole,
-											status: turnRes.status,
-											branch: child.branch,
-											summary,
-										};
-									}
-									return {
-										agentId: child.agent.id,
-										handle: child.agent.handle,
-										role: childRole,
-										status: turnRes.status,
-										branch: child.branch,
-										commitSha: wipSha ?? headSha,
-										score: bestChildFinding?.score,
-										summary,
-									};
-								} catch (err) {
-									return {
-										agentId: resolvedAgentId,
-										handle: childHandle,
-										role: childRole,
-										status: "failed",
-										branch: child.branch,
-										summary: err instanceof Error ? err.message : String(err),
-									};
-								} finally {
-									childPhase = { status: "settled" };
-									await child.close().catch(() => {});
-								}
-							})();
-
-							this.spawnedChildren.set(childIdPlaceholder, {
-								agentId: childIdPlaceholder,
-								parentAgentId: ctx.agentId,
-								role: childRole,
-								handle: childHandle,
-								subtreeId: childSubtree,
-								kind: "agent",
-								promise: childPromise,
-								cancel: () => {
-									switch (childPhase.status) {
-										case "spawning":
-											childPhase = { status: "spawning", cancelRequested: true, pendingSteers: [] };
-											childAbort.abort(new Error(`Cancelled by parent ${ctx.agentId}`));
-											break;
-										case "running":
-											childAbort.abort(new Error(`Cancelled by parent ${ctx.agentId}`));
-											void childPhase.handle.interrupt?.().catch(() => {});
-											break;
-										case "settled":
-											break;
-										default:
-											assertNever(childPhase, "Unhandled SpawnedChildPhase");
-									}
-								},
-								steer: async (msg: string) => {
-									switch (childPhase.status) {
-										case "spawning":
-											if (!childPhase.cancelRequested) childPhase.pendingSteers.push(msg);
-											break;
-										case "running":
-											this.deliverSteer(ctx.agentId, childPhase.handle.agent.id, { steerType: "parent", body: msg });
-											break;
-										case "settled":
-											break;
-										default:
-											assertNever(childPhase, "Unhandled SpawnedChildPhase");
-									}
-								},
-							});
-							spawnedMeta.push({ agentId: childIdPlaceholder, role: childRole, handle: childHandle, subtreeId: childSubtree });
-						}
-
-						return {
-							text: `Spawned ${spawnedMeta.length} child agent(s): ${spawnedMeta.map((m) => `${m.handle}[${m.role}]=${m.agentId}`).join(", ")}. Call await_agents to collect results.`,
-							data: { spawned: spawnedMeta },
-						};
-					},
-				},
-			);
-		}
-
-		// Always wire parent coordination & lazy observability tools whenever ANY spawning capability is enabled.
-		const hasChildControl = role !== "worker" && Boolean(opts.canSpawn || opts.spawnAgents || opts.spawnTopology);
-		if (hasChildControl) {
-			tools.push(
-				{
-					name: "await_agents",
-					description: "Wait for spawned child Planners/Workers/sub-topologies to finish (mode='all' or 'any'). Immediately wakes if any child sends you a DM or @mention so you can answer questions mid-flight.",
-					inputSchema: {
-						type: "object",
-						properties: {
-							agent_ids: { type: "array", items: { type: "string" }, description: "Specific child IDs to await (omit to await all your children)" },
-							mode: { type: "string", enum: ["all", "any"], description: "Wait for all or first completed (default 'all')" },
-							timeout_seconds: { type: "number", minimum: 1, maximum: 600 },
-						},
-					},
-					execute: async (args, ctx) => {
-						const ctrlState = await this.waitIfPaused(ctx.signal);
-						if (ctrlState === "coalescing") {
-							return { text: "Run is coalescing — wrap up and nominate best verified result." };
-						}
-						const requestedIds = Array.isArray(args.agent_ids)
-							? args.agent_ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
-							: [];
-						const targets = requestedIds.length
-							? requestedIds
-								.map((id) => this.spawnedChildren.get(id) ?? [...this.spawnedChildren.values()].find((c) => c.agentId === id))
-								.filter((c): c is NonNullable<typeof c> => Boolean(c))
-							: [...this.spawnedChildren.values()].filter((c) => c.parentAgentId === ctx.agentId);
-
-						if (!targets.length) {
-							return { text: "No active spawned children found to await." };
-						}
-						const mode = args.mode === "any" ? "any" : "all";
-						const timeoutMs = typeof args.timeout_seconds === "number" && Number.isFinite(args.timeout_seconds)
-							? Math.max(1_000, Math.floor(args.timeout_seconds * 1_000))
-							: undefined;
-
-						type AwaitRaceResult =
-							| { readonly kind: "settled"; readonly results: SpawnedChildOutcome[] }
-							| { readonly kind: "messages"; readonly envelopes: IncomingAgentEnvelope[] }
-							| { readonly kind: "timed_out" };
-
-						const raceAbort = new AbortController();
-						const onCtxAbort = () => raceAbort.abort(ctx.signal.reason);
-						ctx.signal.addEventListener("abort", onCtxAbort, { once: true });
-						let timer: ReturnType<typeof setTimeout> | undefined;
-
-						const outcome = await this.withParkedWait(ctx.agentId, async (): Promise<AwaitRaceResult> => {
-							try {
-								const childPromise: Promise<AwaitRaceResult> = (
-									mode === "any"
-										? Promise.race(targets.map((t) => t.promise)).then((r) => [r])
-										: Promise.all(targets.map((t) => t.promise))
-								).then((results) => ({ kind: "settled", results }));
-
-								const msgPromise: Promise<AwaitRaceResult> = this.waitForIncomingMessage(
-									ctx.agentId,
-									raceAbort.signal,
-								).then((envelopes) =>
-									envelopes.length
-										? ({ kind: "messages", envelopes } as const)
-										: new Promise<AwaitRaceResult>(() => {}),
-								);
-
-								const racers: Array<Promise<AwaitRaceResult>> = [childPromise, msgPromise];
-								if (timeoutMs) {
-									racers.push(
-										new Promise<AwaitRaceResult>((resolve) => {
-											timer = setTimeout(() => resolve({ kind: "timed_out" }), timeoutMs);
-											timer.unref?.();
-										}),
-									);
-								}
-								return await Promise.race(racers);
-							} finally {
-								if (timer) clearTimeout(timer);
-								raceAbort.abort();
-								ctx.signal.removeEventListener("abort", onCtxAbort);
-							}
-						});
-
-						if (outcome.kind === "timed_out") {
-							return { text: `await_agents timed out after ${args.timeout_seconds}s while ${targets.length} child(ren) remain running.` };
-						}
-
-						if (outcome.kind === "messages") {
-							const hasDm = outcome.envelopes.some((e) => e.kind === "dm");
-							const hasMention = outcome.envelopes.some((e) => e.kind === "mention");
-							const msgLines = outcome.envelopes.map((env) => {
-								switch (env.kind) {
-									case "dm": {
-										const who = env.dm.fromHandle ?? env.dm.fromAgentId;
-										return `- [${env.dm.id}] Private DM from @${who} (${env.dm.fromAgentId}): ${env.dm.body.slice(0, 600)}`;
-									}
-									case "mention": {
-										const who = env.post.authorHandle ?? env.post.authorAgentId;
-										const chan = env.post.channel ?? "swarm";
-										return `- [${env.post.id}] @mention in #${chan} from @${who} (${env.post.authorAgentId}): ${env.post.body.slice(0, 600)}`;
-									}
-									case "steer": {
-										const who = env.fromHandle ?? env.fromAgentId;
-										return `- [${env.steerId}] Steer (${env.steerType}) from @${who}: ${env.body.slice(0, 600)}`;
-									}
-									default:
-										return assertNever(env, "Unhandled IncomingAgentEnvelope");
-								}
-							});
-							const hints: string[] = [];
-							if (hasDm) hints.push('Reply privately via dm_send(reply_to="<dmId>", text="...")');
-							if (hasMention) hints.push('Reply on board via board_post(reply_to="<postId>", text="...")');
-							hints.push("and resume awaiting with await_agents.");
-							return {
-								text: [
-									`Woke early from await_agents due to ${outcome.envelopes.length} incoming update(s) (${targets.length} child(ren) still running):`,
-									...msgLines,
-									hints.join(" "),
-								].join("\n"),
-								data: {
-									wokeByMessages: true,
-									messages: outcome.envelopes.map((env) =>
-										env.kind === "dm"
-											? { kind: "dm", id: env.dm.id, from: env.dm.fromAgentId, body: env.dm.body }
-											: env.kind === "mention"
-												? { kind: "mention", id: env.post.id, from: env.post.authorAgentId, body: env.post.body }
-												: { kind: "steer", id: env.steerId, from: env.fromAgentId, body: env.body },
-									),
-									remainingCount: targets.length,
-								},
-							};
-						}
-
-						const settled = outcome.results;
-
-						// Remove settled children from active map so repeated `await_agents(mode='any')` calls don't re-return finished slots.
-						for (const r of settled) {
-							for (const [k, v] of this.spawnedChildren.entries()) {
-								if (v.agentId === r.agentId) this.spawnedChildren.delete(k);
-							}
-						}
-
-						// Surface recent child `#team-<subtree>` channel posts so parent Planners can explicitly crosspost verified wins to `#swarm`.
-						const seenChannels = new Set<string>();
-						const channelDigestLines: string[] = [];
-						for (const r of settled) {
-							const ag = this.store.get("agents", r.agentId);
-							const sub = r.subtreeId ?? ag?.subtreeId;
-							if (!sub) continue;
-							const chan = r.boardChannel ?? `team-${sub}`;
-							if (seenChannels.has(chan)) continue;
-							seenChannels.add(chan);
-							const recentPosts = this.board.recentChannelPosts?.(this.runId, chan, { limit: 4 }) ?? [];
-							for (const p of recentPosts) {
-								channelDigestLines.push(`  - [${p.id}] #${chan} by @${p.authorHandle ?? p.authorAgentId}: ${(p.summary || p.body).slice(0, 140)}`);
-							}
-						}
-
-						const lines = settled.map(
-							(r) =>
-								`- ${r.handle} (${r.role}, id=${r.agentId}, status=${r.status}${r.findingId ? `, finding=${r.findingId}` : ""}${r.branch ? `, branch=${r.branch}` : ""}${r.score !== undefined ? `, score=${r.score.toFixed(4)}` : ""}${r.boardChannel ? `, chan=#${r.boardChannel}` : ""}): ${r.summary.slice(0, 320)}`,
-						);
-						const channelBlock = channelDigestLines.length
-							? `\n\nRecent child team-channel posts (crosspost verified wins to #swarm with board_post(quote_post_id=..., channel='swarm')):\n${channelDigestLines.join("\n")}`
-							: "";
-						const poll = this.pollControl();
-						const steerBlock = poll.newSteeringNotes.length
-							? `\n\nHuman steering updates:\n${poll.newSteeringNotes.map((s) => `- ${s}`).join("\n")}`
-							: "";
-						return {
-							text: `Collected ${settled.length} child result(s):\n${lines.join("\n")}${channelBlock}${steerBlock}`,
-							data: { results: settled },
-						};
-					},
-				},
-				{
-					name: "steer_or_cancel_agent",
-					description: "Redirect (live OS steer via native steer / MCP piggyback without cluttering the message board) or cancel a live child agent, descendant, or sub-topology.",
-					inputSchema: {
-						type: "object",
-						properties: {
-							agent_id: { type: "string", description: "Child agent ID, handle, or sub-topology ID" },
-							action: { type: "string", enum: ["steer", "cancel"] },
-							message: { type: "string", description: "Steering guidance when action='steer'" },
-						},
-						required: ["agent_id", "action"],
-					},
-					execute: async (args, ctx) => {
-						const id = String(args.agent_id ?? "").trim();
-						const target =
-							this.spawnedChildren.get(id) ??
-							[...this.spawnedChildren.values()].find((c) => c.agentId === id || c.handle === id);
-						if (target) {
-							if (args.action === "cancel") {
-								target.cancel();
-								return { text: `Cancelled child ${target.handle} (${target.agentId}).` };
-							}
-							const msg = String(args.message ?? "").trim();
-							if (!msg) return { text: "message is required for action='steer'", isError: true };
-							await target.steer(msg);
-							return { text: `Steered child ${target.handle} (${target.agentId}) via live OS steer delivery.` };
-						}
-
-						// Also support steering/cancelling any live descendant agent (including Evolution leaf workers) by ID or handle!
-						const allAgents = this.store.list("agents", { runId: this.runId });
-						const matchedAgent = allAgents.find((a) => a.id === id || a.handle === id);
-						const active = matchedAgent ? this.activeHandles.get(matchedAgent.id) : undefined;
-						if (!matchedAgent || !active) {
-							return { text: `Active child/descendant agent not found: ${id}`, isError: true };
-						}
-						if (args.action === "cancel") {
-							active.abort.abort(new Error(`Cancelled by ${ctx.agentId}`));
-							void active.handle.interrupt?.().catch(() => {});
-							return { text: `Cancelled agent ${matchedAgent.handle} (${matchedAgent.id}).` };
-						}
-						const msg = String(args.message ?? "").trim();
-						if (!msg) return { text: "message is required for action='steer'", isError: true };
-						this.deliverSteer(ctx.agentId, matchedAgent.id, { steerType: "parent", body: msg });
-						return { text: `Steered agent ${matchedAgent.handle} (${matchedAgent.id}) via live OS steer delivery.` };
-					},
-				},
-				{
-					name: "inspect_children",
-					description: "Lazily pull a compact live snapshot of your children and nested descendants (status, board channel, worktree path, 1-line diffStat, exec vs wait timing, recent tool calls, findings) without upfront context bloat.",
-					inputSchema: {
-						type: "object",
-						properties: {
-							agent_id: { type: "string", description: "Optional specific child agent ID, handle, or sub-topology ID to inspect" },
-							include_descendants: { type: "boolean", description: "Include nested grandchildren/sub-topology agents (default true)" },
-							include_finished: { type: "boolean", description: "Include completed/stopped children (default true)" },
-							recent_tools_limit: { type: "number", minimum: 1, maximum: 10, description: "Number of recent tool calls per agent (default 4)" },
-						},
-					},
-					execute: (args, ctx) => {
-						const filterId = typeof args.agent_id === "string" && args.agent_id.trim() ? args.agent_id.trim() : undefined;
-						const includeDescendants = args.include_descendants !== false;
-						const includeFinished = args.include_finished !== false;
-						const toolsLimit = typeof args.recent_tools_limit === "number" && Number.isFinite(args.recent_tools_limit)
-							? Math.max(1, Math.min(10, Math.floor(args.recent_tools_limit)))
-							: 4;
-
-						const caller = this.store.get("agents", ctx.agentId);
-						const callerSubtree = caller?.subtreeId ?? "root";
-						const allAgents = this.store.list("agents", { runId: this.runId });
-						const allFindings = this.store.list("findings", { runId: this.runId });
-						const parentByAgent = new Map<string, string | undefined>();
-						for (const ag of allAgents) parentByAgent.set(ag.id, ag.parentAgentId);
-
-						const isDescendantOf = (agentId: string, agSubtree?: string): boolean => {
-							if (agentId === ctx.agentId) return false;
-							if (parentByAgent.get(agentId) === ctx.agentId) return true;
-							if (!includeDescendants) return false;
-							let cur = parentByAgent.get(agentId);
-							let hops = 0;
-							while (cur && hops < 24) {
-								if (cur === ctx.agentId) return true;
-								cur = parentByAgent.get(cur);
-								hops += 1;
-							}
-							if (callerSubtree === "root") return true;
-							return Boolean(agSubtree && (agSubtree === callerSubtree || agSubtree.startsWith(`${callerSubtree}/`)));
-						};
-
-						const oneLineStat = (ws?: string): string => {
-							if (!ws) return "(no worktree)";
-							try {
-								const raw = this.worktrees.diffStat(ws, this.worktrees.baseSha).trim();
-								if (!raw || raw === "(no changes)" || raw === "(diff unavailable)") return "(no changes)";
-								const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-								return lines.at(-1) ?? lines[0] ?? "(no changes)";
-							} catch {
-								return "(diff unavailable)";
-							}
-						};
-
-						const now = Date.now();
-						const matchingSubTopos = [...this.spawnedChildren.values()].filter((c) => {
-							if (c.kind !== "topology") return false;
-							if (filterId && c.agentId !== filterId && c.handle !== filterId) return false;
-							return c.parentAgentId === ctx.agentId || (includeDescendants && c.subtreeId.startsWith(`${callerSubtree}/`));
-						});
-
-						const matchedAgents = allAgents.filter((ag) => {
-							if (ag.id === ctx.agentId) return false;
-							if (!isDescendantOf(ag.id, ag.subtreeId)) return false;
-							if (!includeFinished && ag.status !== "running" && ag.status !== "parked" && ag.status !== "pending") return false;
-							if (filterId) {
-								const subMatch = matchingSubTopos.some((s) => ag.subtreeId === s.subtreeId || ag.subtreeId?.startsWith(`${s.subtreeId}/`));
-								if (ag.id !== filterId && ag.handle !== filterId && !subMatch) return false;
-							}
-							return true;
-						});
-
-						const rows: string[] = [];
-						const summaryData: Array<Record<string, unknown>> = [];
-
-						for (const sub of matchingSubTopos) {
-							const chan = `team-${sub.subtreeId}`;
-							const chanPosts = this.board.recentChannelPosts?.(this.runId, chan, { limit: 20 }) ?? [];
-							rows.push(
-								`- [sub-topology] ${sub.handle} (id=${sub.agentId}, subtree=${sub.subtreeId}, chan=#${chan} [${chanPosts.length} posts], rootAgent=${sub.rootSubAgentId ?? "spawning"})`,
-							);
-						}
-
-						for (const ag of matchedAgents) {
-							const active = this.activeHandles.get(ag.id);
-							const status = active?.isParked ? "parked" : ag.status;
-							const chan = ag.boardChannel ?? (ag.subtreeId ? `team-${ag.subtreeId}` : "swarm");
-							const chanPosts = this.board.recentChannelPosts?.(this.runId, chan, { limit: 20 }) ?? [];
-							const liveParkMs = active?.isParked && active.parkedSinceMs ? Math.max(0, now - active.parkedSinceMs) : 0;
-							const liveTurnGrossMs = active?.activeTurnStartedAt ? Math.max(0, now - active.activeTurnStartedAt) : 0;
-							const liveExecMs = Math.max(0, liveTurnGrossMs - (active?.currentTurnParkedWaitMs ?? 0) - liveParkMs);
-							const execMs = (ag.spent.exec_ms ?? 0) + liveExecMs;
-							const provWaitMs = ag.spent.provider_wait_ms ?? 0;
-							const parkWaitMs = (ag.spent.parked_wait_ms ?? 0) + liveParkMs;
-							const recentTools = (this.recentToolsByAgent.get(ag.id) ?? []).slice(-toolsLimit);
-							const toolsStr = recentTools.length
-								? recentTools.map((t) => `${t.tool}${t.isError ? "!" : ""}(${Math.round((now - t.ts) / 1000)}s)`).join(", ")
-								: "none";
-							const agFindings = allFindings.filter((f) => f.authorAgentId === ag.id);
-							const acceptedFindings = agFindings.filter((f) => f.status === "accepted");
-							const bestF = [...agFindings].sort((a, b) => (b.score ?? -Infinity) - (a.score ?? -Infinity))[0];
-							const findingsStr = agFindings.length
-								? `${acceptedFindings.length}/${agFindings.length} accepted${bestF ? ` (best=${bestF.id}${bestF.score !== undefined ? `:${bestF.score.toFixed(4)}` : ""})` : ""}`
-								: "0";
-							const diffStat = oneLineStat(ag.workspace);
-							rows.push(
-								`- ${ag.handle} (${ag.id}, role=${ag.role}, d=${ag.depth ?? 0}, status=${status}) | chan=#${chan}(${chanPosts.length}) | exec=${(execMs / 1000).toFixed(1)}s wait=${((provWaitMs + parkWaitMs) / 1000).toFixed(1)}s[prov=${(provWaitMs / 1000).toFixed(1)}s,park=${(parkWaitMs / 1000).toFixed(1)}s] | branch=${ag.branch ?? "n/a"} dir=${ag.workspace ?? "n/a"} | ${diffStat} | tools=[${toolsStr}] | findings=${findingsStr}`,
-							);
-							summaryData.push({
-								agentId: ag.id,
-								handle: ag.handle,
-								role: ag.role,
-								depth: ag.depth ?? 0,
-								status,
-								boardChannel: chan,
-								workspace: ag.workspace,
-								branch: ag.branch,
-								diffStat,
-								execMs,
-								providerWaitMs: provWaitMs,
-								parkedWaitMs: parkWaitMs,
-								recentTools: recentTools.map((t) => t.tool),
-								findingsCount: agFindings.length,
-								acceptedCount: acceptedFindings.length,
-								bestFindingId: bestF?.id,
-								bestScore: bestF?.score,
-							});
-						}
-
-						if (!rows.length) {
-							return { text: "No matching child or descendant agents found.", data: { children: [] } };
-						}
-						return {
-							text: `Live children/descendants (${rows.length}):\n${rows.join("\n")}`,
-							data: { children: summaryData },
-						};
-					},
-				},
-			);
-		}
-
-		// Universal Composable Topology Recursion: ONLY non-worker roles may spawn nested sub-topologies,
-		// and ANY spawning-enabled role is ALWAYS allowed to recurse (binary invariant: spawning off OR recursion on).
-		// - In `adaptive` runs, planners may ONLY recurse via `"adaptive"` (which then runs the Meta-Router to choose any delegate topology).
-		// - In standalone topologies (e.g. `elastic-phase`, `hierarchy`, `pull-refinery`, `substrate-peers`, `evolution`, `recursive-planners`),
-		//   planners self-recurse into the same topology.
-		// Zero artificial depth or worker caps — governed organically by run budget & PhysicsConcurrencyGovernor!
-		if (allowSpawnTopology) {
-			const allowedTopologies = this.resolveAllowedSpawnTopologies(opts.allowedSpawnTopologies);
-			const spawnTopologyDesc =
-				allowedTopologies.length === 1 && allowedTopologies[0] === "adaptive"
-					? "Launch a recursive 'adaptive' sub-topology asynchronously on a scoped sub-goal (shares run budget and concurrency governor; returns an ID you can collect with await_agents). Inside adaptive mode, sub-topologies always recurse via 'adaptive', which automatically selects the best delegate structure ('elastic-phase', 'evolution', 'recursive-planners', 'substrate-peers', 'pull-refinery', or 'hierarchy') for that sub-goal."
-					: allowedTopologies.length === 1
-						? `Launch a recursive '${allowedTopologies[0]}' sub-topology asynchronously on a scoped sub-goal (shares run budget and concurrency governor; returns an ID you can collect with await_agents).`
-						: `Launch a nested swarm sub-topology asynchronously on a scoped sub-goal (shares run budget and concurrency governor; returns an ID you can collect with await_agents). Allowed topologies: ${allowedTopologies.join(", ")}.`;
-			tools.push({
-				name: "spawn_topology",
-				description: spawnTopologyDesc,
-				inputSchema: {
-					type: "object",
-					properties: {
-						topology: {
-							type: "string",
-							enum: [...allowedTopologies],
-							description:
-								allowedTopologies.length === 1
-									? `Recursive sub-topology to run (must be "${allowedTopologies[0]}")`
-									: "Registered topology structure to run",
-						},
-						goal: { type: "string", description: "Scoped sub-goal for this sub-topology" },
-						handle: { type: "string", description: "Optional readable handle (e.g. 'sub-evo-kernel')" },
-						base_ref: { type: "string", description: "Optional git branch/SHA to branch this sub-topology from" },
-						rubric: { type: "string", description: "Optional verification rubric" },
-					},
-					required: ["topology", "goal"],
-				},
-				execute: async (args, ctx) => {
-					if (this.workAbort.signal.aborted || this.isInCloseoutReserve()) {
-						return { text: "Cannot spawn sub-topology during closeout reserve or after abort.", isError: true };
-					}
-					const rawTopologyName = typeof args.topology === "string" ? args.topology.trim() : "";
-					const topologyName = rawTopologyName || (allowedTopologies.length === 1 ? allowedTopologies[0]! : "");
-					if (!(TOPOLOGY_NAMES as readonly string[]).includes(topologyName)) {
-						return { text: `Unknown topology "${topologyName}". Allowed: ${allowedTopologies.join(", ")}`, isError: true };
-					}
-					if (!allowedTopologies.includes(topologyName as TopologyName)) {
-						const hint =
-							allowedTopologies.length === 1 && allowedTopologies[0] === "adaptive"
-								? ' In adaptive mode, always launch "adaptive" so the adaptive meta-router selects the best sub-topology for the sub-goal.'
-								: ` Only "${allowedTopologies.join('", "')}" may be spawned in this topology.`;
-						return {
-							text: `spawn_topology rejected: topology "${topologyName}" is not allowed (allowed: ${allowedTopologies.join(", ")}).${hint}`,
-							isError: true,
-						};
-					}
-					const subGoal = String(args.goal ?? "").trim();
-					if (!subGoal) {
-						return { text: "spawn_topology rejected: goal must be non-empty.", isError: true };
-					}
-					const parentRec = this.store.get("agents", ctx.agentId);
-					const parentDepth = parentRec?.depth ?? 0;
-					const parentSubtree = parentRec?.subtreeId ?? ctx.agentId;
-					const handle = typeof args.handle === "string" && args.handle.trim()
-						? args.handle.trim()
-						: `sub-${topologyName}-d${parentDepth + 1}`;
-					const subId = newId("sub");
-					const subtreeId = `${parentSubtree}/${handle}`;
-					const baseRef = typeof args.base_ref === "string" && args.base_ref.trim() ? args.base_ref.trim() : undefined;
-					const rubric = typeof args.rubric === "string" && args.rubric.trim() ? args.rubric.trim() : undefined;
-					const subAbort = new AbortController();
-					const combined = AbortSignal.any([this.workAbort.signal, subAbort.signal]);
-					const subBoardChannel = `team-${subtreeId}`;
-
-					const subEntry: {
-						agentId: string;
-						parentAgentId: string;
-						role: Role;
-						handle: string;
-						subtreeId: string;
-						kind: "topology";
-						rootSubAgentId?: string;
-						promise: Promise<SpawnedChildOutcome>;
-						cancel: () => void;
-						steer: (msg: string) => Promise<void>;
-					} = {
-						agentId: subId,
-						parentAgentId: ctx.agentId,
-						role: "planner",
-						handle,
-						subtreeId,
-						kind: "topology",
-						promise: Promise.resolve({
-							agentId: subId,
-							handle,
-							role: "planner",
-							status: "completed",
-							summary: "",
-						}),
-						cancel: () => subAbort.abort(new Error(`Cancelled sub-topology ${handle} by parent ${ctx.agentId}`)),
-						steer: async (msg: string) => {
-							if (subEntry.rootSubAgentId) {
-								this.deliverSteer(ctx.agentId, subEntry.rootSubAgentId, {
-									steerType: "parent",
-									body: msg,
-								});
-							}
-						},
-					};
-
-					const promise: Promise<SpawnedChildOutcome> = (async () => {
-						try {
-							const out = await this.runSubTopology({
-								parentAgentId: ctx.agentId,
-								topology: topologyName,
-								goal: subGoal,
-								rubric,
-								baseRef,
-								subtreeId,
-								depth: parentDepth + 1,
-								allowedTopologies,
-								signal: combined,
-								onRootAgentSpawned: (rootId) => {
-									if (!subEntry.rootSubAgentId) subEntry.rootSubAgentId = rootId;
-								},
-							});
-							if (out.status === "failed") {
-								return {
-									agentId: subId,
-									handle,
-									role: "planner",
-									status: "failed",
-									branch: out.bestBranch,
-									subtreeId,
-									boardChannel: subBoardChannel,
-									findingId: out.nominatedFindingId,
-									revision: out.nominatedRevision,
-									summary: out.summary.slice(0, 800),
-								};
-							}
-							return {
-								agentId: subId,
-								handle,
-								role: "planner",
-								status: out.status === "stopped" ? "interrupted" : "completed",
-								branch: out.bestBranch,
-								subtreeId,
-								boardChannel: subBoardChannel,
-								findingId: out.nominatedFindingId,
-								revision: out.nominatedRevision,
-								score: out.bestScore,
-								summary: out.summary.slice(0, 800),
-							};
-						} catch (err) {
-							return {
-								agentId: subId,
-								handle,
-								role: "planner",
-								status: "failed",
-								subtreeId,
-								boardChannel: subBoardChannel,
-								summary: err instanceof Error ? err.message : String(err),
-							};
-						}
-					})();
-					subEntry.promise = promise;
-					this.spawnedChildren.set(subId, subEntry);
-
-					return {
-						text: `Launched sub-topology ${handle} (topology=${topologyName}, id=${subId}, depth=${parentDepth + 1}, chan=#${subBoardChannel}). Collect results via await_agents(agent_ids=["${subId}"]) or inspect live via inspect_children.`,
-						data: { agentId: subId, handle, topology: topologyName, subtreeId, boardChannel: subBoardChannel, depth: parentDepth + 1 },
-					};
-				},
-			});
-		}
-
-		if (opts.skills !== false && this.skills.renderOnDemandCatalog(role, opts.excludeSkills).length > 0) {
-			tools.push(loadSkillTool(this.skills, this.bus));
-		}
-
-		if (opts.codeMode) {
-			tools.push(
-				createCodeModeTool({
-					runId: this.runId,
-					runDir: this.runDir,
-					bus: this.bus,
-					store: this.store,
-					artifacts: this.artifacts,
-					worktrees: this.worktrees,
-				}),
-			);
-		}
-
-		const enableSidekick = opts.sidekick ?? (role === "planner" || role === "integrator" || role === "root");
-		if (enableSidekick) {
-			tools.push({
-				name: "delegate_explore",
-				description: "Offload a noisy read-only codebase search or targeted inspection to a disposable sidekick worker and receive only the concise answer.",
-				inputSchema: {
-					type: "object",
-					properties: {
-						query: { type: "string", description: "Concrete read-only question or lookup to answer from the workspace" },
-						paths: { type: "array", items: { type: "string" }, description: "Optional file/directory hints to inspect first" },
-						max_turns: { type: "number", minimum: 1, maximum: 6 },
-					},
-					required: ["query"],
-				},
-				execute: async (args, ctx) => {
-					const query = String(args.query ?? "").trim();
-					if (!query) return { text: "query is required", isError: true };
-					const paths = Array.isArray(args.paths) ? args.paths.filter((p): p is string => typeof p === "string") : [];
-					const maxTurns = Math.min(6, Math.max(1, typeof args.max_turns === "number" ? Math.floor(args.max_turns) : 4));
-					const explorer = await this.spawnWorker({
-						role: "explorer",
-						parentAgentId: ctx.agentId,
-						workspace: ctx.workspace ?? this.worktrees.trunkPath,
-						readOnly: true,
-						canSpawn: false,
-						maxTier: "sidekick",
-						maxTurns,
-						toolScope: {
-							board: "read",
-							artifacts: true,
-							findings: false,
-							tasks: false,
-							nominate: false,
-							scheduler: "never",
-							skills: false,
-							sidekick: false,
-							codeMode: false,
-						},
-						systemPrompt: "You are a disposable read-only codebase explorer. Answer the query concisely with exact file:line references. Never modify files.",
-					});
-					try {
-						const prompt = [
-							`Query: ${query}`,
-							...(paths.length ? [`Focus paths: ${paths.join(", ")}`] : []),
-							`Return a concise, factual answer with exact file:line citations.`,
-						].join("\n");
-						const res = await explorer.runTurn(prompt, { signal: ctx.signal });
-						const raw = res.finalText || (res.status === "failed" || res.status === "rate_limited" ? res.error : "(no findings)");
-						const spilled = spillLargeOutput("delegate_explore", raw, {
-							artifacts: this.artifacts,
-							createdBy: ctx.agentId,
-						});
-						return {
-							text: spilled.text,
-							isError: res.status === "failed" || res.status === "rate_limited",
-							data: { explorerAgentId: explorer.agent.id, driverId: explorer.agent.driverId, artifactId: spilled.artifactId },
-						};
-					} finally {
-						await explorer.close();
-					}
-				},
-			});
-		}
-
-		if (opts.extendedTools?.length) {
-			tools.push(createFrozenDispatcherTool(opts.extendedTools));
-		}
-
-		if (opts.includeWorkspaceTools) {
-			tools.push(
-				...workspaceTools({
-					bus: this.bus,
-					secrets: this.secrets,
-					artifacts: this.artifacts,
-					readOnly: opts.readOnly,
-					networkOff: this.networkOffWorkers,
-					allowDockerSocket: this.allowDockerSocket,
-					deniedReadPaths: opts.deniedReadPaths ?? this.runDeniedReadPaths,
-					editFormat: opts.editFormat,
-				}),
-			);
-		}
-
-		return tools.sort((a, b) => a.name.localeCompare(b.name));
 	}
 
 	private activeTopologyName(): string {
@@ -3802,10 +2239,10 @@ export class SwarmOS implements SwarmOsApi {
 			spent: {
 				...this.currentRun.spent,
 				active_ms: this.activeElapsedMs(),
-				worker_compute_ms: this.totalWorkerActiveMs,
-				waited_ms: this.totalProviderWaitedMs,
-				provider_waited_ms: this.totalProviderWaitedMs,
-				parked_waited_ms: this.totalParkedWaitMs,
+				worker_compute_ms: this.budgetClock.totalWorkerActiveMs,
+				waited_ms: this.budgetClock.totalProviderWaitedMs,
+				provider_waited_ms: this.budgetClock.totalProviderWaitedMs,
+				parked_waited_ms: this.budgetClock.totalParkedWaitMs,
 			},
 			updatedAt: Date.now(),
 		};
@@ -3814,10 +2251,10 @@ export class SwarmOS implements SwarmOsApi {
 			status: outcome.status,
 			reason: outcome.summary,
 			activeMs: this.activeElapsedMs(),
-			workerComputeMs: this.totalWorkerActiveMs,
-			waitedMs: this.totalProviderWaitedMs,
-			providerWaitedMs: this.totalProviderWaitedMs,
-			parkedWaitedMs: this.totalParkedWaitMs,
+			workerComputeMs: this.budgetClock.totalWorkerActiveMs,
+			waitedMs: this.budgetClock.totalProviderWaitedMs,
+			providerWaitedMs: this.budgetClock.totalProviderWaitedMs,
+			parkedWaitedMs: this.budgetClock.totalParkedWaitMs,
 		});
 
 		const nomination = closedOut.nominatedFindingId !== undefined
@@ -3831,30 +2268,8 @@ export class SwarmOS implements SwarmOsApi {
 		};
 	}
 
-	private disposeBudgetClock(state: BudgetClockState, label: string): BudgetClockState {
-		switch (state.phase) {
-			case "active":
-				clearTimeout(state.reserveTimer);
-				clearTimeout(state.hardTimer);
-				break;
-			case "paused":
-			case "unbounded":
-			case "expired":
-			case "disposed":
-				break;
-			default:
-				assertNever(state, `Unhandled ${label}`);
-		}
-		return { phase: "disposed" };
-	}
-
 	private clearWallBudgetTimers(): void {
-		this.wallBudgetState = this.disposeBudgetClock(this.wallBudgetState, "wallBudgetState");
-		this.activeBudgetState = this.disposeBudgetClock(this.activeBudgetState, "activeBudgetState");
-		if (this.closeoutGraceTimer) {
-			clearTimeout(this.closeoutGraceTimer);
-			this.closeoutGraceTimer = undefined;
-		}
+		this.budgetClock.dispose();
 	}
 
 	private cleanupRunContainers(): void {
@@ -3886,7 +2301,7 @@ export class SwarmOS implements SwarmOsApi {
 		this.unsubBestPointer();
 		this.unsubBoardInbox();
 		this.pushLedger?.dispose();
-		this.incomingWaiters.clear();
+		this.inbox.clearWaiters();
 		this.triggers.stop();
 		this.workAbort.abort();
 		this.closeoutAbort.abort();

@@ -1,17 +1,33 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import {
 	type BoardPushPolicy,
 	type DriverKind,
 	type EventBus,
-	isPathBlocked,
 	newId,
 	type Store,
 	type ToolResult,
 	type WorkerHandle,
 } from "@one-piece/core";
 import { BoardNotificationLedger, type LedgerDelta } from "@one-piece/module-reddit";
+import {
+	type BoardPushController,
+	canUseCheckpointResume,
+	cleanupClaudeHookFiles,
+	consumeClaudeHookAck,
+	createToolFlightState,
+	inFlightToolCount,
+	isBoardToolName,
+	isQuickEphemeralReadTool,
+	normalizeToolBaseName,
+	recordToolCallFlight,
+	recordToolResultFlight,
+	resetToolFlightState,
+	resolveClaudeHookFilePath,
+	type ToolFlightState,
+	writeClaudeHookDropFile,
+} from "./push-transport.ts";
+
+export { isBoardToolName, isQuickEphemeralReadTool, normalizeToolBaseName };
 
 const DEFAULT_INTERVAL_MS = 120_000;
 const DEFAULT_TOOL_STREAK_THRESHOLD = 20;
@@ -19,23 +35,6 @@ const DEFAULT_MIN_GAP_MS = 45_000;
 const DEFAULT_MAX_PUSHES_PER_TURN = 12;
 const DEFAULT_MAX_ITEMS_PER_PUSH = 8;
 const DEFAULT_MAX_BYTES_PER_PUSH = 2_400;
-
-const CHECKPOINT_RESUME_DRIVERS: ReadonlySet<DriverKind> = new Set<DriverKind>(["agy-acp", "grok-acp"]);
-
-const BOARD_TOOL_NAMES = new Set([
-	"board_post",
-	"board_publish",
-	"post_board",
-	"board_edit",
-	"board_react",
-	"board_search",
-	"read_board",
-	"search_board",
-	"board_visit",
-	"read_board_post",
-	"board_wait",
-	"board_feed",
-]);
 
 export type LedgerPushTrigger = "interval" | "tool_streak" | "mcp_piggyback" | "mention_urgent";
 
@@ -52,17 +51,13 @@ interface PendingCheckpointDelivery {
 	readonly localToolStreak: number;
 }
 
-interface TrackedPushAgent {
+interface TrackedPushAgent extends ToolFlightState {
 	readonly agentId: string;
 	handle: WorkerHandle;
 	driverKind: DriverKind;
 	supportsSteer: boolean;
 	supportsResume: boolean;
 	hookFile?: string;
-	readonly inFlightTools: Map<string, { canPrune: boolean; wave: number }>;
-	inFlightAnonymousCount: number;
-	toolWave: number;
-	sawResultInCurrentWave: boolean;
 	consecutiveLocalTools: number;
 	lastBoardTouchAtMs: number;
 	inTurn: boolean;
@@ -85,64 +80,6 @@ export interface PushLedgerControllerOptions {
 	readonly now?: () => number;
 }
 
-export function normalizeToolBaseName(raw: string): string {
-	const trimmed = raw.trim().toLowerCase();
-	if (!trimmed) return "";
-	const dunderIdx = trimmed.lastIndexOf("__");
-	if (dunderIdx >= 0 && dunderIdx + 2 < trimmed.length) {
-		return trimmed.slice(dunderIdx + 2);
-	}
-	return trimmed;
-}
-
-const QUICK_EPHEMERAL_READ_TOOLS = new Set([
-	"read_file",
-	"read",
-	"view_file",
-	"view_file_outline",
-	"view_code_item",
-	"grep",
-	"grep_search",
-	"ripgrep",
-	"rg",
-	"glob",
-	"find_by_name",
-	"list_dir",
-	"ls",
-	"stat",
-	"cat",
-]);
-
-/**
- * Strict allowlist of fast local read-only tools safe to prune if their `tool_result` event
- * is dropped by an ACP driver and the model advances to a later tool wave.
- * Everything else (shell, subagents, web fetch, MCP tools, edits) is NEVER pruned early.
- */
-export function isQuickEphemeralReadTool(raw: string): boolean {
-	return QUICK_EPHEMERAL_READ_TOOLS.has(normalizeToolBaseName(raw));
-}
-
-export function isBoardToolName(raw: string): boolean {
-	const base = normalizeToolBaseName(raw);
-	if (BOARD_TOOL_NAMES.has(base)) return true;
-	for (const name of BOARD_TOOL_NAMES) {
-		if (base.endsWith(`_${name}`)) return true;
-	}
-	return false;
-}
-
-function sanitizeFilename(raw: string): string {
-	return raw.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96) || "agent";
-}
-
-function safeUnlink(path: string): void {
-	try {
-		unlinkSync(path);
-	} catch {
-		// Ignore ENOENT / cleanup races.
-	}
-}
-
 /**
  * Isolated Arm B Push-Ledger scheduler & 4-path driver-native dispatcher:
  * - Path 1 (all drivers): MCP piggyback footer
@@ -152,7 +89,7 @@ function safeUnlink(path: string): void {
  *
  * Completely absent (`undefined`) when `boardPushMode === "off"`, guaranteeing zero Arm A blast radius.
  */
-export class PushLedgerController {
+export class PushLedgerController implements BoardPushController {
 	readonly ledger: BoardNotificationLedger;
 	private readonly runId: string;
 	private readonly runDir: string;
@@ -236,17 +173,12 @@ export class PushLedgerController {
 		this.timer.unref?.();
 	}
 
-	/**
-	 * Resolve a safe, sandbox-readable drop-file path for Claude `PostToolUse` hook delivery.
-	 * Falls back to `os.tmpdir()` if any deniedReadPath is an ancestor of `<runDir>/ledger-hooks`.
-	 */
 	resolveClaudeHookFile(agentId: string, deniedReadPaths?: readonly string[]): string {
-		let dir = join(this.runDir, "ledger-hooks");
-		if (isPathBlocked(dir, deniedReadPaths)) {
-			dir = join(tmpdir(), "one-piece-ledger-hooks", sanitizeFilename(this.runId));
-		}
-		mkdirSync(dir, { recursive: true });
-		return join(dir, `${sanitizeFilename(agentId)}.json`);
+		return resolveClaudeHookFilePath(this.runDir, this.runId, agentId, {
+			subDir: "ledger-hooks",
+			tmpPrefix: "one-piece-ledger-hooks",
+			deniedReadPaths,
+		});
 	}
 
 	registerAgent(params: {
@@ -259,16 +191,13 @@ export class PushLedgerController {
 	}): void {
 		const now = this.nowFn();
 		this.agents.set(params.agentId, {
+			...createToolFlightState(),
 			agentId: params.agentId,
 			handle: params.handle,
 			driverKind: params.driverKind,
 			supportsSteer: params.supportsSteer,
 			supportsResume: params.supportsResume,
 			hookFile: params.hookFile,
-			inFlightTools: new Map<string, { canPrune: boolean; wave: number }>(),
-			inFlightAnonymousCount: 0,
-			toolWave: 0,
-			sawResultInCurrentWave: false,
 			consecutiveLocalTools: 0,
 			lastBoardTouchAtMs: now,
 			inTurn: false,
@@ -286,15 +215,12 @@ export class PushLedgerController {
 	}): void {
 		const entry = this.agents.get(params.agentId);
 		if (!entry) return;
-		this.cleanupHookFiles(entry);
+		cleanupClaudeHookFiles(entry.hookFile);
 		entry.driverKind = params.driverKind;
 		entry.supportsSteer = params.supportsSteer;
 		entry.supportsResume = params.supportsResume;
 		entry.hookFile = params.hookFile;
-		entry.inFlightTools.clear();
-		entry.inFlightAnonymousCount = 0;
-		entry.toolWave = 0;
-		entry.sawResultInCurrentWave = false;
+		resetToolFlightState(entry);
 		entry.armedTrigger = undefined;
 		entry.pendingHook = undefined;
 		entry.pendingCheckpoint = undefined;
@@ -308,10 +234,7 @@ export class PushLedgerController {
 		if (!entry) return;
 		entry.inTurn = true;
 		entry.inOutputSchemaTurn = Boolean(opts.hasOutputSchema);
-		entry.inFlightTools.clear();
-		entry.inFlightAnonymousCount = 0;
-		entry.toolWave = 0;
-		entry.sawResultInCurrentWave = false;
+		resetToolFlightState(entry);
 		entry.armedTrigger = undefined;
 		entry.pendingCheckpoint = undefined;
 		entry.lastBoardTouchAtMs = this.nowFn();
@@ -324,15 +247,12 @@ export class PushLedgerController {
 		// Check if Claude's last tool call consumed an armed hook drop-file right before turn exit.
 		this.reconcileClaudeHookAck(entry);
 		if (entry.pendingHook) {
-			this.cleanupHookFiles(entry);
+			cleanupClaudeHookFiles(entry.hookFile);
 			entry.pendingHook = undefined;
 		}
 		entry.inTurn = false;
 		entry.inOutputSchemaTurn = false;
-		entry.inFlightTools.clear();
-		entry.inFlightAnonymousCount = 0;
-		entry.toolWave = 0;
-		entry.sawResultInCurrentWave = false;
+		resetToolFlightState(entry);
 		entry.armedTrigger = undefined;
 		entry.pendingCheckpoint = undefined;
 	}
@@ -341,7 +261,7 @@ export class PushLedgerController {
 		const entry = this.agents.get(agentId);
 		if (!entry) return;
 		this.reconcileClaudeHookAck(entry);
-		this.cleanupHookFiles(entry);
+		cleanupClaudeHookFiles(entry.hookFile);
 		this.agents.delete(agentId);
 	}
 
@@ -372,7 +292,7 @@ export class PushLedgerController {
 			// now so this MCP tool's own PostToolUse hook doesn't double-deliver the exact same posts.
 			this.reconcileClaudeHookAck(entry);
 			if (entry.pendingHook) {
-				this.cleanupHookFiles(entry);
+				cleanupClaudeHookFiles(entry.hookFile);
 				entry.pendingHook = undefined;
 			}
 			if (isBoardToolName(toolName)) {
@@ -436,10 +356,7 @@ export class PushLedgerController {
 		const entry = this.agents.get(agentId);
 		if (!entry) return;
 		entry.pendingCheckpoint = undefined;
-		entry.inFlightTools.clear();
-		entry.inFlightAnonymousCount = 0;
-		entry.toolWave = 0;
-		entry.sawResultInCurrentWave = false;
+		resetToolFlightState(entry);
 		if (opts.disableForAgent) {
 			entry.checkpointDisabled = true;
 		}
@@ -454,10 +371,7 @@ export class PushLedgerController {
 		const pending = entry?.pendingCheckpoint;
 		if (!entry || !pending) return undefined;
 		entry.pendingCheckpoint = undefined;
-		entry.inFlightTools.clear();
-		entry.inFlightAnonymousCount = 0;
-		entry.toolWave = 0;
-		entry.sawResultInCurrentWave = false;
+		resetToolFlightState(entry);
 		const now = this.nowFn();
 		this.ledger.commitDelivered(agentId, pending.delta, { countAsLivePush: true, now });
 		entry.consecutiveLocalTools = 0;
@@ -495,40 +409,15 @@ export class PushLedgerController {
 		clearInterval(this.timer);
 		this.unsubBus();
 		for (const entry of this.agents.values()) {
-			this.cleanupHookFiles(entry);
+			cleanupClaudeHookFiles(entry.hookFile);
 		}
 		this.agents.clear();
-	}
-
-	private inFlightCount(entry: TrackedPushAgent): number {
-		return entry.inFlightTools.size + entry.inFlightAnonymousCount;
 	}
 
 	private onDriverToolCall(agentId: string, data: Record<string, unknown>): void {
 		const entry = this.agents.get(agentId);
 		if (!entry) return;
-		const tool = typeof data.tool === "string" ? data.tool : "";
-		const callId = typeof data.callId === "string" && data.callId ? data.callId : undefined;
-		const isMcp = data.isMcp === true;
-
-		// Strict allowlist cleanup: once the model receives a tool_result and enters a new wave,
-		// prune ONLY unmatched fast read-only local tools (read_file, grep, glob, ...) from earlier waves.
-		// Shell commands, subagents, web fetches, MCP tools, and edits are NEVER pruned early.
-		if (entry.sawResultInCurrentWave) {
-			entry.toolWave += 1;
-			entry.sawResultInCurrentWave = false;
-			for (const [oldId, meta] of [...entry.inFlightTools.entries()]) {
-				if (meta.canPrune && meta.wave < entry.toolWave) {
-					entry.inFlightTools.delete(oldId);
-				}
-			}
-		}
-
-		if (callId) {
-			entry.inFlightTools.set(callId, { canPrune: !isMcp && isQuickEphemeralReadTool(tool), wave: entry.toolWave });
-		} else {
-			entry.inFlightAnonymousCount += 1;
-		}
+		const { tool, isMcp } = recordToolCallFlight(entry, data);
 
 		if (isBoardToolName(tool)) {
 			entry.consecutiveLocalTools = 0;
@@ -542,13 +431,7 @@ export class PushLedgerController {
 	private onDriverToolResult(agentId: string, data: Record<string, unknown>): void {
 		const entry = this.agents.get(agentId);
 		if (!entry) return;
-		const callId = typeof data.callId === "string" && data.callId ? data.callId : undefined;
-		if (callId) {
-			entry.inFlightTools.delete(callId);
-		} else if (entry.inFlightAnonymousCount > 0) {
-			entry.inFlightAnonymousCount -= 1;
-		}
-		entry.sawResultInCurrentWave = true;
+		recordToolResultFlight(entry, data);
 
 		// Confirm Claude PostToolUse hook consumption as soon as the tool result arrives.
 		this.reconcileClaudeHookAck(entry);
@@ -625,10 +508,7 @@ export class PushLedgerController {
 				return;
 			}
 			const deliveryId = newId("ldgr");
-			try {
-				const tmpPath = `${entry.hookFile}.tmp.${process.pid}.${now}`;
-				writeFileSync(tmpPath, JSON.stringify({ deliveryId, text: delta.text }), "utf8");
-				renameSync(tmpPath, entry.hookFile);
+			if (writeClaudeHookDropFile(entry.hookFile, deliveryId, delta.text, now)) {
 				entry.pendingHook = {
 					deliveryId,
 					delta,
@@ -636,25 +516,14 @@ export class PushLedgerController {
 					localToolStreak: entry.consecutiveLocalTools,
 				};
 				entry.armedTrigger = undefined;
-			} catch {
-				// Best-effort atomic drop-file write; never disrupt worker execution.
 			}
 			return;
 		}
 
-		// Path 2c: Safe post-tool_result ACP checkpoint-resume (`agy-acp`, `grok-acp` only —
-		// never call `interrupt()` on subprocess CLI drivers like `codex-exec`/`gemini-cli`/`grok-cli`
-		// whose `interrupt()` kills the child process instead of yielding).
-		if (
-			this.allowCheckpointResume &&
-			!entry.checkpointDisabled &&
-			CHECKPOINT_RESUME_DRIVERS.has(entry.driverKind) &&
-			entry.supportsResume &&
-			entry.handle.interrupt &&
-			entry.handle.session.sessionId
-		) {
+		// Path 2c: Safe post-tool_result ACP checkpoint-resume (`agy-acp`, `grok-acp` only).
+		if (canUseCheckpointResume(entry, this.allowCheckpointResume)) {
 			// Never interrupt mid-command! Arm until `inFlightToolCount === 0` after the tool finishes.
-			if (this.inFlightCount(entry) > 0) {
+			if (inFlightToolCount(entry) > 0) {
 				entry.armedTrigger = trigger;
 				return;
 			}
@@ -672,7 +541,7 @@ export class PushLedgerController {
 				localToolStreak: entry.consecutiveLocalTools,
 			};
 			entry.armedTrigger = undefined;
-			void entry.handle.interrupt().catch(() => {
+			void entry.handle.interrupt!().catch(() => {
 				this.cancelPendingCheckpoint(entry.agentId, { disableForAgent: true });
 			});
 		}
@@ -681,15 +550,7 @@ export class PushLedgerController {
 	private reconcileClaudeHookAck(entry: TrackedPushAgent): void {
 		const pending = entry.pendingHook;
 		if (!pending || !entry.hookFile) return;
-		const ackPath = `${entry.hookFile}.ack`;
-		if (!existsSync(ackPath)) return;
-		try {
-			const ackId = readFileSync(ackPath, "utf8").trim();
-			if (ackId !== pending.deliveryId) return;
-			safeUnlink(ackPath);
-		} catch {
-			return;
-		}
+		if (!consumeClaudeHookAck(entry.hookFile, pending.deliveryId)) return;
 		entry.pendingHook = undefined;
 		const now = this.nowFn();
 		this.ledger.commitDelivered(entry.agentId, pending.delta, { countAsLivePush: true, now });
@@ -703,12 +564,6 @@ export class PushLedgerController {
 			localToolStreak: pending.localToolStreak,
 			bytes: pending.delta.bytes,
 		});
-	}
-
-	private cleanupHookFiles(entry: TrackedPushAgent): void {
-		if (!entry.hookFile) return;
-		safeUnlink(entry.hookFile);
-		safeUnlink(`${entry.hookFile}.ack`);
 	}
 
 	private emitDeliveryEvents(

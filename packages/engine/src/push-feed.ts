@@ -1,6 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import {
 	type BoardPost,
 	type BoardPushPolicy,
@@ -10,7 +8,6 @@ import {
 	type EventBus,
 	type FeedInterruptDelivery,
 	getScoreAnswer,
-	isPathBlocked,
 	newId,
 	type Store,
 	type ToolResult,
@@ -25,7 +22,23 @@ import {
 	scorePostHeuristicFallback,
 	tokenizeBoardText,
 } from "@one-piece/module-reddit";
-import { isBoardToolName, isQuickEphemeralReadTool } from "./push-ledger.ts";
+import {
+	type BoardPushController,
+	canUseCheckpointResume,
+	cleanupClaudeHookFiles,
+	consumeClaudeHookAck,
+	createToolFlightState,
+	inFlightToolCount,
+	isBoardToolName,
+	recordToolCallFlight,
+	recordToolResultFlight,
+	resetToolFlightState,
+	resolveClaudeHookFilePath,
+	type ToolFlightState,
+	writeClaudeHookDropFile,
+} from "./push-transport.ts";
+
+export type { BoardPushController };
 
 const DEFAULT_MIN_GAP_MS = 60_000;
 const DEFAULT_URGENT_MIN_GAP_MS = 15_000;
@@ -45,8 +58,6 @@ const DEFAULT_MAX_PENDING_JEV_CALLS = 16;
 const DEFAULT_MAX_QUEUE_WAIT_MS = 15_000;
 const DEFAULT_MAX_SEED_POSTS = 20;
 const MAX_RECENT_FILES = 10;
-
-const CHECKPOINT_RESUME_DRIVERS: ReadonlySet<DriverKind> = new Set<DriverKind>(["agy-acp", "grok-acp"]);
 
 const JEV_RELEVANCE_RUBRIC: readonly string[] = [
 	"0: Irrelevant to this agent's files, interfaces, or sub-goal (do not add to feed).",
@@ -70,7 +81,7 @@ interface PendingFeedHook extends PendingFeedPayload {
 	readonly deliveryId: string;
 }
 
-interface TrackedFeedAgent {
+interface TrackedFeedAgent extends ToolFlightState {
 	readonly agentId: string;
 	handle: WorkerHandle;
 	driverKind: DriverKind;
@@ -82,10 +93,6 @@ interface TrackedFeedAgent {
 	ownedPaths: string[];
 	recentFiles: string[];
 	seededOnSpawn: boolean;
-	readonly inFlightTools: Map<string, { canPrune: boolean; wave: number }>;
-	inFlightAnonymousCount: number;
-	toolWave: number;
-	sawResultInCurrentWave: boolean;
 	consecutiveLocalTools: number;
 	lastBoardTouchAtMs: number;
 	inTurn: boolean;
@@ -94,38 +101,6 @@ interface TrackedFeedAgent {
 	pendingHook?: PendingFeedHook;
 	pendingCheckpoint?: PendingFeedPayload;
 	checkpointDisabled: boolean;
-}
-
-/** Shared lifecycle contract implemented by both Arm B (`PushLedgerController`) and Arm C (`PushFeedController`). */
-export interface BoardPushController {
-	resolveClaudeHookFile(agentId: string, deniedReadPaths?: readonly string[]): string;
-	registerAgent(params: {
-		agentId: string;
-		handle: WorkerHandle;
-		driverKind: DriverKind;
-		supportsSteer: boolean;
-		supportsResume: boolean;
-		hookFile?: string;
-		role?: string;
-		taskBrief?: string;
-		ownedPaths?: readonly string[];
-	}): void;
-	updateAgentDriver(params: {
-		agentId: string;
-		driverKind: DriverKind;
-		supportsSteer: boolean;
-		supportsResume: boolean;
-		hookFile?: string;
-	}): void;
-	onOuterTurnStart(agentId: string, opts?: { hasOutputSchema?: boolean; prompt?: string }): void;
-	onOuterTurnEnd(agentId: string): void;
-	unregisterAgent(agentId: string): void;
-	markSeen(agentId: string, postIds: readonly string[]): void;
-	appendMcpPiggyback(agentId: string, toolName: string, out: ToolResult): ToolResult;
-	hasPendingCheckpoint(agentId: string): boolean;
-	cancelPendingCheckpoint(agentId: string, opts?: { disableForAgent?: boolean }): void;
-	commitCheckpointYield(agentId: string): { readonly text: string } | undefined;
-	dispose(): void;
 }
 
 export interface PushFeedControllerOptions {
@@ -139,18 +114,6 @@ export interface PushFeedControllerOptions {
 	readonly resolveHandle?: (agentId: string) => string | undefined;
 	/** Optional clock override for deterministic unit tests. */
 	readonly now?: () => number;
-}
-
-function sanitizeFilename(raw: string): string {
-	return raw.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96) || "agent";
-}
-
-function safeUnlink(path: string): void {
-	try {
-		unlinkSync(path);
-	} catch {
-		// Ignore ENOENT / cleanup races.
-	}
 }
 
 function compactBrief(raw: string | undefined, maxChars = 220): string {
@@ -208,7 +171,39 @@ export function isSubstantiveTextChange(prevText: string | undefined, nextText: 
 	if (jaccardDistance < 0.08 && diffTokens <= 3 && Math.abs(bTokens.length - aTokens.length) <= 2) {
 		return false;
 	}
+	// Single alphabetic typo / inflection fix (e.g., "rules" -> "rule") in an otherwise unchanged post.
+	if (diffTokens === 2 && intersection >= 8 && Math.abs(bTokens.length - aTokens.length) <= 1) {
+		const removed = [...aSet].filter((t) => !bSet.has(t));
+		const added = [...bSet].filter((t) => !aSet.has(t));
+		if (removed.length === 1 && added.length === 1) {
+			const w1 = removed[0]!;
+			const w2 = added[0]!;
+			if (/^[a-z]{4,}$/.test(w1) && /^[a-z]{4,}$/.test(w2) && editDistanceLeq2(w1, w2)) {
+				return false;
+			}
+		}
+	}
 	return true;
+}
+
+function editDistanceLeq2(a: string, b: string): boolean {
+	if (Math.abs(a.length - b.length) > 2) return false;
+	const n = a.length;
+	const m = b.length;
+	let prev = Array.from({ length: m + 1 }, (_, j) => j);
+	for (let i = 1; i <= n; i++) {
+		const curr = [i];
+		let rowMin = i;
+		for (let j = 1; j <= m; j++) {
+			const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+			const val = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost);
+			curr.push(val);
+			if (val < rowMin) rowMin = val;
+		}
+		if (rowMin > 2) return false;
+		prev = curr;
+	}
+	return prev[m]! <= 2;
 }
 
 class AsyncSemaphore {
@@ -492,12 +487,11 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 	}
 
 	resolveClaudeHookFile(agentId: string, deniedReadPaths?: readonly string[]): string {
-		let dir = join(this.runDir, "ledger-hooks");
-		if (isPathBlocked(dir, deniedReadPaths)) {
-			dir = join(tmpdir(), "one-piece-ledger-hooks", sanitizeFilename(this.runId));
-		}
-		mkdirSync(dir, { recursive: true });
-		return join(dir, `${sanitizeFilename(agentId)}.json`);
+		return resolveClaudeHookFilePath(this.runDir, this.runId, agentId, {
+			subDir: "ledger-hooks",
+			tmpPrefix: "one-piece-ledger-hooks",
+			deniedReadPaths,
+		});
 	}
 
 	registerAgent(params: {
@@ -514,6 +508,7 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 		const now = this.nowFn();
 		const rec = this.store.get("agents", params.agentId);
 		this.agents.set(params.agentId, {
+			...createToolFlightState(),
 			agentId: params.agentId,
 			handle: params.handle,
 			driverKind: params.driverKind,
@@ -525,10 +520,6 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 			ownedPaths: [...(params.ownedPaths ?? [])],
 			recentFiles: [],
 			seededOnSpawn: false,
-			inFlightTools: new Map<string, { canPrune: boolean; wave: number }>(),
-			inFlightAnonymousCount: 0,
-			toolWave: 0,
-			sawResultInCurrentWave: false,
 			consecutiveLocalTools: 0,
 			lastBoardTouchAtMs: now,
 			inTurn: false,
@@ -546,15 +537,12 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 	}): void {
 		const entry = this.agents.get(params.agentId);
 		if (!entry) return;
-		this.cleanupHookFiles(entry);
+		cleanupClaudeHookFiles(entry.hookFile);
 		entry.driverKind = params.driverKind;
 		entry.supportsSteer = params.supportsSteer;
 		entry.supportsResume = params.supportsResume;
 		entry.hookFile = params.hookFile;
-		entry.inFlightTools.clear();
-		entry.inFlightAnonymousCount = 0;
-		entry.toolWave = 0;
-		entry.sawResultInCurrentWave = false;
+		resetToolFlightState(entry);
 		entry.armedTrigger = undefined;
 		entry.pendingHook = undefined;
 		entry.pendingCheckpoint = undefined;
@@ -575,10 +563,7 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 			const embeddedIds = extractMentionedPostIds(opts.prompt).filter((pid) => Boolean(this.store.get("posts", pid)));
 			if (embeddedIds.length) this.feed.markSeen(agentId, embeddedIds, this.nowFn());
 		}
-		entry.inFlightTools.clear();
-		entry.inFlightAnonymousCount = 0;
-		entry.toolWave = 0;
-		entry.sawResultInCurrentWave = false;
+		resetToolFlightState(entry);
 		entry.armedTrigger = undefined;
 		entry.pendingCheckpoint = undefined;
 		entry.lastBoardTouchAtMs = this.nowFn();
@@ -596,15 +581,12 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 		if (!entry) return;
 		this.reconcileClaudeHookAck(entry);
 		if (entry.pendingHook) {
-			this.cleanupHookFiles(entry);
+			cleanupClaudeHookFiles(entry.hookFile);
 			entry.pendingHook = undefined;
 		}
 		entry.inTurn = false;
 		entry.inOutputSchemaTurn = false;
-		entry.inFlightTools.clear();
-		entry.inFlightAnonymousCount = 0;
-		entry.toolWave = 0;
-		entry.sawResultInCurrentWave = false;
+		resetToolFlightState(entry);
 		entry.armedTrigger = undefined;
 		entry.pendingCheckpoint = undefined;
 	}
@@ -613,7 +595,7 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 		const entry = this.agents.get(agentId);
 		if (!entry) return;
 		this.reconcileClaudeHookAck(entry);
-		this.cleanupHookFiles(entry);
+		cleanupClaudeHookFiles(entry.hookFile);
 		this.agents.delete(agentId);
 	}
 
@@ -628,7 +610,7 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 		if (entry) {
 			this.reconcileClaudeHookAck(entry);
 			if (entry.pendingHook) {
-				this.cleanupHookFiles(entry);
+				cleanupClaudeHookFiles(entry.hookFile);
 				entry.pendingHook = undefined;
 			}
 			entry.consecutiveLocalTools = 0;
@@ -682,7 +664,7 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 		if (entry) {
 			this.reconcileClaudeHookAck(entry);
 			if (entry.pendingHook) {
-				this.cleanupHookFiles(entry);
+				cleanupClaudeHookFiles(entry.hookFile);
 				entry.pendingHook = undefined;
 			}
 			if (isBoardToolName(toolName)) {
@@ -739,10 +721,7 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 		const entry = this.agents.get(agentId);
 		if (!entry) return;
 		entry.pendingCheckpoint = undefined;
-		entry.inFlightTools.clear();
-		entry.inFlightAnonymousCount = 0;
-		entry.toolWave = 0;
-		entry.sawResultInCurrentWave = false;
+		resetToolFlightState(entry);
 		if (opts.disableForAgent) {
 			entry.checkpointDisabled = true;
 		}
@@ -753,10 +732,7 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 		const pending = entry?.pendingCheckpoint;
 		if (!entry || !pending) return undefined;
 		entry.pendingCheckpoint = undefined;
-		entry.inFlightTools.clear();
-		entry.inFlightAnonymousCount = 0;
-		entry.toolWave = 0;
-		entry.sawResultInCurrentWave = false;
+		resetToolFlightState(entry);
 
 		const now = this.nowFn();
 		if (pending.deliveryKind === "pop_push" && pending.postIds.length > 0) {
@@ -816,7 +792,7 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 		clearInterval(this.timer);
 		this.unsubBus();
 		for (const entry of this.agents.values()) {
-			this.cleanupHookFiles(entry);
+			cleanupClaudeHookFiles(entry.hookFile);
 		}
 		this.agents.clear();
 	}
@@ -901,6 +877,7 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 
 	private onPostEdited(post: BoardPost, opts: { actorAgentId: string; outdated: boolean }): void {
 		const editEventTs = this.nowFn();
+		const editEventSeq = this.feed.captureEventSeq();
 		if (opts.outdated) {
 			// 1. Silently drop from any agent's unread queue so agents who haven't read it never see stale info.
 			// 2. Route a retraction notice ONLY to active agents who ALREADY read/popped the debunked post.
@@ -913,7 +890,7 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 				}
 			}
 			if (!priorReaders.length) return;
-			this.trackAsync(this.routePostAsync(post, priorReaders, { updatedTag: "outdated", eventTs: editEventTs }));
+			this.trackAsync(this.routePostAsync(post, priorReaders, { updatedTag: "outdated", eventTs: editEventTs, eventSeq: editEventSeq }));
 			return;
 		}
 
@@ -935,13 +912,13 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 			candidates.push(this.buildProfile(entry));
 		}
 		if (!candidates.length) return;
-		this.trackAsync(this.routePostAsync(post, candidates, { updatedTag: "edited", eventTs: editEventTs }));
+		this.trackAsync(this.routePostAsync(post, candidates, { updatedTag: "edited", eventTs: editEventTs, eventSeq: editEventSeq }));
 	}
 
 	private async routePostAsync(
 		post: BoardPost,
 		candidates: readonly AgentInterestProfile[],
-		routeOpts: { updatedTag?: "edited" | "outdated"; eventTs?: number } = {},
+		routeOpts: { updatedTag?: "edited" | "outdated"; eventTs?: number; eventSeq?: number } = {},
 	): Promise<void> {
 		if (this.disposed) return;
 		const startedAt = Date.now();
@@ -1105,7 +1082,10 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 				...(updatedTag ? { updatedTag } : {}),
 			};
 			const added = updatedTag
-				? this.feed.requeueUpdated(profile.agentId, queueItem, { ifSeenBeforeMs: now })
+				? this.feed.requeueUpdated(profile.agentId, queueItem, {
+						ifSeenBeforeMs: now,
+						...(routeOpts.eventSeq !== undefined ? { ifSeenBeforeSeq: routeOpts.eventSeq } : {}),
+					})
 				: this.feed.enqueue(profile.agentId, queueItem);
 			if (added) {
 				enqueuedCount += 1;
@@ -1283,35 +1263,10 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 		}
 	}
 
-	private inFlightCount(entry: TrackedFeedAgent): number {
-		return entry.inFlightTools.size + entry.inFlightAnonymousCount;
-	}
-
 	private onDriverToolCall(agentId: string, data: Record<string, unknown>): void {
 		const entry = this.agents.get(agentId);
 		if (!entry) return;
-		const tool = typeof data.tool === "string" ? data.tool : "";
-		const callId = typeof data.callId === "string" && data.callId ? data.callId : undefined;
-		const isMcp = data.isMcp === true;
-
-		// Strict allowlist cleanup: once the model advances to a new wave after a tool_result,
-		// prune ONLY unmatched fast read-only local tools (read_file, grep, glob, ...) from earlier waves.
-		// Shell commands, subagents, web fetches, MCP tools, and edits are NEVER pruned early.
-		if (entry.sawResultInCurrentWave) {
-			entry.toolWave += 1;
-			entry.sawResultInCurrentWave = false;
-			for (const [oldId, meta] of [...entry.inFlightTools.entries()]) {
-				if (meta.canPrune && meta.wave < entry.toolWave) {
-					entry.inFlightTools.delete(oldId);
-				}
-			}
-		}
-
-		if (callId) {
-			entry.inFlightTools.set(callId, { canPrune: !isMcp && isQuickEphemeralReadTool(tool), wave: entry.toolWave });
-		} else {
-			entry.inFlightAnonymousCount += 1;
-		}
+		const { tool, isMcp } = recordToolCallFlight(entry, data);
 
 		// Keep agent's live file interest profile up-to-date from local tool arguments.
 		if (!isMcp && typeof data.argsPreview === "string") {
@@ -1338,10 +1293,7 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 	private onDriverToolResult(agentId: string, data: Record<string, unknown>): void {
 		const entry = this.agents.get(agentId);
 		if (!entry) return;
-		const callId = typeof data.callId === "string" && data.callId ? data.callId : undefined;
-		if (callId) entry.inFlightTools.delete(callId);
-		else if (entry.inFlightAnonymousCount > 0) entry.inFlightAnonymousCount -= 1;
-		entry.sawResultInCurrentWave = true;
+		recordToolResultFlight(entry, data);
 
 		this.reconcileClaudeHookAck(entry);
 
@@ -1475,28 +1427,16 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 				return;
 			}
 			const deliveryId = newId("feed");
-			try {
-				const tmpPath = `${entry.hookFile}.tmp.${process.pid}.${now}`;
-				writeFileSync(tmpPath, JSON.stringify({ deliveryId, text: payload.text }), "utf8");
-				renameSync(tmpPath, entry.hookFile);
+			if (writeClaudeHookDropFile(entry.hookFile, deliveryId, payload.text, now)) {
 				entry.pendingHook = { ...payload, deliveryId };
 				entry.armedTrigger = undefined;
-			} catch {
-				// Best-effort atomic drop-file write; never disrupt worker execution.
 			}
 			return;
 		}
 
 		// Path 2c: Safe post-tool_result ACP checkpoint-resume (`agy-acp`, `grok-acp` only)
-		if (
-			this.allowCheckpointResume &&
-			!entry.checkpointDisabled &&
-			CHECKPOINT_RESUME_DRIVERS.has(entry.driverKind) &&
-			entry.supportsResume &&
-			entry.handle.interrupt &&
-			entry.handle.session.sessionId
-		) {
-			if (this.inFlightCount(entry) > 0) {
+		if (canUseCheckpointResume(entry, this.allowCheckpointResume)) {
+			if (inFlightToolCount(entry) > 0) {
 				entry.armedTrigger = trigger;
 				return;
 			}
@@ -1507,7 +1447,7 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 			}
 			entry.pendingCheckpoint = payload;
 			entry.armedTrigger = undefined;
-			void entry.handle.interrupt().catch(() => {
+			void entry.handle.interrupt!().catch(() => {
 				this.cancelPendingCheckpoint(entry.agentId, { disableForAgent: true });
 			});
 		}
@@ -1516,15 +1456,7 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 	private reconcileClaudeHookAck(entry: TrackedFeedAgent): void {
 		const pending = entry.pendingHook;
 		if (!pending || !entry.hookFile) return;
-		const ackPath = `${entry.hookFile}.ack`;
-		if (!existsSync(ackPath)) return;
-		try {
-			const ackId = readFileSync(ackPath, "utf8").trim();
-			if (ackId !== pending.deliveryId) return;
-			safeUnlink(ackPath);
-		} catch {
-			return;
-		}
+		if (!consumeClaudeHookAck(entry.hookFile, pending.deliveryId)) return;
 		entry.pendingHook = undefined;
 		const now = this.nowFn();
 		if (pending.deliveryKind === "pop_push" && pending.postIds.length > 0) {
@@ -1538,12 +1470,6 @@ export class PushFeedController implements BoardPushController, FeedToolProvider
 		entry.lastBoardTouchAtMs = now;
 		entry.armedTrigger = undefined;
 		this.emitNotificationEvents(entry.agentId, pending, "claude_hook");
-	}
-
-	private cleanupHookFiles(entry: TrackedFeedAgent): void {
-		if (!entry.hookFile) return;
-		safeUnlink(entry.hookFile);
-		safeUnlink(`${entry.hookFile}.ack`);
 	}
 
 	private emitNotificationEvents(

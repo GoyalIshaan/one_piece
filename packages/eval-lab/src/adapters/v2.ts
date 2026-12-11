@@ -9,7 +9,7 @@ import {
 	type QuotaPoolRouter,
 	type ReasoningEffort,
 } from "@one-piece/core";
-import { createDriver, DriverQuotaRouter } from "@one-piece/drivers";
+import { createCliDriverRouter, createDriver, DriverQuotaRouter } from "@one-piece/drivers";
 import { createTopology, SwarmOS, TOPOLOGY_NAMES } from "@one-piece/engine";
 import { SqliteStore } from "@one-piece/store";
 import type {
@@ -475,94 +475,5 @@ export function createCliV2Router(
 	driverSpecs: readonly string[],
 	opts: { concurrencyMode?: "physics" | "fixed" } = {},
 ): DriverQuotaRouter {
-	const configs: DriverConfig[] = driverSpecs.map((raw) => {
-		const trimmed = raw.trim();
-		const atIdx = trimmed.lastIndexOf("@");
-		const withoutEffort = atIdx > 0 ? trimmed.slice(0, atIdx) : trimmed;
-		const effortRaw = atIdx > 0 ? (trimmed.slice(atIdx + 1).trim().toLowerCase() as ReasoningEffort) : undefined;
-		const colonIdx = withoutEffort.indexOf(":");
-		const id = (colonIdx > 0 ? withoutEffort.slice(0, colonIdx) : withoutEffort).toLowerCase();
-		const model = colonIdx > 0 ? withoutEffort.slice(colonIdx + 1).trim() || undefined : undefined;
-		const modelOpt = {
-			...(model ? { model } : {}),
-			...(effortRaw ? { effort: effortRaw } : {}),
-		};
-		switch (id) {
-			case "codex":
-			case "codex-app-server":
-				return { id: "codex", kind: "codex-app-server", maxConcurrent: 2, subscriptionMode: true, ...modelOpt };
-			case "codex-exec":
-				return { id: "codex-exec", kind: "codex-exec", maxConcurrent: 2, subscriptionMode: true, ...modelOpt };
-			case "claude-cli":
-				return {
-					id: "claude-cli",
-					kind: "claude-cli",
-					...(model ? {} : { model: "sonnet" }),
-					maxConcurrent: 2,
-					subscriptionMode: true,
-					...modelOpt,
-				};
-			case "gemini":
-				return {
-					id: "gemini",
-					kind: "agy-acp",
-					...(model ? {} : { model: "gemini-4-neon-medium", modelPrefix: "gemini-4-neon", orchestratorModel: "gemini-4-neon-low" }),
-					maxConcurrent: 2,
-					subscriptionMode: true,
-					...modelOpt,
-				};
-			case "agy":
-			case "agy-acp":
-				return {
-					id: "agy",
-					kind: "agy-acp",
-					...(model ? {} : { model: "gemini-4-neon-medium", modelPrefix: "gemini-4-neon", orchestratorModel: "gemini-4-neon-low" }),
-					maxConcurrent: 2,
-					subscriptionMode: true,
-					...modelOpt,
-				};
-			case "claude":
-				return {
-					id: "claude",
-					kind: "agy-acp",
-					...(model ? {} : { model: "claude-sonnet-5-5-medium", modelPrefix: "claude-sonnet-5-5", orchestratorModel: "claude-sonnet-5-5-low" }),
-					maxConcurrent: 2,
-					subscriptionMode: true,
-					...modelOpt,
-				};
-			case "gemini-acp":
-				return {
-					id: "gemini-acp",
-					kind: "gemini-acp",
-					...(model ? {} : { orchestratorModel: "gemini-3.5-flash" }),
-					maxConcurrent: 2,
-					subscriptionMode: true,
-					...modelOpt,
-				};
-			case "gemini-cli":
-			case "gemini-legacy":
-				return {
-					id: "gemini-cli",
-					kind: "gemini-cli",
-					...(model ? {} : { orchestratorModel: "gemini-3.5-flash" }),
-					maxConcurrent: 2,
-					subscriptionMode: true,
-					...modelOpt,
-				};
-			case "grok":
-			case "grok-acp":
-				return { id: "grok", kind: "grok-acp", maxConcurrent: 2, subscriptionMode: true, ...modelOpt };
-			case "grok-cli":
-				return { id: "grok-cli", kind: "grok-cli", maxConcurrent: 2, subscriptionMode: true, ...modelOpt };
-			default:
-				throw new Error(`Unknown CLI driver "${raw}". Supported: codex, codex-exec, claude-cli, claude, gemini, gemini-acp, gemini-cli, agy, grok, grok-acp, grok-cli`);
-		}
-	});
-	const entries = configs.map((config) => ({ driver: createDriver(config), config }));
-	const ids = configs.map((c) => c.id);
-	return new DriverQuotaRouter({
-		drivers: entries,
-		roles: { default: ids, worker: ids, planner: ids, reviewer: ids, refinery: ids },
-		concurrencyMode: opts.concurrencyMode ?? "fixed",
-	});
+	return createCliDriverRouter(driverSpecs, opts);
 }

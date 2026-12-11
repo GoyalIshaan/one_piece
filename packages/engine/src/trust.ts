@@ -20,7 +20,7 @@ import {
 	createStoreTraceNavBackend,
 	createTraceNavTools,
 } from "./trace-nav-tools.ts";
-import { captureFrozenSnapshot, runExecutableCheck } from "./verification.ts";
+import { captureFrozenSnapshotAsync, runExecutableCheck } from "./verification.ts";
 
 export interface TrustLayerOptions {
 	runId: string;
@@ -82,7 +82,7 @@ export class TrustLayer implements TrustService {
 
 		let snapshotState: { artifactSha256: string; snapshotDir: string } | { snapshotNote: string };
 		try {
-			const sha = captureFrozenSnapshot(input.workspace, snapshotDir);
+			const sha = await captureFrozenSnapshotAsync(input.workspace, snapshotDir);
 			snapshotState = { artifactSha256: sha, snapshotDir };
 		} catch (error) {
 			snapshotState = { snapshotNote: error instanceof Error ? error.message : String(error) };

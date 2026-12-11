@@ -13,6 +13,11 @@ import {
 	type WorkerSpawnSpec,
 	type WorkerTurnResult,
 } from "@one-piece/core";
+import {
+	buildAcpMcpServers,
+	createAcpJsonRpcTransport,
+	normalizeAcpUsage,
+} from "./acp-transport.ts";
 import { buildCliEnv, classifyQuotaError, probeCliBinary } from "./classify.ts";
 import { bindTurnCancellation, killProcessTreeNow } from "./supervisor.ts";
 
@@ -261,18 +266,6 @@ export class GeminiCliDriver implements WorkerDriver {
 			detached: true,
 		});
 
-		let nextId = 1;
-		const pending = new Map<number, { resolve: (val: any) => void; reject: (err: Error) => void }>();
-		let transportError: Error | undefined;
-		const failTransport = (error: Error): void => {
-			if (transportError) return;
-			transportError = error;
-			for (const waiter of pending.values()) waiter.reject(error);
-			pending.clear();
-		};
-		child.stdin?.on("error", failTransport);
-		child.once("error", failTransport);
-		let stderr = "";
 		let acpSessionId: string | undefined = spec.resumeSessionId;
 		type GeminiAcpState =
 			| { readonly kind: "idle" }
@@ -283,45 +276,7 @@ export class GeminiCliDriver implements WorkerDriver {
 			if (sessionState.kind !== "closed") sessionState = { kind: "idle" };
 		};
 
-		const writeMessage = (message: object): void => {
-			if (transportError) return;
-			if (!child.stdin?.writable || child.killed) {
-				failTransport(new Error("gemini --acp stdin closed"));
-				return;
-			}
-			child.stdin.write(`${JSON.stringify(message)}\n`, (error) => {
-				if (error) failTransport(error);
-			});
-		};
-
-		const sendRpc = (method: string, params: Record<string, unknown>): Promise<any> =>
-			new Promise((resolve, reject) => {
-				if (transportError) return reject(transportError);
-				const id = nextId++;
-				pending.set(id, { resolve, reject });
-				writeMessage({ jsonrpc: "2.0", id, method, params });
-			});
-
-		const rl = createInterface({ input: child.stdout!, crlfDelay: Infinity });
-		rl.on("line", (line) => {
-			const trimmed = line.trim();
-			if (!trimmed) return;
-			let msg: any;
-			try {
-				msg = JSON.parse(trimmed);
-			} catch {
-				stderr += `${trimmed}\n`;
-				return;
-			}
-			if (msg.id !== undefined && msg.method === undefined) {
-				const waiter = pending.get(Number(msg.id));
-				if (waiter) {
-					pending.delete(Number(msg.id));
-					if (msg.error) waiter.reject(new Error(msg.error.message ?? JSON.stringify(msg.error)));
-					else waiter.resolve(msg.result);
-				}
-				return;
-			}
+		const transport = createAcpJsonRpcTransport(child, "gemini --acp", (msg, { writeMessage }) => {
 			if (msg.id !== undefined && msg.method === "session/request_permission") {
 				const allowOpt = (msg.params?.options ?? []).find((o: any) => o.kind === "allow_once" || o.kind === "allow_always");
 				const outcome = spec.readOnly ? { outcome: "cancelled" } : { outcome: "selected", optionId: allowOpt?.optionId ?? "allow" };
@@ -343,19 +298,12 @@ export class GeminiCliDriver implements WorkerDriver {
 				}
 			}
 		});
-		child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
-			stderr += chunk;
-		});
-		child.on("close", (code) => {
-			failTransport(new Error(stderr.trim() || `gemini --acp exited ${code ?? "null"}`));
-		});
+		const { sendRpc } = transport;
 
 		let resolvedModel: string | undefined = model;
 		try {
 			await sendRpc("initialize", { protocolVersion: 1, clientCapabilities: {} });
-			const mcpServers = spec.mcp
-				? [{ name: spec.mcp.serverName, type: "http", url: spec.mcp.url, headers: [{ name: "Authorization", value: `Bearer ${spec.mcp.token}` }] }]
-				: [];
+			const mcpServers = buildAcpMcpServers(spec.mcp);
 			const created = await sendRpc("session/new", { cwd: spec.workspace, mcpServers });
 			acpSessionId = String(created?.sessionId ?? acpSessionId ?? "");
 			if (model && acpSessionId) {
@@ -370,8 +318,7 @@ export class GeminiCliDriver implements WorkerDriver {
 			}
 			if (acpSessionId) spec.onActivity?.({ type: "session", sessionId: acpSessionId, model: resolvedModel });
 		} catch (error) {
-			rl.close();
-			killProcessTreeNow(child);
+			transport.close("gemini --acp init failed");
 			throw error;
 		}
 
@@ -415,18 +362,7 @@ export class GeminiCliDriver implements WorkerDriver {
 					const rawUsage = res?.usage;
 					const durationMs = Date.now() - startedAt;
 					const usage: WorkerTurnResult["usage"] = rawUsage
-						? {
-							inputTokens: Number(rawUsage.inputTokens ?? rawUsage.input_tokens ?? 0) || undefined,
-							cachedTokens: Number(rawUsage.cachedReadTokens ?? rawUsage.cache_read_input_tokens ?? 0) || undefined,
-							cacheWriteTokens: Number(rawUsage.cachedWriteTokens ?? rawUsage.cache_creation_input_tokens ?? 0) || undefined,
-							outputTokens: Number(rawUsage.outputTokens ?? rawUsage.output_tokens ?? 0) || undefined,
-							reasoningTokens: Number(rawUsage.thoughtTokens ?? rawUsage.reasoningTokens ?? 0) || undefined,
-							totalTokens: Number(rawUsage.totalTokens ?? rawUsage.total_tokens ?? 0) || (turn.streamedTotalTokens || undefined),
-							cacheReadReported: rawUsage.cachedReadTokens !== undefined || rawUsage.cache_read_input_tokens !== undefined,
-							cacheWriteReported: rawUsage.cachedWriteTokens !== undefined || rawUsage.cache_creation_input_tokens !== undefined,
-							reasoningReported: rawUsage.thoughtTokens !== undefined || rawUsage.reasoningTokens !== undefined,
-							durationMs,
-						}
+						? normalizeAcpUsage(rawUsage, durationMs, turn.streamedTotalTokens)
 						: fallbackUsage(durationMs);
 					return {
 						status: opts.signal?.aborted || cancel.wasCancelled() ? "interrupted" : "completed",
@@ -436,7 +372,7 @@ export class GeminiCliDriver implements WorkerDriver {
 						usage,
 					};
 				} catch (error) {
-					const raw = `${error instanceof Error ? error.message : String(error)}\n${stderr}`.trim();
+					const raw = `${error instanceof Error ? error.message : String(error)}\n${transport.getStderr()}`.trim();
 					const quota = classifyQuotaError(raw);
 					const usage = fallbackUsage(Date.now() - startedAt);
 					if (opts.signal?.aborted || cancel.wasCancelled()) {
@@ -458,9 +394,7 @@ export class GeminiCliDriver implements WorkerDriver {
 			},
 			async close(): Promise<void> {
 				sessionState = { kind: "closed" };
-				failTransport(new Error("gemini --acp session closed"));
-				rl.close();
-				killProcessTreeNow(child);
+				transport.close("gemini --acp session closed");
 			},
 		};
 	}

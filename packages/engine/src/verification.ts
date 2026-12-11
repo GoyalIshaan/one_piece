@@ -1,6 +1,7 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
+	closeSync,
 	constants,
 	copyFileSync,
 	existsSync,
@@ -14,10 +15,12 @@ import {
 	rmSync,
 	symlinkSync,
 	writeFileSync,
-	closeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import type { EventBus, Finding, FindingSubmission, FindingVerifier, VerificationReceipt } from "@one-piece/core";
 
 const IGNORED_DIRS = new Set([
@@ -176,14 +179,77 @@ function measureTreeScale(workspace: string, maxEntries: number, maxBytes: numbe
  *   uses a fast sparse git-delta snapshot (changed/untracked files + top-level symlinks + `.onepiece-eval.patch`)
  *   instead of failing or copying thousands of untouched repository files.
  */
-export function captureFrozenSnapshot(workspace: string, destination: string): string {
-	const absWorkspace = resolve(workspace);
+type GitWorkspaceDelta = {
+	baseSha: string;
+	headSha: string;
+	changedFiles: string[];
+	patch: string;
+};
+
+async function extractGitWorkspaceDeltaAsync(workspace: string): Promise<GitWorkspaceDelta | undefined> {
+	const abs = resolve(workspace);
+	if (!existsSync(join(abs, ".git"))) return undefined;
+	const tmpIndex = join(tmpdir(), `op-snap-idx-${process.pid}-${randomBytes(6).toString("hex")}`);
+	const env = { ...process.env, GIT_INDEX_FILE: tmpIndex };
+	try {
+		const { stdout: baseOut } = await execFileAsync("git", ["rev-list", "--max-parents=0", "HEAD"], {
+			cwd: abs,
+			encoding: "utf8",
+			timeout: 10_000,
+		});
+		const baseSha = baseOut.trim().split("\n")[0];
+		if (!baseSha) return undefined;
+		const { stdout: headOut } = await execFileAsync("git", ["rev-parse", "HEAD"], {
+			cwd: abs,
+			encoding: "utf8",
+			timeout: 5_000,
+		});
+		const headSha = headOut.trim();
+
+		await execFileAsync("git", ["read-tree", "HEAD"], { cwd: abs, env, timeout: 15_000 });
+		await execFileAsync("git", ["add", "-A", "--", "."], { cwd: abs, env, timeout: 30_000 });
+
+		const { stdout: changedRaw } = await execFileAsync(
+			"git",
+			["diff", "--cached", "--name-only", baseSha, "--", ".", ...PATCH_EXCLUDE_SPECS],
+			{ cwd: abs, env, encoding: "utf8", timeout: 15_000, maxBuffer: 16 * 1024 * 1024 },
+		);
+		const changedFiles = changedRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+
+		let patch = "";
+		try {
+			const res = await execFileAsync(
+				"git",
+				["diff", "--cached", "--binary", baseSha, "--", ".", ...PATCH_EXCLUDE_SPECS],
+				{ cwd: abs, env, encoding: "utf8", timeout: 20_000, maxBuffer: MAX_STORED_PATCH_BYTES },
+			);
+			patch = res.stdout;
+		} catch {
+			try {
+				const res = await execFileAsync(
+					"git",
+					["diff", "--cached", baseSha, "--", ".", ...PATCH_EXCLUDE_SPECS],
+					{ cwd: abs, env, encoding: "utf8", timeout: 20_000, maxBuffer: MAX_STORED_PATCH_BYTES },
+				);
+				patch = res.stdout;
+			} catch {
+				patch = "";
+			}
+		}
+		return { baseSha, headSha, changedFiles, patch };
+	} catch {
+		return undefined;
+	} finally {
+		rmSync(tmpIndex, { force: true });
+	}
+}
+
+function finalizeFrozenSnapshot(absWorkspace: string, destination: string, gitDelta: GitWorkspaceDelta | undefined): string {
 	const hash = createHash("sha256");
 
 	try {
 		if (!lstatSync(absWorkspace).isDirectory()) throw new Error("Workspace is not a directory");
 
-		const gitDelta = extractGitWorkspaceDelta(absWorkspace);
 		const scale = measureTreeScale(absWorkspace, FULL_SNAPSHOT_MAX_ENTRIES, FULL_SNAPSHOT_MAX_BYTES);
 
 		if (gitDelta && scale.exceeds) {
@@ -285,6 +351,19 @@ export function captureFrozenSnapshot(workspace: string, destination: string): s
 		rmSync(destination, { recursive: true, force: true });
 		throw error;
 	}
+}
+
+export function captureFrozenSnapshot(workspace: string, destination: string): string {
+	const absWorkspace = resolve(workspace);
+	const gitDelta = extractGitWorkspaceDelta(absWorkspace);
+	return finalizeFrozenSnapshot(absWorkspace, destination, gitDelta);
+}
+
+/** Non-blocking variant for live multi-agent runs (avoids stalling the event loop on git diff/add). */
+export async function captureFrozenSnapshotAsync(workspace: string, destination: string): Promise<string> {
+	const absWorkspace = resolve(workspace);
+	const gitDelta = await extractGitWorkspaceDeltaAsync(absWorkspace);
+	return finalizeFrozenSnapshot(absWorkspace, destination, gitDelta);
 }
 
 export async function runExecutableCheck(opts: {

@@ -10,5 +10,13 @@ vendor/pi/packages/ai/src/providers/data/
 *.tsbuildinfo
 .claude/launch.json
 
+# Python caches & generated media
+__pycache__/
+*.pyc
+*.pyo
+.mypy_cache/
+.ruff_cache/
+media/
+
 # Private local notes (never committed)
 notes/
