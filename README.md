@@ -96,4 +96,4 @@ Run an Arm C (`jev-feed`) wave via `tools/swarm-base-campaign.mjs`:
 node tools/swarm-base-campaign.mjs --wave audit --board-push-mode jev-feed --dms-schedule none
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/STATE-MACHINES.md](docs/STATE-MACHINES.md), and [docs/SWARM-BOARD-COMMUNICATION-EXPERIMENTS-2026-12-09.md](docs/SWARM-BOARD-COMMUNICATION-EXPERIMENTS-2026-12-09.md) for architecture and empirical findings.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/STATE-MACHINES.md](docs/STATE-MACHINES.md) for architecture and runtime state machines.

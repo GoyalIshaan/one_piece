@@ -1,6 +1,6 @@
 {
 	"name": "@one-piece/eval-lab",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"private": true,
 	"type": "module",
 	"license": "MIT",
@@ -8,9 +8,9 @@
 		".": "./src/index.ts"
 	},
 	"dependencies": {
-		"@one-piece/core": "0.1.0",
-		"@one-piece/drivers": "0.1.0",
-		"@one-piece/engine": "0.1.0",
-		"@one-piece/store": "0.1.0"
+		"@one-piece/core": "0.2.0",
+		"@one-piece/drivers": "0.2.0",
+		"@one-piece/engine": "0.2.0",
+		"@one-piece/store": "0.2.0"
 	}
 }

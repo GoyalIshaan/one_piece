@@ -1,7 +1,5 @@
 # one_piece Architecture (v4)
 
-> Historical v1 design notes are archived in [`docs/archive/CONTEXT-v1-research-notes.md`](archive/CONTEXT-v1-research-notes.md).
-
 ## 1. Layered Overview
 
 ```

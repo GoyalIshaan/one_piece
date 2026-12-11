@@ -10,7 +10,7 @@
 	"dependencies": {
 		"@one-piece/core": "0.2.0",
 		"@one-piece/store": "0.2.0",
-		"@one-piece/router": "0.1.0",
+		"@one-piece/router": "0.2.0",
 		"@one-piece/drivers": "0.2.0",
 		"@one-piece/mcp-bus": "0.2.0",
 		"@one-piece/engine": "0.2.0",
