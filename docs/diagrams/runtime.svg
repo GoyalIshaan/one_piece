@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="502" viewBox="0 0 960 502" role="img">
+<title>One Piece runtime dependencies</title>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#536c81"/></marker><marker id="back" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10 0L0 5L10 10Z" fill="#536c81"/></marker></defs>
+<rect width="100%" height="100%" fill="#f6f9fc"/>
+<rect x="24" y="24" width="274" height="80" rx="12" fill="#ffffff" stroke="#235b99" stroke-width="1.5"/>
+<text x="161" y="57" text-anchor="middle" fill="#235b99" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="21">CLI or Eval Lab</text>
+<text x="161" y="84" text-anchor="middle" fill="#455b70" font-family="Arial, Helvetica, sans-serif" font-weight="400" font-size="17">Constructs the run</text>
+<rect x="343" y="24" width="274" height="80" rx="12" fill="#ffffff" stroke="#235b99" stroke-width="1.5"/>
+<text x="480" y="57" text-anchor="middle" fill="#235b99" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="21">Topology plugin</text>
+<text x="480" y="84" text-anchor="middle" fill="#455b70" font-family="Arial, Helvetica, sans-serif" font-weight="400" font-size="17">Chooses how to delegate</text>
+<rect x="662" y="24" width="274" height="80" rx="12" fill="#ffffff" stroke="#235b99" stroke-width="1.5"/>
+<text x="799" y="57" text-anchor="middle" fill="#235b99" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="21">Dashboard</text>
+<text x="799" y="84" text-anchor="middle" fill="#455b70" font-family="Arial, Helvetica, sans-serif" font-weight="400" font-size="17">Reads state, queues controls</text>
+<rect x="24" y="166" width="593" height="88" rx="12" fill="#142c40" stroke="#142c40" stroke-width="1.5"/>
+<text x="320" y="202" text-anchor="middle" fill="white" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="25">SwarmOS</text>
+<text x="320" y="231" text-anchor="middle" fill="#d5edf5" font-family="Arial, Helvetica, sans-serif" font-weight="400" font-size="18">Runs the topology and manages worker lifecycles</text>
+<rect x="662" y="170" width="274" height="80" rx="12" fill="#e4f6f1" stroke="#096a63" stroke-width="1.5"/>
+<text x="799" y="203" text-anchor="middle" fill="#096a63" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="21">SQLite store</text>
+<text x="799" y="230" text-anchor="middle" fill="#455b70" font-family="Arial, Helvetica, sans-serif" font-weight="400" font-size="17">Run records and event log</text>
+<path d="M161 105V164" stroke="#536c81" stroke-width="2" fill="none" marker-end="url(#arrow)" />
+<path d="M480 164V106" stroke="#536c81" stroke-width="2" fill="none" marker-end="url(#arrow)" marker-start="url(#back)"/>
+<path d="M799 106V168" stroke="#536c81" stroke-width="2" fill="none" marker-end="url(#arrow)" marker-start="url(#back)"/>
+<path d="M619 210H660" stroke="#536c81" stroke-width="2" fill="none" marker-end="url(#arrow)" marker-start="url(#back)"/>
+<rect x="24" y="304" width="274" height="80" rx="12" fill="#ffffff" stroke="#235b99" stroke-width="1.5"/>
+<text x="161" y="337" text-anchor="middle" fill="#235b99" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="21">Quota router</text>
+<text x="161" y="364" text-anchor="middle" fill="#455b70" font-family="Arial, Helvetica, sans-serif" font-weight="400" font-size="17">Leases a driver by role</text>
+<rect x="343" y="304" width="274" height="80" rx="12" fill="#ffffff" stroke="#235b99" stroke-width="1.5"/>
+<text x="480" y="337" text-anchor="middle" fill="#235b99" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="21">MCP server</text>
+<text x="480" y="364" text-anchor="middle" fill="#455b70" font-family="Arial, Helvetica, sans-serif" font-weight="400" font-size="17">Exposes scoped tools</text>
+<rect x="662" y="304" width="274" height="80" rx="12" fill="#e4f6f1" stroke="#096a63" stroke-width="1.5"/>
+<text x="799" y="337" text-anchor="middle" fill="#096a63" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="21">Trust layer</text>
+<text x="799" y="364" text-anchor="middle" fill="#455b70" font-family="Arial, Helvetica, sans-serif" font-weight="400" font-size="17">Records finding revisions</text>
+<path d="M161 255V302" stroke="#536c81" stroke-width="2" fill="none" marker-end="url(#arrow)" />
+<path d="M480 255V302" stroke="#536c81" stroke-width="2" fill="none" marker-end="url(#arrow)" />
+<path d="M619 344H660" stroke="#536c81" stroke-width="2" fill="none" marker-end="url(#arrow)" />
+<rect x="24" y="410" width="274" height="80" rx="12" fill="#ffffff" stroke="#235b99" stroke-width="1.5"/>
+<text x="161" y="443" text-anchor="middle" fill="#235b99" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="21">Driver</text>
+<text x="161" y="470" text-anchor="middle" fill="#455b70" font-family="Arial, Helvetica, sans-serif" font-weight="400" font-size="17">Runs the agent turn</text>
+<rect x="343" y="410" width="274" height="80" rx="12" fill="#ffffff" stroke="#235b99" stroke-width="1.5"/>
+<text x="480" y="443" text-anchor="middle" fill="#235b99" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="21">Workspace, tasks, board</text>
+<text x="480" y="470" text-anchor="middle" fill="#455b70" font-family="Arial, Helvetica, sans-serif" font-weight="400" font-size="17">Files, tasks and posts</text>
+<rect x="662" y="410" width="274" height="80" rx="12" fill="#e4f6f1" stroke="#096a63" stroke-width="1.5"/>
+<text x="799" y="443" text-anchor="middle" fill="#096a63" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="21">Checks and reviews</text>
+<text x="799" y="470" text-anchor="middle" fill="#455b70" font-family="Arial, Helvetica, sans-serif" font-weight="400" font-size="17">Depend on configuration</text>
+<path d="M161 385V408" stroke="#536c81" stroke-width="2" fill="none" marker-end="url(#arrow)" />
+<path d="M480 385V408" stroke="#536c81" stroke-width="2" fill="none" marker-end="url(#arrow)" />
+<path d="M799 385V408" stroke="#536c81" stroke-width="2" fill="none" marker-end="url(#arrow)" />
+<path d="M298 450H320V344H341" stroke="#536c81" stroke-width="2" fill="none" marker-end="url(#arrow)" />
+</svg>
